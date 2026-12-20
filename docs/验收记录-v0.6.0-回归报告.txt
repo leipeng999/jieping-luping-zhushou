@@ -1,0 +1,74 @@
+PASS A1 主窗 5 个导航（含 GIF 截图）
+PASS A2 初始空画布并读取设置/历史/ffmpeg 环境
+PASS A3 截取整屏进画布 800×450
+PASS A4 工具栏 11 种工具（含序号/贴纸）
+PASS A5 抓屏显示器参数（cursor → -1）
+PASS A6 矩形标注生成清单条目
+PASS A7 序号 1 放置成功
+PASS A8 序号 2 自动递增
+PASS A9 删除序号并自动重排
+PASS A10 删除后新序号重排为 2
+PASS A11 贴纸面板打开（内置 4 分类）
+PASS A12 选择内置贴纸并显示原始尺寸
+PASS A13 放置贴纸到画布并回选择工具
+PASS A14 导入自定义贴纸并切到自定义分类
+PASS A15 管理删除自定义贴纸
+PASS A16 文字工具显示样式条（含预设/描边/阴影控件）
+PASS A17 样式预设生效（红字白描边）
+PASS A18 点击画布弹出文字输入弹窗
+PASS A19 文字落画布并保持样式条（选中文字）
+PASS A20 文字样式修改同步到设置（textStyle.fontSize=40）
+PASS A21 选中文字对象 Delete 删除
+PASS A22 Ctrl+Z 撤销删除
+PASS A23 Ctrl+Y 重做
+PASS A24 选中对象方向键微移入撤销栈
+PASS A25 保存并入库（source=shot / 加入批次 / 托盘）
+PASS A26 复制 PNG 到剪贴板
+PASS A27 收到 overlay-ocr-crop → 弹 OCR 面板并列出行
+PASS A28 OCR 文本送入画布为文字对象
+PASS A29 保存取字截图入库（source=ocr）
+PASS B1 历史库列表渲染（置顶排最前、来源标签）
+PASS B2 选中行加载大图预览与详情
+PASS B3 置顶切换（写库并刷新排序）
+PASS B4 另存副本（原生另存对话框路径）
+PASS B5 从本地导入图片入库
+PASS B6 勾选批量删除（删除所选 2 张）
+PASS B7 双击历史项重新编辑载入画布
+PASS C1 设置中心 7 个分组 tab + 3 个全局热键槽位
+PASS C2 进入热键录制态
+PASS C3 热键录制 → set_action_hotkey(delayShot=Alt+Shift+D)
+PASS C4 保存截屏设置（delaySec=7 / flash=false）并关闭
+PASS C5 保存 OCR / 翻译设置（cloud / mymemory / ja）
+PASS C6 保存贴纸默认缩放（0.4）
+PASS C7 固定区域分组显示已有预设（名称/坐标/热键 Ctrl+Alt+1）
+PASS C8 新预设设置热键（先落库再 set_action_hotkey(region:<新id>, Ctrl+Alt+2)）
+PASS C9 保存后新固定区域落库（坐标/显示器/名称）
+PASS C10 截取测试 → 固定区域截图进画布并入库（source=region）
+PASS C11 清除固定区域热键（hotkey 置空）
+PASS D1 延时下拉菜单出现（0/3/5/10 秒 + 自定义）
+PASS D2 延时 5 秒：隐藏主窗/托盘 + open_countdown(5)
+PASS D3 countdown-fire → 抓屏进画布并入库（source=delay, delaySec=5）
+PASS D4 全局热键 delayShot → 按设置秒数启动倒计时
+PASS D5 取消倒计时提示
+PASS D6 全局热键 directOcr → 打开覆盖层取字模式
+PASS D7 region-captured → 固定区域截图进画布并入库（source=region）
+PASS E1 手动抓两屏
+PASS E2 拼接完成后出现长图底部工具条（含带工具进画布/保存/复制）
+PASS E3 底部工具条复制长图
+PASS E4 带「矩形」工具进画布（长图 400×1200，source=long）
+PASS E5 关闭底部工具条
+PASS F1 GIF 页面：ffmpeg 就绪 + 默认参数 5s/10fps/720
+PASS F2 全屏录制 GIF 并显示预览
+PASS F3 GIF 入库（source=gif / meta 含 fps）
+PASS F4 固定区域录制（传 region=[x,y,w,h]，主屏预设）
+PASS G1 overlay(mode=ocr) 加载冻结画面并显示取字提示
+PASS G2 overlay 取字模式：仅关闭+识别按钮，提示已框选
+PASS G3 Enter → crop_frozen → 发 overlay-ocr-crop 给 main 并关闭覆盖层
+PASS G4 overlay 默认裁剪模式：快捷工具条完整（>10 工具 + 完成）
+PASS G5 默认模式 Enter → overlay-cropped（quick=true）并关闭
+PASS G6 倒计时窗显示剩余秒数（透明背景）
+PASS G7 倒计时窗取消按钮调用 cancel_countdown
+PASS G8 白闪窗收到 flash-ping 播放动画
+PASS G9 白闪结束后调用 close_flash
+
+TOTAL 72 · PASSED 72 · FAILED 0

@@ -1,0 +1,96 @@
+viewport {"vw":1440,"vh":900,"dpr":1}
+
+=== 场景 1：覆盖层快捷工具条 ===
+PASS 框选后选区下方出现快捷工具条
+PASS 工具条完整在视口内
+PASS 选区尺寸标记显示
+PASS 工具条按钮存在: 移动选区
+PASS 工具条按钮存在: 矩形
+PASS 工具条按钮存在: 椭圆
+PASS 工具条按钮存在: 箭头
+PASS 工具条按钮存在: 直线
+PASS 工具条按钮存在: 画笔
+PASS 工具条按钮存在: 文字
+PASS 工具条按钮存在: 马赛克
+PASS 工具条按钮存在: 长截图
+PASS 工具条按钮存在: 裁剪（重新框选范围）
+PASS 工具条按钮存在: 文字识别（OCR）
+PASS 工具条按钮存在: 翻译（先识别再翻译）
+PASS 工具条按钮存在: 历史库
+PASS 工具条按钮存在: 撤销 (Ctrl+Z)
+PASS 工具条按钮存在: 重做 (Ctrl+Y)
+PASS 工具条按钮存在: 保存并入库
+PASS 工具条按钮存在: 关闭（Esc）
+PASS 矩形标注落笔（边线为红色）
+PASS 椭圆标注落笔
+PASS 箭头标注落笔
+PASS 直线标注落笔
+PASS 画笔标注落笔
+PASS 文字工具弹出输入框
+PASS 文字输入框提交后关闭
+PASS 文字标注落笔
+PASS 马赛克落笔（区域内不透明）
+PASS 拖动选区移动位置正确
+PASS 选区移动后标注跟随移动
+PASS 移动后工具条仍贴在选区下方
+PASS 撤销前重做按钮禁用
+PASS 撤销移除最后一步（马赛克区域清空）
+PASS 撤销后重做可用
+PASS 重做恢复马赛克
+PASS OCR 面板在视口内
+PASS OCR 面板不遮挡工具条
+PASS OCR 调用了后端 ocr_image_base64
+PASS OCR 结果逐行展示
+PASS OCR 逐行修改后复制全部为改后内容
+PASS OCR 叠加到选区后面板关闭
+PASS OCR 叠加文字落到画布
+PASS 翻译面板出现并显示译文
+PASS 翻译请求使用编辑后的 OCR 文本且目标语言正确
+PASS 译文修改后可复制
+PASS 译文叠加后面板关闭
+PASS 保存发射 overlay-saved 到主窗
+PASS 保存写入历史与批次
+PASS 保存后关闭覆盖层
+PASS 保存宽高等于选区物理像素
+PASS 场景 1 无页面报错
+
+=== 场景 2：完成 → 合成带标注 PNG ===
+PASS 完成发射 overlay-cropped 到主窗
+PASS 完成后关闭覆盖层
+PASS 完成宽高等于选区物理像素
+PASS 完成产物是有效 PNG 且尺寸一致
+PASS 完成产物已烘焙矩形标注（红色边线像素）
+PASS 场景 2 无页面报错
+
+=== 场景 3：裁剪重选 / OCR 空结果 / Esc 取消 ===
+PASS 裁剪工具原地点击不改选区
+PASS 裁剪原地点击保留已有标注
+PASS 裁剪拖动后选区更新为新范围
+PASS 裁剪后旧标注已清空
+PASS 裁剪后工具条跟随新选区
+PASS 裁剪完成后工具自动回到移动选区
+PASS OCR 无文字时给出明确提示
+PASS OCR 重新识别后刷新结果
+PASS Esc 第一下先关闭 OCR 面板
+PASS Esc 取消并关闭覆盖层且不发射结果
+PASS 场景 3 无页面报错
+
+=== 场景 3b：底边选区工具条翻面 / Enter 完成 ===
+PASS 选区贴近底部时工具条翻到选区上方且不出屏
+PASS Enter 键完成并把选区送入画布
+PASS 场景 3b 无页面报错
+
+=== 场景 4：长截图 / 历史库 入口 ===
+PASS 工具条「长截图」发射 overlay-action(long) 并关闭覆盖层
+PASS 工具条「历史库」发射 overlay-action(history) 并关闭覆盖层
+
+=== 场景 5：主窗事件接线 ===
+PASS 主窗外壳渲染且无报错
+PASS 主窗已注册覆盖层相关监听
+PASS 主窗收到 overlay-saved 后提示并显示主窗
+PASS 主窗收到 overlay-action(long) 切到长截图页
+PASS 主窗收到 overlay-action(history) 切到历史库页
+PASS 主窗收到 overlay-cropped 后把图放进画布
+PASS 主窗场景无页面报错
+
+==== 结果：81 passed, 0 failed ====

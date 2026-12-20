@@ -1,0 +1,63 @@
+[package]
+name = "screen-annotator"
+version = "0.6.0"
+description = "截屏标注工具 - Windows 优先的截屏批注工具"
+authors = ["local"]
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "screen_annotator_lib"
+# 桌面应用只需 rlib；cdylib/staticlib 是移动端所需，且会触发 GNU 链接符号超限
+crate-type = ["rlib"]
+
+[features]
+# 关键：生产构建必须开启，否则 Tauri 按 dev 模式连 localhost:1420，窗口显示"拒绝网络连接"
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 截屏：Apache-2.0，非 GPL，与 MIT 项目兼容
+xcap = "0.10.1"
+image = "0.25"
+thiserror = "2"
+chrono = "0.4"
+dirs = "6"
+# 画布图片 base64 传输（截屏显示 + 保存导出）
+base64 = "0.22"
+# SQLite 历史库（bundled，MIT，不依赖系统 sqlite）
+rusqlite = { version = "0.32", features = ["bundled"] }
+wasapi = "0.24.0"
+sha2 = "0.10"
+hmac = "0.12"
+ureq = { version = "2", default-features = false, features = ["tls"] }
+tauri-plugin-single-instance = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_System_Threading",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Memory",
+    "Win32_System_SystemServices",
+    "Win32_Graphics_Gdi",
+    "Media_Ocr",
+    "Graphics_Imaging",
+    "Storage_Streams",
+    "Globalization",
+    "Foundation",
+    "Foundation_Collections",
+    "Security_Cryptography",
+] }
+windows-core = "0.62"

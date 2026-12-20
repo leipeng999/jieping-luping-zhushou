@@ -1,0 +1,16 @@
+# 依赖与构建产物
+node_modules/
+dist/
+src-tauri/target/
+target/
+
+# 打包输出
+output/
+
+# 密钥与本地配置（绝不进 git）
+config.json
+**/config.json
+.env
+.env.*
+*.key
+*.pem

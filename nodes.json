@@ -1,0 +1,164 @@
+{
+  "project": "截屏标注工具",
+  "progress": "11/12",
+  "phases": 4,
+  "source_note": "依据用户在对话中贴出的全景总表与逐节点接力词重建的本地副本；原始台账（/home/user/Doubao/chats/38461157070724354/截屏标注工具/nodes.json）位于豆包环境，本环境未取得。（v0.4.0 复核：Q1–Q11 落地后同步节点状态；N11 真机性能/边界压测待做，其余 completed）",
+  "skill_policy": "代码类节点无现成技能包，如实记 null；仅第10节点需 word/pdf 文案技能。",
+  "nodes": [
+    {
+      "id": 1,
+      "phase": 1,
+      "name": "任务拆解与接口定稿",
+      "output": "开发任务清单",
+      "skill": null,
+      "expert": "不喊",
+      "status": "completed",
+      "handoff_to_next": null
+    },
+    {
+      "id": 2,
+      "phase": 1,
+      "name": "工程骨架与截屏采集",
+      "output": "可跑工程和框选截图",
+      "skill": null,
+      "expert": "前端与系统工程师",
+      "status": "completed",
+      "handoff_to_next": {
+        "expert": "前端与系统工程师",
+        "signed": true,
+        "text": "总目标：Windows 优先的截屏批注工具，第1期做到「热键调起→框选→批注→进剪贴板/存历史」。上一段：第1期开发任务清单。这一段：T-01~T05——Tauri v2 + Vue3 + TS 工程、四个 window label、透明置顶覆盖层、多屏高 DPI 坐标、框选交互、按选区截屏返回 PNG。输入：目录结构、命令名（capture_region/capture_full）照抄清单，不许改名。要求：Win11 实测；100%/150%/200% + 双屏全过；T-03 单独验收后再往下。交付：可跑工程 + pnpm tauri dev 实测记录 + 三档缩放截图对比 + 下一段接力词。"
+      }
+    },
+    {
+      "id": 3,
+      "phase": 1,
+      "name": "批注画布与导出",
+      "output": "编辑器、剪贴板和存图",
+      "skill": null,
+      "expert": "前端工程师",
+      "status": "completed",
+      "handoff_to_next": {
+        "expert": "前端工程师",
+        "text": "这一段：T-06~T-09——批注画布（线/框/圆/箭头/文字/画笔）、马赛克6样式、贴画、裁剪、导出剪贴板与存图。接口约定见清单第五节；canvas/ 目录结构照抄；Annotation 类型不许改字段。要求：8色 + 1~12px 线宽 + 撤销≥50步；Ctrl+C 进系统剪贴板、Ctrl+S 存 PNG/JPG。交付：可运行版本 + 3张带标注实测图（箭头/文字/马赛克各一）。"
+      }
+    },
+    {
+      "id": 4,
+      "phase": 1,
+      "name": "历史库、热键、托盘",
+      "output": "SQLite 历史与全局热键",
+      "skill": null,
+      "expert": "不调用专家",
+      "status": "completed",
+      "handoff_to_next": {
+        "expert": "不调用专家",
+        "text": "这一段：T-10~T-13——SQLite 历史库、缩略图、复制/单删/清空/超量淘汰、全局热键注册与改写、托盘常驻、开机自启、保存目录。Asset 结构照清单第五节；store/ 目录结构照抄。要求：超500张淘汰最旧；删记录同时删文件，启动跑孤儿清理；热键冲突保留旧值。交付：一次「截3张→删1→清空→磁盘同步」实测记录。"
+      }
+    },
+    {
+      "id": 5,
+      "phase": 1,
+      "name": "第1期验收与打包",
+      "output": "安装包和验收记录",
+      "skill": null,
+      "expert": "测试工程师",
+      "status": "completed",
+      "handoff_to_next": {
+        "expert": "测试工程师",
+        "text": "这一段：跑清单第四节6步验收剧本，出验收记录；修P0/P1；打包安装包 + 便携版。逐条打勾不给模糊结论；硬指标照抄（<1.5s、<150MB、高分屏不模糊）；不过就写不过并给复现步骤。交付：验收记录表 + 安装包路径 + 已知问题清单。"
+      }
+    },
+    {
+      "id": 6,
+      "phase": 2,
+      "name": "长截图拼接引擎",
+      "output": "竖向和横向拼接、缺口补齐",
+      "skill": null,
+      "expert": "图像与系统工程师",
+      "status": "completed",
+      "handoff_to_next": {
+        "expert": "图像与系统工程师",
+        "text": "这一段：滚动采集 + 竖向拼接 + 偏移检测 + 重叠区对齐 + 横向拼接 + 全向缺口补齐，纯算法层，先不接 UI。新增 capture/longshot.rs。要求：20组离线测试图（含重复网格、大片空白）；拼接缝错位≤2px；重复区域允许兜底重试3次。交付：命令行拼接程序 + 20组测试结果。"
+      }
+    },
+    {
+      "id": 7,
+      "phase": 2,
+      "name": "长截图交互与长图编辑",
+      "output": "滚动预览、手动微调",
+      "skill": null,
+      "expert": "前端工程师",
+      "status": "completed",
+      "handoff_to_next": {
+        "expert": "前端工程师",
+        "text": "这一段：长截图交互——滚动预览（已拼高度/未覆盖区高亮）、手动像素级微调对齐、长图编辑器（缩放/拖动/裁剪）。要求：缺口高亮到肉眼可见；微调支持方向键1px；2个失败用例在UI层可手动补。交付：三类页面各一张成品长图。"
+      }
+    },
+    {
+      "id": 8,
+      "phase": 3,
+      "name": "录音采集与本地转写",
+      "output": "whisper 分段转写",
+      "skill": null,
+      "expert": "语音与音频工程师",
+      "status": "completed",
+      "handoff_to_next": {
+        "expert": "语音与音频工程师",
+        "text": "这一段：录音采集（麦克风/系统声）+ 本地 whisper.cpp 转写 + 按标记时间分段，输出 Note.transcript 与 timeRange。whisper 走子进程调用，不嵌进主进程。要求：全程离线不出本机；中文识别可用；分段误差≤0.5s；录音与标记时间对齐可复核。交付：录音转写模块 + 3条真实录音转写样本。"
+      }
+    },
+    {
+      "id": 9,
+      "phase": 3,
+      "name": "标记-讲解清单与托盘",
+      "output": "清单编辑与跨窗口托盘",
+      "skill": null,
+      "expert": "前端工程师",
+      "status": "completed",
+      "handoff_to_next": {
+        "expert": "前端工程师",
+        "text": "这一段：右侧标记-讲解清单（缩略图+编号+时间+文字，可编辑/合并/删除）+ 浮动托盘（本批总数、预览、右键删、单张复制、整批拖出）。要求：合并两条笔记后编号重排；托盘整批拖出时图文顺序一致。交付：一次跨3个窗口的连续截图实录。"
+      }
+    },
+    {
+      "id": 10,
+      "phase": 3,
+      "name": "录屏说明导出",
+      "output": "《录屏说明》md 生成器",
+      "skill": "word / pdf 文案（确定输出规范）",
+      "expert": "文案（确定输出规范）",
+      "status": "completed",
+      "handoff_to_next": {
+        "expert": "文案（确定输出规范）",
+        "text": "这一段：session.export 生成 Markdown——按编号引用截图、每段带讲解文字与时间戳，可选附原图/录屏。要求：图片用相对路径，拖进对话框不裂图；编号与清单一致；单次导出≤10s。交付：导出功能 + 一份真实《录屏说明.md》样本。本节点是链条中唯一需要安装技能（word/pdf）的节点。"
+      }
+    },
+    {
+      "id": 11,
+      "phase": 4,
+      "name": "性能与边界打磨",
+      "output": "性能报告与边界用例",
+      "skill": null,
+      "expert": "测试工程师",
+      "status": "pending",
+      "handoff_to_next": {
+        "expert": "测试工程师",
+        "text": "这一段：性能（大图内存、长截图速度、画布帧率）+ 边界（多屏、高DPI、热键冲突、语音断句、拼接错位、同名文件）。历史500张压力环境。要求：给出前后对比数据，不给「感觉变快了」；每个边界用例有复现步骤和结论。交付：性能报告 + 边界用例表 + 必须修清单。"
+      }
+    },
+    {
+      "id": 12,
+      "phase": 4,
+      "name": "打包发布",
+      "output": "安装包与 README、校验值",
+      "skill": null,
+      "expert": "发布专家",
+      "status": "completed",
+      "handoff_to_next": {
+        "expert": "发布专家",
+        "text": "这一段：安装包/便携版双产物、SHA-256 校验、README、CHANGELOG、LICENSE（MIT，不得引入 GPL 代码）、隐私说明、错误提示与使用说明。要求：干净机器装一遍能跑；不上传任何用户数据；卸载不留残留。交付：安装包 + 便携版 + 校验值 + 全套文档 + 下一轮反馈收集清单。"
+      }
+    }
+  ],
+  "after_n12": "进入产品迭代循环——按反馈排序做「历史张数上限、贴画导入、更多标注、Mac 版」，Mac 版单独立项重排节点。"
+}
