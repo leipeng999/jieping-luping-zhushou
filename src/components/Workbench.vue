@@ -37,8 +37,11 @@ interface MediaTranscript { text: string; engine: string; durationSec: number; c
 interface ExportResult { markdown: string; imageCount: number; path: string; outputDir: string }
 interface Snapshot { data: ImageData; w: number; h: number }
 interface HotkeyInfo { hotkey: string; registered: boolean; message: string }
-interface RecordingStart { id: string; dir: string; videoPath: string; systemAudioPath: string | null; startedAtMs: number; systemAudioMessage: string }
-interface RecordingStop { id: string; dir: string; videoPath: string; systemAudioPath: string | null; durationSec: number; videoBytes: number; message: string; micPath?: string | null }
+interface RecordingStart { id: string; dir: string; videoPath: string; systemAudioPath: string | null; micPath: string | null; startedAtMs: number; systemAudioMessage: string; micMessage: string }
+interface RecordingStop { id: string; dir: string; videoPath: string; systemAudioPath: string | null; micPath: string | null; durationSec: number; videoBytes: number; message: string }
+interface AudioStart { id: string; dir: string; startedAtMs: number; micPath: string | null; systemAudioPath: string | null; message: string }
+interface AudioStop { id: string; dir: string; wavPath: string; durationSec: number; micPath: string | null; systemAudioPath: string | null; message: string }
+interface AudioLevel { mic: number; system: number }
 interface RecordingEnv { ffmpegOk: boolean; ffmpegPath: string; systemAudioAvailable: boolean; message: string }
 interface MarkItem { index: number; id: string; timeSec: number; fullPath: string; thumbPath: string; width: number; height: number; region: number[] | null; text: string }
 interface MarkNote { index: number; id: string; timeSec: number; endSec: number; thumbPath: string; fullPath: string; region: number[] | null; text: string }
@@ -1745,14 +1748,27 @@ async function copyMediaText() {
   catch (e) { toast("复制失败：" + e); }
 }
 
-let mediaStream: MediaStream | null = null;
-let audioCtx: AudioContext | null = null;
-let processor: ScriptProcessorNode | null = null;
-let sourceNode: MediaStreamAudioSourceNode | null = null;
-let recChunks: Float32Array[] = [];
-let recSampleRate = 44100;
+// 录音转写：声音由后端 WASAPI 采集（系统声音 + 麦克风按开关），前端只负责计时/波形/转写
 let recTimer: number | null = null;
 let recStartAt = 0;
+// 声音来源开关（「录音转写」与「录屏讲解」共用；默认都打开，记在本机）
+const micOn = ref(localStorage.getItem("annot.recMic") !== "0");
+const sysOn = ref(localStorage.getItem("annot.recSys") !== "0");
+function toggleMic() {
+  micOn.value = !micOn.value;
+  localStorage.setItem("annot.recMic", micOn.value ? "1" : "0");
+  toast(micOn.value ? "已打开麦克风" : "已关闭麦克风");
+}
+function toggleSys() {
+  sysOn.value = !sysOn.value;
+  localStorage.setItem("annot.recSys", sysOn.value ? "1" : "0");
+  toast(sysOn.value ? "已打开系统声音" : "已关闭系统声音");
+}
+function anySourceOn(): boolean {
+  if (micOn.value || sysOn.value) return true;
+  toast("至少打开一个声音来源（打开麦克风或打开系统声音）");
+  return false;
+}
 
 async function checkWhisper(silent: boolean) {
   try {
@@ -1795,114 +1811,50 @@ function saveWhisperPaths() {
 }
 function cleanupAudio() {
   if (recTimer !== null) { clearInterval(recTimer); recTimer = null; }
-  try { processor?.disconnect(); } catch { /* ignore */ }
-  try { sourceNode?.disconnect(); } catch { /* ignore */ }
-  try { mediaStream?.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
-  try { audioCtx?.close(); } catch { /* ignore */ }
-  processor = null; sourceNode = null; mediaStream = null; audioCtx = null;
 }
 async function startRecording() {
   if (recState.value !== "idle") return;
+  if (!anySourceOn()) return;
   recMessage.value = ""; segments.value = []; transcript.value = "";
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
-    });
-    mediaStream = stream;
-    const AC: typeof AudioContext = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    audioCtx = new AC();
-    recSampleRate = audioCtx.sampleRate;
-    sourceNode = audioCtx.createMediaStreamSource(stream);
-    processor = audioCtx.createScriptProcessor(4096, 1, 1);
-    recChunks = [];
-    (processor as unknown as { onaudioprocess: (ev: { inputBuffer: AudioBuffer }) => void }).onaudioprocess = (ev) => {
-      const input = ev.inputBuffer.getChannelData(0);
-      recChunks.push(new Float32Array(input));
-      let sum = 0;
-      for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
-      const rms = Math.sqrt(sum / input.length);
-      const bar = Math.max(4, Math.min(58, Math.round(rms * 260)));
-      const arr = wave.value.slice(1);
-      arr.push(bar);
-      wave.value = arr;
-    };
-    sourceNode.connect(processor);
-    const mute = audioCtx.createGain();
-    mute.gain.value = 0;
-    processor.connect(mute);
-    mute.connect(audioCtx.destination);
+    const st = await invoke<AudioStart>("start_audio_recording", { mic: micOn.value, systemAudio: sysOn.value });
     recStartAt = Date.now();
     recElapsed.value = 0;
-    recTimer = window.setInterval(() => { recElapsed.value = Math.floor((Date.now() - recStartAt) / 1000); }, 250);
     recState.value = "recording";
-    recMessage.value = "正在录音（麦克风，全程本地）… 讲完后点「停止并转写」";
+    recMessage.value = `正在录音：${st.message}… 讲完后点「停止并转写」`;
+    wave.value = Array.from({ length: 64 }, () => 4);
+    cleanupAudio();
+    recTimer = window.setInterval(() => {
+      recElapsed.value = Math.floor((Date.now() - recStartAt) / 1000);
+      invoke<AudioLevel>("audio_input_level").then((lv) => {
+        if (recState.value !== "recording") return;
+        const rms = Math.max(lv.mic || 0, lv.system || 0);
+        const bar = Math.max(4, Math.min(58, Math.round(rms * 260)));
+        const arr = wave.value.slice(1);
+        arr.push(bar);
+        wave.value = arr;
+      }).catch(() => { /* 电平读取失败不打断录音 */ });
+    }, 120);
   } catch (e) {
     cleanupAudio();
     recState.value = "idle";
-    recMessage.value = "无法打开麦克风：" + e;
-    toast("无法打开麦克风，请检查系统麦克风权限");
+    recMessage.value = "无法开始录音：" + e;
+    toast("无法开始录音：" + e);
   }
-}
-function resampleTo16k(input: Float32Array, inRate: number): Float32Array {
-  if (inRate === 16000) return input;
-  const ratio = inRate / 16000;
-  const outLen = Math.max(1, Math.floor(input.length / ratio));
-  const out = new Float32Array(outLen);
-  for (let i = 0; i < outLen; i++) {
-    const pos = i * ratio;
-    const i0 = Math.floor(pos);
-    const i1 = Math.min(input.length - 1, i0 + 1);
-    const f = pos - i0;
-    out[i] = input[i0] * (1 - f) + input[i1] * f;
-  }
-  return out;
-}
-function encodeWavBase64(pcm: Float32Array, rate: number): string {
-  const dataSize = pcm.length * 2;
-  const buf = new ArrayBuffer(44 + dataSize);
-  const dv = new DataView(buf);
-  const wstr = (off: number, s: string) => { for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i)); };
-  wstr(0, "RIFF"); dv.setUint32(4, 36 + dataSize, true); wstr(8, "WAVE");
-  wstr(12, "fmt "); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
-  dv.setUint32(24, rate, true); dv.setUint32(28, rate * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
-  wstr(36, "data"); dv.setUint32(40, dataSize, true);
-  for (let i = 0; i < pcm.length; i++) {
-    const s = Math.max(-1, Math.min(1, pcm[i]));
-    dv.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-  }
-  const bytes = new Uint8Array(buf);
-  let bin = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return "data:audio/wav;base64," + btoa(bin);
 }
 async function stopRecording() {
   if (recState.value !== "recording") return;
   recState.value = "transcribing";
   cleanupAudio();
   wave.value = Array.from({ length: 64 }, () => 4);
-  await sleep(60);
-  const sampleRate = recSampleRate;
-  let total = 0;
-  for (const ch of recChunks) total += ch.length;
-  if (total < sampleRate * 0.2) {
-    recChunks = [];
-    recState.value = "idle";
-    recMessage.value = "录音太短（不足 0.2 秒），未保存";
-    return;
-  }
-  const merged = new Float32Array(total);
-  let off = 0;
-  for (const ch of recChunks) { merged.set(ch, off); off += ch.length; }
-  recChunks = [];
-  const pcm = resampleTo16k(merged, sampleRate);
-  const wav = encodeWavBase64(pcm, 16000);
   try {
-    const path = await invoke<string>("save_audio_wav", { dataUrl: wav });
-    lastWavPath.value = path;
-    recMessage.value = `录音已保存：${path}（${(pcm.length / 16000).toFixed(1)} 秒）`;
+    const res = await invoke<AudioStop>("stop_audio_recording");
+    lastWavPath.value = res.wavPath;
+    recMessage.value = `${res.message}：${res.wavPath}`;
+    if (res.durationSec < 0.2) {
+      recMessage.value = "录音太短（不足 0.2 秒），未转写";
+      return;
+    }
     const status = await invoke<WhisperStatus>("check_whisper", { whisperBin: whisperBin.value, model: whisperModel.value });
     whisperReady.value = status.ready; whisperMsg.value = status.message;
     if (!status.ready) {
@@ -1911,22 +1863,22 @@ async function stopRecording() {
       return;
     }
     recMessage.value += "；正在本地转写（whisper.cpp 子进程）…";
-    const res = await invoke<TranscribeResult>("transcribe_audio", {
-      whisperBin: whisperBin.value, model: whisperModel.value, audio: path, language: "zh",
+    const res2 = await invoke<TranscribeResult>("transcribe_audio", {
+      whisperBin: whisperBin.value, model: whisperModel.value, audio: res.wavPath, language: "zh",
     });
-    segments.value = res.segments;
-    transcript.value = res.transcript;
-    recMessage.value = `转写完成：${res.segments.length} 段 · 模型 ${res.model.split(/[\\/]/).pop()}`;
+    segments.value = res2.segments;
+    transcript.value = res2.transcript;
+    recMessage.value = `转写完成：${res2.segments.length} 段 · 模型 ${res2.model.split(/[\\/]/).pop()}`;
     toast("本地转写完成");
   } catch (e) {
-    recMessage.value = "转写失败：" + e;
-    toast("转写失败");
+    recMessage.value = "停止录音或转写失败：" + e;
+    toast("停止录音失败");
   } finally {
     recState.value = "idle";
   }
 }
 
-// ===== 录屏讲解：屏幕视频 + 系统声 + 麦克风分轨 =====
+// ===== 录屏讲解：屏幕视频 + 系统声音 + 麦克风（都由后端采集，按开关混入 mp4）=====
 const recVideoState = ref<"idle" | "recording">("idle");
 const recVideoElapsed = ref(0);
 const recVideoMsg = ref("");
@@ -1935,113 +1887,45 @@ let recVideoSession: RecordingStart | null = null;
 let recVideoTimer: number | null = null;
 let recVideoStartAt = 0;
 
-let recMicStream: MediaStream | null = null;
-let recMicCtx: AudioContext | null = null;
-let recMicProc: ScriptProcessorNode | null = null;
-let recMicSource: MediaStreamAudioSourceNode | null = null;
-let recMicChunks: Float32Array[] = [];
-let recMicRate = 44100;
-
-function cleanupRecMic() {
-  try { recMicProc?.disconnect(); } catch { /* ignore */ }
-  try { recMicSource?.disconnect(); } catch { /* ignore */ }
-  try { recMicStream?.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
-  try { recMicCtx?.close(); } catch { /* ignore */ }
-  recMicProc = null; recMicSource = null; recMicStream = null; recMicCtx = null;
-}
-async function startRecMic(): Promise<boolean> {
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
-    });
-    recMicStream = stream;
-    const AC: typeof AudioContext = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    recMicCtx = new AC();
-    recMicRate = recMicCtx.sampleRate;
-    recMicSource = recMicCtx.createMediaStreamSource(stream);
-    recMicProc = recMicCtx.createScriptProcessor(4096, 1, 1);
-    recMicChunks = [];
-    (recMicProc as unknown as { onaudioprocess: (ev: { inputBuffer: AudioBuffer }) => void }).onaudioprocess = (ev) => {
-      recMicChunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
-    };
-    recMicSource.connect(recMicProc);
-    const mute = recMicCtx.createGain();
-    mute.gain.value = 0;
-    recMicProc.connect(mute);
-    mute.connect(recMicCtx.destination);
-    return true;
-  } catch (e) {
-    cleanupRecMic();
-    recVideoMsg.value = "麦克风不可用（视频/系统声继续录制）：" + e;
-    return false;
-  }
-}
-async function stopRecMicToWav(): Promise<string | null> {
-  if (!recMicCtx) return null;
-  const chunks = recMicChunks;
-  const rate = recMicRate;
-  recMicChunks = [];
-  cleanupRecMic();
-  if (!chunks.length) return null;
-  let total = 0;
-  for (const c of chunks) total += c.length;
-  const pcm = new Float32Array(total);
-  let off = 0;
-  for (const c of chunks) { pcm.set(c, off); off += c.length; }
-  const pcm16 = resampleTo16k(pcm, rate);
-  return encodeWavBase64(pcm16, 16000);
-}
 async function startScreenRecording() {
   if (recVideoState.value === "recording") return;
+  if (!anySourceOn()) return;
   recVideoResult.value = null;
   resetSessionNotes();
   recVideoMsg.value = "正在准备录屏…";
-  const micOk = await startRecMic();
   try {
     const win = getCurrentWindow();
     await win.hide();
     await new Promise((r) => setTimeout(r, 260));
-    const st = await invoke<RecordingStart>("start_recording", { systemAudio: true, fps: 12 });
+    const st = await invoke<RecordingStart>("start_recording", { systemAudio: sysOn.value, mic: micOn.value, fps: 12 });
     recVideoSession = st;
     recVideoStartAt = Date.now();
     recVideoElapsed.value = 0;
     recVideoState.value = "recording";
-    recVideoMsg.value = (micOk ? "麦克风录制中；" : "麦克风未开启；") + st.systemAudioMessage +
+    recVideoMsg.value = st.systemAudioMessage + "；" + st.micMessage +
       " —— 停止：托盘右键「停止录屏」，或重新打开主窗口点「停止录屏」";
     if (recVideoTimer) clearInterval(recVideoTimer);
     recVideoTimer = window.setInterval(() => {
       recVideoElapsed.value = Math.floor((Date.now() - recVideoStartAt) / 1000);
     }, 500);
   } catch (e) {
-    cleanupRecMic();
     recVideoState.value = "idle";
     recVideoMsg.value = "启动录屏失败：" + e;
+    toast("启动录屏失败：" + e);
     await showMainWindow();
   }
 }
-async function completeScreenRecording(res: RecordingStop, forceSession?: RecordingStart | null) {
+async function completeScreenRecording(res: RecordingStop) {
   if (recVideoTimer) { clearInterval(recVideoTimer); recVideoTimer = null; }
-  const session = forceSession || recVideoSession;
   recVideoState.value = "idle";
-  let micPath: string | null = null;
-  const wav = await stopRecMicToWav();
-  if (wav && (res.dir || session)) {
-    try {
-      micPath = await invoke<string>("save_audio_wav_in", {
-        dataUrl: wav,
-        dir: res.dir || session?.dir,
-        name: "mic.wav",
-      });
-    } catch (e) { recVideoMsg.value = "麦克风保存失败：" + e; }
-  }
-  recVideoResult.value = { ...res, micPath };
-  recVideoMsg.value = res.message + (micPath ? "；麦克风已保存 mic.wav" : "；无麦克风音频");
+  recVideoResult.value = res;
+  recVideoMsg.value = res.message;
   recVideoSession = null;
   // 进入标记/转写/导出阶段：读取本次会话已有标记
   notesExport.value = null;
   await loadSessionMarks(res.dir);
   await showMainWindow();
-  toast(res.message + (micPath ? "（含麦克风轨）" : ""));
+  toast(res.message);
 }
 async function stopScreenRecording() {
   if (recVideoState.value !== "recording") return;
@@ -2052,7 +1936,6 @@ async function stopScreenRecording() {
   } catch (e) {
     recVideoState.value = "idle";
     recVideoMsg.value = "停止录屏失败：" + e;
-    cleanupRecMic();
   }
 }
 
@@ -2882,7 +2765,7 @@ const transcriptItems = computed(() => {
   }
   if (sessionAsr.value?.intro) out.push({ label: "录屏 · 开场", meta: "按标记分段", text: sessionAsr.value.intro });
   if (sessionAsr.value?.transcript) out.push({ label: "录屏 · 口述", meta: "按标记分段", text: sessionAsr.value.transcript });
-  if (transcript.value) out.push({ label: "麦克风录音", meta: `${segments.value.length} 段`, text: transcript.value });
+  if (transcript.value) out.push({ label: "录音", meta: `${segments.value.length} 段`, text: transcript.value });
   return out;
 });
 function copyAllTranscripts() {
@@ -3310,13 +3193,25 @@ function copyAllTranscripts() {
             </div>
           </div>
 
+          <!-- 声音来源开关：录音转写与录屏讲解共用 -->
+          <div class="src-bar" role="group" aria-label="声音来源开关">
+            <span class="src-label">声音来源</span>
+            <button class="src-toggle" :class="{ on: micOn }" :aria-pressed="micOn" @click="toggleMic">
+              <i class="dot"></i>打开麦克风<em>{{ micOn ? '已开' : '已关' }}</em>
+            </button>
+            <button class="src-toggle" :class="{ on: sysOn }" :aria-pressed="sysOn" @click="toggleSys">
+              <i class="dot"></i>打开系统声音<em>{{ sysOn ? '已开' : '已关' }}</em>
+            </button>
+            <span class="src-tip">{{ micOn && sysOn ? '两路都录：系统声音 + 麦克风自动混成一条音轨' : micOn ? '只录麦克风' : sysOn ? '只录系统声音' : '至少打开一个声音来源' }}</span>
+          </div>
+
           <div class="voice-grid">
             <div class="stack">
               <!-- 呼吸环：麦克风录音转写 -->
               <section class="card">
                 <div class="card-head">
                   <h2>录音转写</h2>
-                  <span class="card-meta">麦克风录音 · 固定走本地 whisper.cpp（离线）</span>
+                  <span class="card-meta">系统声音/麦克风按上方开关采集 · 固定走本地 whisper.cpp（离线）</span>
                   <span class="spacer"></span>
                   <span class="chip">{{ recState === 'recording' ? '录音中 ' + fmtElapsed(recElapsed) : recState === 'transcribing' ? '转写中…' : '待机' }}</span>
                 </div>
@@ -3335,7 +3230,7 @@ function copyAllTranscripts() {
                   <div class="wave" :class="{ live: recState === 'recording' }" aria-hidden="true">
                     <i v-for="(h, i) in wave" :key="i" :style="{ height: h + 'px' }"></i>
                   </div>
-                  <p class="voice-meta">{{ recMessage || '点「开始录音」用麦克风讲解；停止时音频存成 16k WAV，再交给所选引擎转写。' }}</p>
+                  <p class="voice-meta">{{ recMessage || '点「开始录音」后按上方开关录系统声音和/或麦克风；停止时混成 16k WAV，再交给本地 whisper.cpp 转写。' }}</p>
                 </div>
                 <div class="env-line" :class="{ ok: whisperReady }">
                   whisper 环境：{{ whisperMsg || '未检测' }}
@@ -3357,7 +3252,7 @@ function copyAllTranscripts() {
               <section class="card">
                 <div class="card-head">
                   <h2>录屏讲解</h2>
-                  <span class="card-meta">全屏视频 + 系统声 + 麦克风</span>
+                  <span class="card-meta">全屏视频 + 系统声音 + 麦克风（按上方开关）</span>
                   <span class="spacer"></span>
                   <span v-if="recVideoState === 'recording'" class="chip warn">录制中 {{ fmtElapsed(recVideoElapsed) }}</span>
                 </div>

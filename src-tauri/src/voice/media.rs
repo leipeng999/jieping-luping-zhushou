@@ -68,15 +68,19 @@ pub fn mux_audio_into_video(ff: &Path, video: &Path, tracks: &[PathBuf], out: &P
         cmd.arg("-i").arg(t);
     }
     if tracks.len() == 1 {
-        cmd.args(["-map", "0:v:0", "-map", "1:a:0"]);
+        // 单轨：补静音到视频长度，避免音轨比视频短时 -shortest 把画面提前截断
+        cmd.args(["-map", "0:v:0", "-map", "1:a:0", "-af", "apad"]);
     } else {
         let mut chain = String::new();
         for i in 1..=tracks.len() {
             chain.push_str(&format!("[{}:a]", i));
         }
-        chain.push_str(&format!("amix=inputs={}:duration=longest:normalize=0[a]", tracks.len()));
+        chain.push_str(&format!(
+            "amix=inputs={}:duration=longest:normalize=0[a];[a]apad[aout]",
+            tracks.len()
+        ));
         cmd.arg("-filter_complex").arg(chain);
-        cmd.args(["-map", "0:v:0", "-map", "[a]"]);
+        cmd.args(["-map", "0:v:0", "-map", "[aout]"]);
     }
     cmd.args(["-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart"]);
     cmd.arg(out);

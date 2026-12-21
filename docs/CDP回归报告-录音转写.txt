@@ -1,0 +1,12 @@
+PASS V1 录音转写页有「打开麦克风」「打开系统声音」两个开关，默认都开
+PASS V2 关掉麦克风：开关变灰、提示只录系统声音、记忆到本机
+PASS V3 两个开关都关：点「开始录音」被拦下并提示，未调用后端
+PASS V4 重新打开两个开关：恢复双开且本机记住
+PASS V5 双开录音：后端收到 mic=true、systemAudio=true，进入录音中且电平在刷波形
+PASS V6 停止录音：调用停止接口，混音 WAV 交给 whisper 转写并显示分段
+PASS V7 只开麦克风录音：后端收到 mic=true、systemAudio=false，提示只录麦克风
+PASS V8 双开录屏：后端收到 systemAudio=true、mic=true，按钮变停止录屏；点停止调用 stop_recording
+PASS V9 录屏结束：结果区显示系统声轨与麦克风轨，提示已合入视频
+PASS V10 只开系统声音录屏：后端收到 systemAudio=true、mic=false，提示按开关不录麦克风
+
+TOTAL 10 · PASSED 10 · FAILED 0

@@ -1,5 +1,31 @@
 # 变更记录
 
+## 0.6.0 增量修复（录音/录屏双路有声 + 声音开关，2026-12-21，自测通过）
+
+需求：录音、录屏都要有声音，系统声音和麦克风声音都必须有，并在「录音转写」里加「打开麦克风」「打开系统声音」两个开关按钮（默认都开；两处共用；都关时拦截并提示至少打开一个）。
+
+### 根因（为什么之前没声音）
+- **系统声回环根本没起来**：`wasapi 0.24` 要求「播放设备 + 采集流 `Direction::Capture`」才带 `LOOPBACK` 标志；旧代码初始化传 `Direction::Render`，变成普通播放流，取采集客户端失败 → `system.wav` 无数据。
+- **麦克风永远进不了录屏 mp4**：麦克风由隐藏的 WebView 浏览器采集，且停止顺序颠倒（后端先 `mux_session_audio` 合成音轨，前端之后才写 `mic.wav`）；隐藏窗口下浏览器采集也可能被暂停。
+- **录音转写原先只有麦克风**：走浏览器 `getUserMedia`，完全不录系统声音。
+
+### 改动
+- `src-tauri/src/recording.rs`
+  - 统一后端 WASAPI 采集两路：系统声回环（Render 设备 + Capture 流）与麦克风（Capture 设备 + Capture 流），各自写 WAV；回环静音段按墙钟补零，时间轴连续不漂移。
+  - 录屏 `start_recording` 新增 `mic` 开关参数，`RecordingStart/Stop` 增加 `micPath / micMessage`；停止时两路音频已收尾后再 `amix` 合入 mp4（系统声+麦克风为一条音轨，分轨文件保留）。
+  - 新增 `start_audio_recording(mic, systemAudio)` / `stop_audio_recording()` / `audio_input_level()`：按开关采集，停止时本地重采样混成 16k 单声道 WAV（不依赖 ffmpeg）供 whisper/云端转写，并返回分轨路径与时长。
+  - 两个开关都关、或所选声源全部采集失败时直接报错（不留无声文件）；单路失败时另一路继续并在提示里写明；录音设备初始化等待放宽到 6 秒（首次开麦/蓝牙/USB 设备可能慢）。
+  - 单测新增：双路混音叠加与重采样、单轨/双轨限幅、空轨拒绝、开关校验；真机 `#[ignore]` 测试：两路真实采集（峰值非零）、双开录音混音 WAV 有声、双开录屏 mp4 内含音轨（均已在本机实测通过）。
+- `src-tauri/src/voice/media.rs`：`mux_audio_into_video` 单轨加 `-af apad`、多轨混音后 `apad` 补静音到视频长度，避免音轨较短时 `-shortest` 提前截断画面。
+- `src/components/Workbench.vue`：录音转写页顶部新增「声音来源」条与「打开麦克风」「打开系统声音」两个开关按钮（显示已开/已关、`aria-pressed`，选择记在 localStorage，默认都开）；录音改调 `start_audio_recording`，波形由 `audio_input_level` 实时驱动，停止后把混音 WAV 交给本地 whisper；录屏改调 `start_recording { mic, systemAudio }`，删除前端浏览器麦克风采集与结束时写 `mic.wav` 的逻辑。
+- `src/styles.css`：开关条与胶囊按钮样式。
+
+### 自测（本会话）
+- `bash ../build-gnu.sh test`：**71 passed / 0 failed / 6 ignored**；真机 ignored 另跑通过：`unlocked_audio_capture`（系统声峰值 0.059、麦克风峰值 1.03）、`unlocked_end_to_end`（1.7s 混音 WAV 有声；1.9s mp4 内含音轨，系统声+麦克风 2 条轨合成）。
+- CDP 无头 Edge 对真实 `dist`：新增录音转写开关回归 **10/10**；全量 **72/72**、主画布缩放 **12/12**、托盘面板 **7/7** 无回归；截图 `docs/验收截图-增量修复/11-录音转写声音开关.png`、`12-录屏双轨完成.png`。
+- 产物：新 exe 已替换 `output/屏幕标注-v0.6.0-修复版-便携版/`，修复版 zip 已重打、`SHA256SUMS-fix.txt` 已更新。
+- **待真机点验**：真机点开两个开关，录一段「系统声音+麦克风」和录屏，确认扬声器里的系统声与人声都进了文件。
+
 ## 0.6.0 增量修复（修复版，2026-12-21，自测通过、待真机验）
 
 按真机反馈的三项问题逐项只改对应处（本地提交：① `2a92298`、② `3f5c560`、③ 托盘面板提交）：

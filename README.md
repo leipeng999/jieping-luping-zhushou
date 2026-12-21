@@ -13,6 +13,7 @@ Windows 优先的「截屏 + 批注 + 长截图 + GIF 录制 + 历史库 + 录�
 ## 当前进度（如实记录）
 
 - **v0.6.0 全部落地**：对象层画布（序号/贴纸/文字描边阴影/选择与撤销）、贴纸面板与本机贴纸库、历史库左右工作区（置顶/另存/批量删/导入/重新编辑）、设置中心七分组、固定区域预设与多全局热键、延时截图（倒计时浮窗 + 白闪）、覆盖层取字模式与 OCR 双引擎、OCR 结果弹窗、长截图底部工具条、GIF 截图页、原生文件对话框。
+- **录音/录屏双路声音（2026-12-21，自测通过、待真机验）**：录音转写与录屏的系统声音 + 麦克风统一由后端 WASAPI 采集（修复系统声回环方向错误、修复麦克风合不进 mp4 的停止顺序问题）；「录音转写」页新增「打开麦克风」「打开系统声音」两个开关（默认都开、录音与录屏共用、都关时拦截提示）。自测：cargo 71 passed / 6 ignored（含两项真机采集与端到端测试实测通过），CDP 全量 72 + 缩放 12 + 托盘 7 + 录音开关 10 全过。
 - **修复版增量修复（2026-12-21，自测通过、待真机验）**：① 长截图自动滚动改 `SendInput` 注入真实滚轮（不再报「不支持访问」）；② 截屏批注主画布滚轮无级缩放（鼠标锚点，适应~800%）、右上角缩放条、`+ - 0 1` 快捷键、放大后中键拖动平移；③ 托盘面板 340×300 下底部提示与「拖出整批 / 清空」不再被挤成两行，拖拽期间提示常驻并防重复触发。最新产物 `output/屏幕标注-v0.6.0-修复版-便携版/screen-annotator-v0.6.0-修复版.exe`，校验见 `output/SHA256SUMS-fix.txt`；测试：cargo 67 passed / 4 ignored，CDP 全量 72 + 缩放 12 + 托盘 7 全过（详见 `docs/自动化验收记录.md` 增量修复一节）。
 - **v0.5.0 已有能力保留**：覆盖层选区下方快捷工具条（小工具快改 / 完成进画布两条路径）、本地 OCR 与翻译、TC3 签名日期修复、腾讯云密钥本机配置（`config.json`，只写不回显）。
 - **自动化证据（v0.6.0）**：
@@ -114,7 +115,7 @@ Windows 优先的「截屏 + 批注 + 长截图 + GIF 录制 + 历史库 + 录�
 - 设置/热键/平台：`get_settings` `set_settings` `get_hotkey_status` `get_hotkey_info` `set_hotkey` `get_action_hotkeys` `set_action_hotkey` `capture_region_preset` `refresh_hotkeys_and_tray` `show_tray` `hide_tray` `show_main_window` `get_app_paths` `open_folder` `get_autostart` `set_autostart`
 - 贴纸/对话框/辅助窗：`list_custom_stickers` `import_sticker` `delete_sticker` `pick_image_files` `pick_save_path` `open_countdown` `cancel_countdown` `trigger_flash` `close_flash`
 - GIF：`check_gif_env` `start_gif_recording`
-- 录音/转写：`check_whisper` `save_audio_wav` `save_audio_wav_in` `transcribe_audio` `transcribe_media` `get_asr_config` `set_asr_config` `check_recording_env` `start_recording` `stop_recording` `recording_status` `set_mic_offset`
+- 录音/转写：`check_whisper` `save_audio_wav` `save_audio_wav_in` `transcribe_audio` `transcribe_media` `get_asr_config` `set_asr_config` `check_recording_env` `start_recording` `stop_recording` `start_audio_recording` `stop_audio_recording` `audio_input_level` `recording_status` `set_mic_offset`
 - 标记/说明：`add_mark` `list_marks` `update_mark_text` `merge_mark` `delete_mark` `transcribe_session` `export_recording_notes` `export_session`
 
 ## 自动化测试（后端 `cargo test --lib`：63 passed / 0 failed / 3 ignored）

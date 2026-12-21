@@ -51,6 +51,7 @@ pub fn run() {
         }))
         .manage(OverlayState(std::sync::Mutex::new(None)))
         .manage(recording::RecordingState(std::sync::Mutex::new(None)))
+        .manage(recording::AudioRecordingState(std::sync::Mutex::new(None)))
         .manage(aux_windows::CountdownState(std::sync::Mutex::new(None)))
         .setup(|app| {
             // 托盘常驻 + 全局热键 Alt+A（失败不阻断启动，前端读取真实状态）
@@ -111,6 +112,9 @@ pub fn run() {
             recording::check_recording_env,
             recording::start_recording,
             recording::stop_recording,
+            recording::start_audio_recording,
+            recording::stop_audio_recording,
+            recording::audio_input_level,
             recording::recording_status,
             save_audio_wav_in,
             recording::set_mic_offset,
