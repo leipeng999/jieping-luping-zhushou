@@ -238,6 +238,18 @@ let cropBefore: FullSnap | null = null;
 let pendingTextPos: { x: number; y: number } | null = null;
 let editingTextId: string | null = null;
 
+// ---- 主画布缩放 / 平移（滚轮缩放、按钮、中键拖动）----
+const SHOT_ZOOM_MAX = 8;
+const shotViewRef = ref<HTMLElement | null>(null);     // .canvas-view（量可用宽度）
+const shotScrollRef = ref<HTMLElement | null>(null);   // .canvas-scroll（真正滚动/平移的容器）
+const shotNW = ref(0);      // 画布自然宽（图像像素）
+const shotNH = ref(0);      // 画布自然高
+const shotZoom = ref(0);    // 0 = 适应窗口；>0 = 相对自然像素的缩放倍数（1 = 100%）
+const shotViewW = ref(0);
+const winH = ref(typeof window !== "undefined" ? window.innerHeight : 800);
+let shotPanning = false, shotPanX = 0, shotPanY = 0, shotPanSL = 0, shotPanST = 0;
+let shotRO: ResizeObserver | null = null;
+
 interface FullSnap { w: number; h: number; img: ImageData; objects: EditorObj[] }
 type HistEntry =
   | { kind: "objects"; before: EditorObj[]; after: EditorObj[] }
@@ -256,6 +268,87 @@ function toCanvas(e: MouseEvent) {
     x: (e.clientX - rect.left) * (c.width / rect.width),
     y: (e.clientY - rect.top) * (c.height / rect.height),
   };
+}
+// 适应窗口的缩放倍数：小图不放大（最多 100%），大图按可用宽高等比缩小
+const shotFitScale = computed(() => {
+  const nw = shotNW.value, nh = shotNH.value;
+  if (!nw || !nh) return 1;
+  const availW = Math.max(120, shotViewW.value - 32);
+  const availH = Math.max(180, winH.value - 360);
+  return Math.min(1, availW / nw, availH / nh);
+});
+const shotScale = computed(() => (shotZoom.value > 0 ? shotZoom.value : shotFitScale.value));
+const shotZoomText = computed(() => Math.round(shotScale.value * 100) + "%");
+const shotAtMin = computed(() => shotScale.value <= shotFitScale.value + 0.001);
+const shotAtMax = computed(() => shotScale.value >= SHOT_ZOOM_MAX - 0.001);
+const shotCanvasStyle = computed(() => {
+  const nw = shotNW.value, nh = shotNH.value;
+  if (!nw || !nh) return {};
+  const s = shotScale.value;
+  return {
+    width: Math.round(nw * s * 100) / 100 + "px",
+    height: Math.round(nh * s * 100) / 100 + "px",
+  };
+});
+/** 设置主画布缩放：z 为 "fit" 或倍数；anchor 为视口坐标（滚轮缩放时保持鼠标下的画面点不动） */
+function applyShotZoom(z: number | "fit", anchor?: { x: number; y: number }) {
+  const fit = shotFitScale.value;
+  const target = z === "fit" || z <= fit + 0.001 ? 0 : Math.min(SHOT_ZOOM_MAX, Math.max(fit, z));
+  const newScale = target > 0 ? target : fit;
+  const view = shotScrollRef.value, cv = canvasRef.value;
+  if (!view || !cv) { shotZoom.value = target; return; }
+  const oldScale = shotScale.value || 1;
+  const vr = view.getBoundingClientRect();
+  const cr = cv.getBoundingClientRect();
+  const ax = anchor ? anchor.x : vr.left + view.clientWidth / 2;
+  const ay = anchor ? anchor.y : vr.top + view.clientHeight / 2;
+  const nx = (ax - cr.left) / oldScale; // 锚点在画布上的自然像素坐标
+  const ny = (ay - cr.top) / oldScale;
+  shotZoom.value = target;
+  void nextTick(() => {
+    const v = shotScrollRef.value, c = canvasRef.value;
+    if (!v || !c) return;
+    if (target === 0) { v.scrollLeft = 0; v.scrollTop = 0; return; }
+    // 画布尺寸更新后，滚到让同一个自然像素点仍停在锚点位置
+    const vr2 = v.getBoundingClientRect();
+    const wantX = Math.min(Math.max(ax, vr2.left), vr2.right);
+    const wantY = Math.min(Math.max(ay, vr2.top), vr2.bottom);
+    const cr2 = c.getBoundingClientRect();
+    v.scrollLeft += cr2.left + nx * newScale - wantX;
+    v.scrollTop += cr2.top + ny * newScale - wantY;
+  });
+}
+function shotZoomStep(dir: number) {
+  applyShotZoom(shotScale.value * (dir > 0 ? 1.25 : 1 / 1.25));
+}
+function shotZoomSet(z: number) { applyShotZoom(z); }
+function shotZoomFit() { applyShotZoom("fit"); }
+function onShotWheel(e: WheelEvent) {
+  if (!hasShot.value || !e.deltaY) return;
+  e.preventDefault();
+  const dy = e.deltaMode === 1 ? e.deltaY * 40 : e.deltaY;
+  const factor = Math.exp(-Math.max(-300, Math.min(300, dy)) * 0.0015);
+  applyShotZoom(shotScale.value * factor, { x: e.clientX, y: e.clientY });
+}
+function onShotPanStart(e: MouseEvent) {
+  if (e.button !== 1 || !hasShot.value) return;
+  const v = shotScrollRef.value;
+  if (!v) return;
+  e.preventDefault();
+  shotPanning = true;
+  shotPanX = e.clientX; shotPanY = e.clientY;
+  shotPanSL = v.scrollLeft; shotPanST = v.scrollTop;
+}
+function onShotPanMove(e: MouseEvent) {
+  if (!shotPanning) return;
+  const v = shotScrollRef.value;
+  if (!v) return;
+  v.scrollLeft = shotPanSL - (e.clientX - shotPanX);
+  v.scrollTop = shotPanST - (e.clientY - shotPanY);
+}
+function onWinResize() {
+  winH.value = window.innerHeight;
+  shotViewW.value = shotViewRef.value?.clientWidth || 0;
 }
 function syncUndoCounts() { undoCount.value = undoStack.length; redoCount.value = redoStack.length; }
 function clone<T>(v: T): T { return JSON.parse(JSON.stringify(v)) as T; }
@@ -365,7 +458,13 @@ async function putImageToCanvas(img: HTMLImageElement, savedPath: string) {
   draftObj = null; drawing = false; drawMode = "";
   pendingTextPos = null; editingTextId = null;
   tool.value = "cursor"; toolName.value = "选择";
+  shotZoom.value = 0;
   redraw();
+  void nextTick(() => {
+    const v = shotScrollRef.value;
+    if (v) { v.scrollLeft = 0; v.scrollTop = 0; }
+    onWinResize();
+  });
 }
 
 /** 把位图底 + 所有对象烘焙到一个离屏 canvas（保存/复制/导出用，不含选中框等界面元素） */
@@ -385,6 +484,8 @@ function redraw() {
   if (!cv || !baseCanvas) return;
   if (cv.width !== baseCanvas.width) cv.width = baseCanvas.width;
   if (cv.height !== baseCanvas.height) cv.height = baseCanvas.height;
+  if (shotNW.value !== cv.width) shotNW.value = cv.width;
+  if (shotNH.value !== cv.height) shotNH.value = cv.height;
   const ctx = cv.getContext("2d")!;
   ctx.clearRect(0, 0, cv.width, cv.height);
   ctx.drawImage(baseCanvas, 0, 0);
@@ -867,7 +968,7 @@ function onUp(e: MouseEvent) {
 }
 function onLeave() { if (drawMode) finishDraw(); }
 // 鼠标移出画布后在窗口外松开：window 上兜底复位，避免卡在 move/resize/draw 状态
-function onWinUp() { if (drawMode) finishDraw(); }
+function onWinUp() { shotPanning = false; if (drawMode) finishDraw(); }
 function onDblClick(e: MouseEvent) {
   if (!hasShot.value || tool.value !== "cursor") return;
   const p = toCanvas(e);
@@ -2580,6 +2681,13 @@ function onKeydown(e: KeyboardEvent) {
     if (e.key === "-" || e.key === "_") { e.preventDefault(); zoomStep(-1); return; }
     if (e.key === "0") { e.preventDefault(); longZoom.value = 0; return; }
   }
+  // 主画布缩放：+ / - 缩放，0 适应窗口，1 原始 100%
+  if (mode.value === "shot" && hasShot.value) {
+    if (e.key === "+" || e.key === "=") { e.preventDefault(); shotZoomStep(1); return; }
+    if (e.key === "-" || e.key === "_") { e.preventDefault(); shotZoomStep(-1); return; }
+    if (e.key === "0") { e.preventDefault(); shotZoomFit(); return; }
+    if (e.key === "1") { e.preventDefault(); shotZoomSet(1); return; }
+  }
   // 主画布：选中对象后 Delete 删除 / 方向键微移（Shift 10px）
   if (mode.value === "shot" && hasShot.value && selectedId.value && tool.value === "cursor") {
     if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); deleteSelectedObj(); return; }
@@ -2618,6 +2726,13 @@ function onKeydown(e: KeyboardEvent) {
 onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
   window.addEventListener("mouseup", onWinUp);
+  window.addEventListener("mousemove", onShotPanMove);
+  window.addEventListener("resize", onWinResize);
+  if (typeof ResizeObserver !== "undefined" && shotViewRef.value) {
+    shotRO = new ResizeObserver(() => { shotViewW.value = shotViewRef.value?.clientWidth || 0; });
+    shotRO.observe(shotViewRef.value);
+  }
+  onWinResize();
   // 恢复 100% 缩放；若 WebView 渲染宽度与窗口物理宽度不一致（高 DPI 环境），按比例用 CSS zoom 适配
   getCurrentWebview().setZoom(1).catch(() => { /* ignore */ });
   try {
@@ -2731,6 +2846,9 @@ onMounted(async () => {
 onUnmounted(() => {
   window.removeEventListener("keydown", onKeydown);
   window.removeEventListener("mouseup", onWinUp);
+  window.removeEventListener("mousemove", onShotPanMove);
+  window.removeEventListener("resize", onWinResize);
+  if (shotRO) { shotRO.disconnect(); shotRO = null; }
   if (unlistenHotkey) { try { unlistenHotkey(); } catch { /* ignore */ } }
   if (unlistenCrop) { try { unlistenCrop(); } catch { /* ignore */ } }
   if (unlistenOverlayAction) { try { unlistenOverlayAction(); } catch { /* ignore */ } }
@@ -2980,10 +3098,18 @@ function copyAllTranscripts() {
               <!-- 贴纸面板：选择「贴纸」工具后展开；内置分类 + 自定义导入 -->
               <StickerPanel v-if="tool === 'sticker'" :selected="currentSticker" @pick="onPickSticker" @toast="toast" />
 
-              <!-- 画布展示区 -->
-              <div class="canvas-view">
-                <div v-if="hasShot" class="canvas-wrap">
-                  <canvas ref="canvasRef" @mousedown="onDown" @mousemove="onMove" @mouseup="onUp" @mouseleave="onLeave"></canvas>
+              <!-- 画布展示区（滚轮缩放 / 中键拖动平移 / 右上角缩放条） -->
+              <div ref="shotViewRef" class="canvas-view">
+                <div v-if="hasShot" class="canvas-zoom" role="group" aria-label="画布缩放">
+                  <button class="cz-btn" :disabled="shotAtMin" title="缩小（快捷键 -）" aria-label="缩小画布" @click="shotZoomStep(-1)">−</button>
+                  <button class="cz-pct" :title="'当前缩放 ' + shotZoomText + '，点击切到 100% 原始像素（快捷键 1）'" @click="shotZoomSet(1)">{{ shotZoomText }}</button>
+                  <button class="cz-btn" :disabled="shotAtMax" title="放大（快捷键 +）" aria-label="放大画布" @click="shotZoomStep(1)">+</button>
+                  <button class="cz-fit" :class="{ on: shotZoom === 0 }" title="适应窗口（快捷键 0）" @click="shotZoomFit()">适应</button>
+                </div>
+                <div v-if="hasShot" ref="shotScrollRef" class="canvas-scroll" @wheel="onShotWheel" @mousedown="onShotPanStart">
+                  <div class="canvas-wrap">
+                    <canvas ref="canvasRef" :style="shotCanvasStyle" @mousedown="onDown" @mousemove="onMove" @mouseup="onUp" @mouseleave="onLeave"></canvas>
+                  </div>
                 </div>
                 <div v-else class="canvas-empty">
                   <span class="ce-icon" aria-hidden="true">
@@ -2996,7 +3122,7 @@ function copyAllTranscripts() {
               </div>
 
               <div class="canvas-foot">
-                <span>当前工具：{{ toolName }}<span class="dot-sep"></span>Ctrl + S 保存<span class="dot-sep"></span>Ctrl + C 复制</span>
+                <span>当前工具：{{ toolName }}<span class="dot-sep"></span>Ctrl + S 保存<span class="dot-sep"></span>Ctrl + C 复制<span class="dot-sep"></span>滚轮缩放 · 放大后中键拖动平移</span>
                 <span class="canvas-foot-ops">
                   <span class="save-state">{{ dirty ? '有未保存修改' : lastSavedPath ? '已保存：' + lastSavedPath : '尚未保存' }}</span>
                   <button class="btn sm" :disabled="!hasShot" title="复制 PNG 到剪贴板（Ctrl+C）" @click="copyShot">复制 PNG</button>
