@@ -223,6 +223,9 @@ mod win {
             let source: IDropSource = FileDropSource.into();
             let mut effect = DROPEFFECT_NONE;
             let hr = DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect);
+            // 先释放 COM 对象，再 OleUninitialize，避免卸载 OLE 后再 Release
+            drop(source);
+            drop(data);
             let _ = GlobalFree(Some(h));
             OleUninitialize();
             if hr.is_ok() && effect.0 != DROPEFFECT_NONE.0 {

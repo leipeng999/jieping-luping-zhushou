@@ -27,10 +27,11 @@ const recent = computed(() => items.value.slice(-2).reverse());
 const preview = computed<BatchItem | null>(() => items.value.find((i) => i.id === previewId.value) || null);
 const previewIndex = computed(() => items.value.findIndex((i) => i.id === previewId.value));
 
-function say(text: string) {
+/// ms=0 时保持显示，直到下一次 say() 覆盖（拖拽中提示不提前消失）
+function say(text: string, ms = 2400) {
   msg.value = text;
-  if (msgTimer) clearTimeout(msgTimer);
-  msgTimer = setTimeout(() => (msg.value = ""), 2400);
+  if (msgTimer) { clearTimeout(msgTimer); msgTimer = null; }
+  if (ms > 0) msgTimer = setTimeout(() => (msg.value = ""), ms);
 }
 
 async function loadThumbs() {
@@ -124,15 +125,20 @@ async function clearAll() {
 }
 
 // 整批/单张拖出：按住即进入系统拖放（DoDragDrop + CF_HDROP），拖到资源管理器/聊天窗口即落地为真实文件
+const dragBusy = ref(false);
 async function dragOut(ids?: string[]) {
+  if (dragBusy.value) return; // 拖拽未结束前忽略重复按下，避免并发启动两次系统拖放
   if (!items.value.length) { say("批次为空，先截几张图"); return; }
-  say("按住拖到资源管理器或聊天窗口后松手…");
+  dragBusy.value = true;
+  say("拖到资源管理器或聊天窗口后松手（Esc 取消）…", 0);
   try {
     const r = await invoke<string>("drag_out_batch", { ids: ids && ids.length ? ids : null });
     say(r);
   } catch (e) {
     say("拖出失败：" + e);
     // 兜底：提示可用复制图片
+  } finally {
+    dragBusy.value = false;
   }
 }
 
@@ -223,7 +229,7 @@ onUnmounted(() => {
         还没有素材。<br />截屏后按 Ctrl+S 保存，会自动加入本批；<br />可连续切窗口截多张，再整批处理。
       </div>
       <div class="foot">
-        <span class="hint">点缩略图预览 · 右键删除 · 按住「拖」可拖出</span>
+        <span class="hint">点图预览 · 右键删除 · 按住「拖」拖出</span>
         <span class="foot-btns">
           <button :disabled="!items.length" title="按住拖到资源管理器 / 聊天窗口，一次拖出本批全部文件" @mousedown.left.prevent="dragOut()">拖出整批</button>
           <button :disabled="!items.length" @click="clearAll">清空</button>
@@ -279,12 +285,17 @@ button:disabled { opacity: .42; cursor: default; }
 }
 .mini-loading, .pv-loading { color: var(--ink-3, #7f8da0); font-size: 11px; }
 .empty { flex: 1; display: flex; align-items: center; justify-content: center; text-align: center; color: var(--ink-3, #7f8da0); line-height: 1.8; font-size: 11.5px; padding: 0 12px; }
-.foot { display: flex; align-items: center; justify-content: space-between; padding: 0 2px; }
-.hint { color: var(--ink-3, #7f8da0); font-size: 10.5px; }
+.foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 0 2px; }
+.hint {
+  flex: 1 1 auto; min-width: 0; color: var(--ink-3, #7f8da0); font-size: 10.5px; line-height: 1.3;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.foot button { white-space: nowrap; flex: none; }
 .pv { flex: 1; min-height: 0; background: #eaf0f8; border-radius: 12px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
 .pv-img { max-width: 100%; max-height: 100%; object-fit: contain; }
 .pvnav { display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 11px; color: var(--ink-2, #4d5d70); font-variant-numeric: tabular-nums; }
 .acts { display: flex; flex-wrap: wrap; gap: 5px; justify-content: center; }
+.acts button { white-space: nowrap; }
 .acts .pri {
   color: #fff; font-weight: 600;
   background: linear-gradient(180deg, rgba(86, 156, 255, .95), rgba(40, 114, 241, .95));
@@ -300,7 +311,10 @@ button:disabled { opacity: .42; cursor: default; }
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .4), 0 4px 10px -6px rgba(40, 114, 241, .8);
 }
 .drag-dot:active { cursor: grabbing; }
-.foot-btns { display: flex; gap: 4px; }
-.msg { height: 14px; font-size: 10.5px; color: #1f8076; text-align: center; opacity: 0; transition: opacity .15s; line-height: 14px; }
+.foot-btns { display: flex; gap: 4px; flex: 0 0 auto; }
+.msg {
+  min-height: 14px; padding: 0 2px; font-size: 10.5px; color: #1f8076; text-align: center;
+  opacity: 0; transition: opacity .15s; line-height: 14px; overflow-wrap: anywhere;
+}
 .msg.on { opacity: 1; }
 </style>
