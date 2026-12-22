@@ -1,0 +1,401 @@
+// 纯绘制/命中/缩放函数（不依赖 Vue，便于复用与回归）
+import { EditorObj, TextStyle, Pt, bboxOf, contrastTextColor } from "./types";
+
+const imgCache = new Map<string, HTMLImageElement>();
+const imgLoading = new Map<string, boolean>();
+
+export function getCachedImage(src: string): HTMLImageElement | null {
+  const im = imgCache.get(src);
+  return im && im.complete && im.naturalWidth > 0 ? im : null;
+}
+
+export function ensureImage(src: string, onload?: () => void): HTMLImageElement | null {
+  const hit = getCachedImage(src);
+  if (hit) return hit;
+  if (!imgLoading.get(src)) {
+    imgLoading.set(src, true);
+    const im = new Image();
+    im.onload = () => {
+      imgCache.set(src, im);
+      imgLoading.set(src, false);
+      onload?.();
+    };
+    im.onerror = () => {
+      imgLoading.set(src, false);
+    };
+    im.src = src;
+  }
+  return null;
+}
+
+export function fontOf(style: Pick<TextStyle, "fontSize" | "bold">): string {
+  return `${style.bold ? "bold " : ""}${style.fontSize}px "Microsoft YaHei","Segoe UI",sans-serif`;
+}
+
+/** 按最大宽度把文字逐字折行（中文无空格也折；保留手动换行）。maxWidth 为文字本身可用宽度（不含 pad）。 */
+export function wrapTextLines(ctx: CanvasRenderingContext2D, text: string, style: TextStyle, maxWidth: number): string[] {
+  ctx.font = fontOf(style);
+  const limit = Math.max(style.fontSize, maxWidth);
+  const out: string[] = [];
+  for (const raw of text.split("\n")) {
+    if (!raw) { out.push(""); continue; }
+    let line = "";
+    for (const ch of raw) {
+      if (line && ctx.measureText(line + ch).width > limit) {
+        out.push(line);
+        line = ch === " " ? "" : ch;
+      } else {
+        line += ch;
+      }
+    }
+    out.push(line);
+  }
+  return out.length ? out : [""];
+}
+
+export function measureText(text: string, style: TextStyle, maxWidth?: number): { w: number; h: number } {
+  const cv = document.createElement("canvas");
+  const ctx = cv.getContext("2d")!;
+  ctx.font = fontOf(style);
+  const pad = Math.max(2, style.strokeWidth);
+  const lines = maxWidth && maxWidth > 0
+    ? wrapTextLines(ctx, text, style, Math.max(style.fontSize, maxWidth - pad * 2 - 2))
+    : text.split("\n");
+  let w = 0;
+  for (const ln of lines) w = Math.max(w, ctx.measureText(ln || " ").width);
+  return {
+    w: Math.ceil(w + pad * 2 + 2),
+    h: Math.ceil(lines.length * style.fontSize * 1.28 + pad * 2),
+  };
+}
+
+function arrowHead(ctx: CanvasRenderingContext2D, x1: number, y1: number, x2: number, y2: number, color: string, lw: number) {
+  const ang = Math.atan2(y2 - y1, x2 - x1);
+  const len = Math.max(12, lw * 4);
+  ctx.beginPath();
+  ctx.moveTo(x2, y2);
+  ctx.lineTo(x2 - len * Math.cos(ang - 0.5), y2 - len * Math.sin(ang - 0.5));
+  ctx.lineTo(x2 - len * Math.cos(ang + 0.5), y2 - len * Math.sin(ang + 0.5));
+  ctx.closePath();
+  ctx.fillStyle = color;
+  ctx.fill();
+}
+
+export function drawTextLines(ctx: CanvasRenderingContext2D, o: EditorObj) {
+  const st = o.style!;
+  const text = o.text || "";
+  const lh = st.fontSize * 1.28;
+  const pad = Math.max(2, st.strokeWidth);
+  // 边界钳制：文字框不超出图片范围。预览画布与导出离屏画布同尺寸，两条路径一致。
+  const canvasW = ctx.canvas.width || 0;
+  const canvasH = ctx.canvas.height || 0;
+  let drawX = Math.max(0, o.x);
+  let drawY = Math.max(0, o.y);
+  let availW = canvasW > 0 ? canvasW - drawX : (o.w || 0);
+  if (canvasW > 0 && availW < 120) { drawX = Math.max(0, canvasW - 120); availW = canvasW - drawX; }
+  const wrapW = o.w > 0 ? Math.min(o.w, availW) : availW;
+  const lines = wrapW > 0
+    ? wrapTextLines(ctx, text, st, Math.max(st.fontSize, wrapW - pad * 2 - 2))
+    : text.split("\n");
+  if (canvasH > 0) {
+    const totalH = lines.length * lh + pad * 2;
+    if (drawY + totalH > canvasH) drawY = Math.max(0, canvasH - totalH);
+  }
+  ctx.save();
+  ctx.font = fontOf(st);
+  ctx.textBaseline = "top";
+  ctx.textAlign = "left";
+  ctx.lineJoin = "round";
+  if (st.shadowEnabled) {
+    ctx.save();
+    ctx.shadowColor = st.shadowColor || "rgba(0,0,0,0.55)";
+    ctx.shadowBlur = st.shadowBlur;
+    ctx.shadowOffsetX = st.shadowX;
+    ctx.shadowOffsetY = st.shadowY;
+    ctx.fillStyle = st.color;
+    for (let i = 0; i < lines.length; i++) ctx.fillText(lines[i], drawX + pad, drawY + pad + i * lh);
+    ctx.restore();
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const tx = drawX + pad;
+    const ty = drawY + pad + i * lh;
+    if (st.strokeEnabled && st.strokeWidth > 0) {
+      ctx.save();
+      ctx.strokeStyle = st.strokeColor;
+      ctx.lineWidth = st.strokeWidth;
+      ctx.strokeText(lines[i], tx, ty);
+      ctx.restore();
+    }
+    ctx.fillStyle = st.color || o.color;
+    ctx.fillText(lines[i], tx, ty);
+  }
+  ctx.restore();
+}
+
+export function drawObject(ctx: CanvasRenderingContext2D, o: EditorObj) {
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  switch (o.kind) {
+    case "rect": {
+      ctx.strokeStyle = o.color;
+      ctx.lineWidth = o.width;
+      ctx.strokeRect(o.x, o.y, o.w, o.h);
+      break;
+    }
+    case "ellipse": {
+      ctx.strokeStyle = o.color;
+      ctx.lineWidth = o.width;
+      ctx.beginPath();
+      ctx.ellipse(o.x + o.w / 2, o.y + o.h / 2, Math.abs(o.w) / 2, Math.abs(o.h) / 2, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      break;
+    }
+    case "line": {
+      ctx.strokeStyle = o.color;
+      ctx.lineWidth = o.width;
+      ctx.beginPath();
+      ctx.moveTo(o.x, o.y);
+      ctx.lineTo(o.x + o.w, o.y + o.h);
+      ctx.stroke();
+      break;
+    }
+    case "arrow": {
+      const x2 = o.x + o.w, y2 = o.y + o.h;
+      ctx.strokeStyle = o.color;
+      ctx.fillStyle = o.color;
+      ctx.lineWidth = o.width;
+      ctx.beginPath();
+      ctx.moveTo(o.x, o.y);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      arrowHead(ctx, o.x, o.y, x2, y2, o.color, o.width);
+      break;
+    }
+    case "pen": {
+      const pts = o.points || [];
+      if (pts.length > 0) {
+        ctx.strokeStyle = o.color;
+        ctx.lineWidth = o.width;
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        if (pts.length === 1) ctx.lineTo(pts[0].x + 0.1, pts[0].y);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+        ctx.stroke();
+      }
+      break;
+    }
+    case "text": {
+      if (o.style) drawTextLines(ctx, o);
+      break;
+    }
+    case "seq": {
+      const b = bboxOf(o);
+      const r = Math.min(b.w, b.h) / 2;
+      const cx = b.x + r, cy = b.y + r;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fillStyle = o.color;
+      ctx.fill();
+      ctx.strokeStyle = "rgba(255,255,255,0.92)";
+      ctx.lineWidth = Math.max(2, r * 0.12);
+      ctx.stroke();
+      ctx.fillStyle = contrastTextColor(o.color);
+      ctx.font = `bold ${Math.round(r * 1.18)}px "Segoe UI","Microsoft YaHei",sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(String(o.number ?? 1), cx, cy + 0.5);
+      break;
+    }
+    case "sticker": {
+      const b = bboxOf(o);
+      if (o.emoji) {
+        ctx.font = `${Math.min(b.w, b.h) * 0.94}px "Segoe UI Emoji","Apple Color Emoji","Microsoft YaHei",sans-serif`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = o.color || "#000";
+        ctx.fillText(o.emoji, b.x + b.w / 2, b.y + b.h / 2 + b.h * 0.03);
+      } else if (o.src) {
+        const im = ensureImage(o.src);
+        if (im) {
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = "high";
+          ctx.drawImage(im, b.x, b.y, b.w, b.h);
+        } else {
+          ctx.strokeStyle = "rgba(74,158,255,0.6)";
+          ctx.setLineDash([4, 3]);
+          ctx.strokeRect(b.x, b.y, b.w, b.h);
+        }
+      }
+      break;
+    }
+  }
+  ctx.restore();
+}
+
+export type Handle = "nw" | "ne" | "se" | "sw";
+
+const HANDLE_TOL = 9;
+const HIT_PAD = 8;
+
+export function handlePoints(o: EditorObj): Record<Handle, Pt> {
+  const b = bboxOf(o);
+  return {
+    nw: { x: b.x, y: b.y },
+    ne: { x: b.x + b.w, y: b.y },
+    se: { x: b.x + b.w, y: b.y + b.h },
+    sw: { x: b.x, y: b.y + b.h },
+  };
+}
+
+/** 命中选中对象的缩放手柄 */
+export function hitHandle(o: EditorObj, px: number, py: number): Handle | null {
+  const hs = handlePoints(o);
+  for (const k of ["nw", "ne", "se", "sw"] as Handle[]) {
+    const p = hs[k];
+    if (Math.abs(px - p.x) <= HANDLE_TOL && Math.abs(py - p.y) <= HANDLE_TOL) return k;
+  }
+  return null;
+}
+
+function segDist(px: number, py: number, x1: number, y1: number, x2: number, y2: number): number {
+  const dx = x2 - x1, dy = y2 - y1;
+  const l2 = dx * dx + dy * dy;
+  if (l2 < 1e-6) return Math.hypot(px - x1, py - y1);
+  let t = ((px - x1) * dx + (py - y1) * dy) / l2;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+}
+
+/** 命中对象本体（从上层对象往下找时调用） */
+export function hitObject(o: EditorObj, px: number, py: number): boolean {
+  const b = bboxOf(o);
+  const nearSeg = (x1: number, y1: number, x2: number, y2: number) =>
+    segDist(px, py, x1, y1, x2, y2) <= Math.max(HIT_PAD, o.width + 4);
+  if (o.kind === "line" || o.kind === "arrow") return nearSeg(o.x, o.y, o.x + o.w, o.y + o.h);
+  if (o.kind === "pen") {
+    const pts = o.points || [];
+    for (let i = 1; i < pts.length; i++) {
+      if (nearSeg(pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y)) return true;
+    }
+    return false;
+  }
+  if (o.kind === "ellipse") {
+    const rx = Math.max(1, b.w / 2), ry = Math.max(1, b.h / 2);
+    const nx = (px - (b.x + rx)) / rx, ny = (py - (b.y + ry)) / ry;
+    const d = nx * nx + ny * ny;
+    return d <= 1.18 && d >= 0.55;
+  }
+  return px >= b.x - HIT_PAD && px <= b.x + b.w + HIT_PAD && py >= b.y - HIT_PAD && py <= b.y + b.h + HIT_PAD;
+}
+
+export function topObjectAt(list: EditorObj[], px: number, py: number): EditorObj | null {
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (hitObject(list[i], px, py)) return list[i];
+  }
+  return null;
+}
+
+export function moveObject(o: EditorObj, orig: EditorObj, dx: number, dy: number) {
+  o.x = orig.x + dx;
+  o.y = orig.y + dy;
+  if (o.points && orig.points) {
+    o.points = orig.points.map((p) => ({ x: p.x + dx, y: p.y + dy }));
+  }
+}
+
+/** 拖角缩放：orig 为按下前的对象快照，handle 为拖动的角，px/py 为当前指针位置 */
+export function resizeObject(o: EditorObj, orig: EditorObj, handle: Handle, px: number, py: number, keepRatio = false) {
+  const ob = bboxOf(orig);
+  let x1 = ob.x, y1 = ob.y, x2 = ob.x + ob.w, y2 = ob.y + ob.h;
+  if (handle === "nw" || handle === "sw") x1 = px;
+  if (handle === "ne" || handle === "se") x2 = px;
+  if (handle === "nw" || handle === "ne") y1 = py;
+  if (handle === "sw" || handle === "se") y2 = py;
+  let nw = x2 - x1, nh = y2 - y1;
+  const MIN = 12;
+  if (nw < 0) { [x1, x2] = [x2, x1]; nw = -nw; }
+  if (nh < 0) { [y1, y2] = [y2, y1]; nh = -nh; }
+  if (orig.kind === "seq") {
+    // 序号气泡保持正方形与中心锚定
+    const side = Math.max(MIN, Math.max(nw, nh));
+    const cx = (x1 + x2) / 2, cy = (y1 + y2) / 2;
+    const bx = Math.min(x1, x2), by = Math.min(y1, y2);
+    if (handle === "nw") { o.x = bx + (nw - side); o.y = by + (nh - side); }
+    else if (handle === "ne") { o.x = bx; o.y = by + (nh - side); }
+    else if (handle === "sw") { o.x = bx + (nw - side); o.y = by; }
+    else { o.x = bx; o.y = by; }
+    o.x = Math.min(o.x, cx - side / 2); // 稳定锚点
+    o.y = Math.min(o.y, cy - side / 2);
+    o.x = cx - side / 2; o.y = cy - side / 2;
+    o.w = side; o.h = side;
+    return;
+  }
+  if (orig.kind === "sticker" || keepRatio) {
+    const aspect = ob.w / Math.max(1, ob.h);
+    if (nw / Math.max(1, nh) > aspect) nw = nh * aspect;
+    else nh = nw / aspect;
+    nw = Math.max(MIN, nw); nh = Math.max(MIN, nh);
+    // 固定对角
+    if (handle === "nw") { o.x = ob.x + ob.w - nw; o.y = ob.y + ob.h - nh; }
+    else if (handle === "ne") { o.x = ob.x; o.y = ob.y + ob.h - nh; }
+    else if (handle === "sw") { o.x = ob.x + ob.w - nw; o.y = ob.y; }
+    else { o.x = ob.x; o.y = ob.y; }
+    o.w = nw; o.h = nh;
+    return;
+  }
+  if (orig.kind === "text" && orig.style) {
+    const MIN_H = 10;
+    nh = Math.max(MIN_H, nh);
+    const factor = nh / Math.max(1, ob.h);
+    const fs = Math.max(10, Math.min(160, Math.round(orig.style.fontSize * factor)));
+    o.style = { ...orig.style, fontSize: fs };
+    o.x = Math.min(x1, x2);
+    o.y = Math.min(y1, y2);
+    o.w = orig.w * (fs / Math.max(1, orig.style.fontSize));
+    o.h = orig.h * (fs / Math.max(1, orig.style.fontSize));
+    if (o.w < MIN) o.w = MIN;
+    return;
+  }
+  if (orig.kind === "pen" && orig.points) {
+    const sx = nw / Math.max(1, ob.w), sy = nh / Math.max(1, ob.h);
+    const ox = Math.min(x1, x2), oy = Math.min(y1, y2);
+    o.x = ox; o.y = oy; o.w = Math.max(MIN, nw); o.h = Math.max(MIN, nh);
+    o.points = orig.points.map((p) => ({ x: ox + (p.x - ob.x) * sx, y: oy + (p.y - ob.y) * sy }));
+    return;
+  }
+  o.x = Math.min(x1, x2);
+  o.y = Math.min(y1, y2);
+  o.w = Math.max(MIN, nw);
+  o.h = Math.max(MIN, nh);
+  if (orig.kind === "line" || orig.kind === "arrow") {
+    // 保留方向：w/h 符号与原对象一致
+    o.w = Math.abs(o.w) * (orig.w < 0 ? -1 : 1);
+    o.h = Math.abs(o.h) * (orig.h < 0 ? -1 : 1);
+  }
+}
+
+/** 在画布上画选中框与控制点（仅屏幕显示，不参与导出） */
+export function drawSelectionUi(ctx: CanvasRenderingContext2D, o: EditorObj, scale = 1) {
+  const b = bboxOf(o);
+  const lw = Math.max(1, 1.5 / scale);
+  ctx.save();
+  ctx.strokeStyle = "#2e7cf6";
+  ctx.lineWidth = lw;
+  ctx.setLineDash([5 * Math.max(1, 1 / scale), 4 * Math.max(1, 1 / scale)]);
+  ctx.strokeRect(b.x - 3, b.y - 3, b.w + 6, b.h + 6);
+  ctx.setLineDash([]);
+  const hs = handlePoints(o);
+  const s = 4.2 / scale;
+  for (const k of ["nw", "ne", "se", "sw"] as Handle[]) {
+    const p = hs[k];
+    ctx.fillStyle = "#ffffff";
+    ctx.strokeStyle = "#2e7cf6";
+    ctx.lineWidth = lw;
+    ctx.beginPath();
+    ctx.rect(p.x - s, p.y - s, s * 2, s * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+  ctx.restore();
+}

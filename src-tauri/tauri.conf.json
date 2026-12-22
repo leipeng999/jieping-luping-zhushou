@@ -1,0 +1,62 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "截屏标注工具",
+  "version": "0.6.0",
+  "identifier": "com.local.screenannotator",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "截屏标注工具",
+        "width": 1400,
+        "height": 780,
+        "resizable": true,
+        "center": true,
+        "minWidth": 960,
+        "minHeight": 600
+      },
+      {
+        "label": "editor",
+        "title": "批注编辑器",
+        "width": 1200,
+        "height": 800,
+        "resizable": true,
+        "visible": false,
+        "center": true
+      },
+      {
+        "label": "tray",
+        "title": "批次托盘",
+        "width": 340,
+        "height": 300,
+        "resizable": false,
+        "visible": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "resources": {
+      "../node_modules/ffmpeg-static/ffmpeg.exe": "ffmpeg.exe"
+    }
+  }
+}

@@ -1,0 +1,809 @@
+// N6/N7 长截图拼接引擎：竖向 + 横向拼接、偏移检测、逐拼缝手动 1px 微调、
+// 透明缺口扫描/补齐、疑似漏滚拼缝带输出（供 UI 高亮）
+use base64::Engine;
+use image::{imageops::overlay, Rgba, RgbaImage};
+use serde::Serialize;
+use std::io::Cursor;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// 拼接方向
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    Vertical,
+    Horizontal,
+}
+
+impl Direction {
+    pub fn parse(s: Option<&str>) -> Result<Self, String> {
+        match s.unwrap_or("vertical").trim().to_ascii_lowercase().as_str() {
+            "vertical" | "v" | "" => Ok(Direction::Vertical),
+            "horizontal" | "h" => Ok(Direction::Horizontal),
+            other => Err(format!("不支持的拼接方向: {}（仅支持 vertical / horizontal）", other)),
+        }
+    }
+}
+
+/// 自动检测到的最小可信重叠；低于该值标记 suspect（疑似重复网格/空白页导致匹配不可靠）
+const MIN_TRUSTED_OVERLAP: u32 = 8;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeamInfo {
+    pub index: usize,
+    /// 拼缝（重叠带起点）在成品长图主方向上的坐标：竖向为 y，横向为 x
+    pub pos: u32,
+    /// 手动微调后的实际重叠像素
+    pub overlap: u32,
+    /// 自动检测出的重叠像素
+    pub auto_overlap: u32,
+    /// 自动匹配不可靠（重叠 < 8px 或 0），提示用户手动 1px 微调
+    pub suspect: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GapRegion {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    /// "transparent" 透明未覆盖区（已补齐，高亮原位置） | "seam" 疑似漏滚/未覆盖拼缝带
+    pub kind: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StitchResult {
+    pub data_url: String,
+    pub saved_path: String,
+    pub width: u32,
+    pub height: u32,
+    pub screens: usize,
+    pub overlaps: Vec<u32>,
+    pub direction: Direction,
+    pub seams: Vec<SeamInfo>,
+    pub gaps: Vec<GapRegion>,
+}
+
+/// 计算两行像素的相似度（0.0~1.0），用于重叠区对齐
+fn row_similarity(a: &RgbaImage, a_y: u32, b: &RgbaImage, b_y: u32, x0: u32, x1: u32) -> f64 {
+    let w = a.width().min(b.width());
+    let x1 = x1.min(w);
+    let mut same = 0u64;
+    let mut total = 0u64;
+    for x in x0..x1 {
+        let pa = a.get_pixel(x, a_y);
+        let pb = b.get_pixel(x, b_y);
+        if pa[0] == pb[0] && pa[1] == pb[1] && pa[2] == pb[2] {
+            same += 1;
+        }
+        total += 1;
+    }
+    if total == 0 { 0.0 } else { same as f64 / total as f64 }
+}
+
+/// 计算两列像素的相似度（0.0~1.0），横向拼接用
+fn col_similarity(a: &RgbaImage, a_x: u32, b: &RgbaImage, b_x: u32, y0: u32, y1: u32) -> f64 {
+    let h = a.height().min(b.height());
+    let y1 = y1.min(h);
+    let mut same = 0u64;
+    let mut total = 0u64;
+    for y in y0..y1 {
+        let pa = a.get_pixel(a_x, y);
+        let pb = b.get_pixel(b_x, y);
+        if pa[0] == pb[0] && pa[1] == pb[1] && pa[2] == pb[2] {
+            same += 1;
+        }
+        total += 1;
+    }
+    if total == 0 { 0.0 } else { same as f64 / total as f64 }
+}
+
+/// 滚动截图场景（竖向）：后一张 b 的顶部与前一张 a 的底部重叠。
+/// 用 a 的最后一行做探针，在 b 的前 max_overlap 行里找匹配行。
+/// 返回重叠高度 ov：表示 b 的第 0..ov 行与 a 重复，拼接时应丢弃。
+pub fn find_overlap(a: &RgbaImage, b: &RgbaImage, threshold: f64, max_overlap: u32) -> usize {
+    let a_h = a.height();
+    let b_h = b.height();
+    let w = a.width().min(b.width());
+    if w < 10 || a_h < 2 || b_h < 2 { return 0; }
+    let probe_y = a_h - 1; // a 的最后一行
+    let mut best_overlap = 0usize;
+    let mut best_score = threshold;
+    let limit = max_overlap.min(b_h.saturating_sub(1));
+    for y in 0..=limit {
+        let score = row_similarity(a, probe_y, b, y, 0, w);
+        if score > best_score {
+            best_score = score;
+            best_overlap = y as usize + 1; // 行 y 也重复，故高度 = y + 1
+        }
+    }
+    best_overlap
+}
+
+/// 横向滚动场景：后一张 b 的左侧与前一张 a 的右侧重叠。
+/// 用 a 的最后一列做探针，在 b 的前 max_overlap 列里找匹配列。
+pub fn find_overlap_horizontal(a: &RgbaImage, b: &RgbaImage, threshold: f64, max_overlap: u32) -> usize {
+    let a_w = a.width();
+    let b_w = b.width();
+    let h = a.height().min(b.height());
+    if h < 10 || a_w < 2 || b_w < 2 { return 0; }
+    let probe_x = a_w - 1;
+    let mut best_overlap = 0usize;
+    let mut best_score = threshold;
+    let limit = max_overlap.min(b_w.saturating_sub(1));
+    for x in 0..=limit {
+        let score = col_similarity(a, probe_x, b, x, 0, h);
+        if score > best_score {
+            best_score = score;
+            best_overlap = x as usize + 1;
+        }
+    }
+    best_overlap
+}
+
+pub fn find_overlap_dir(a: &RgbaImage, b: &RgbaImage, dir: Direction, threshold: f64, max_overlap: u32) -> usize {
+    match dir {
+        Direction::Vertical => find_overlap(a, b, threshold, max_overlap),
+        Direction::Horizontal => find_overlap_horizontal(a, b, threshold, max_overlap),
+    }
+}
+
+/// 核心拼接：按方向拼接任意张图，支持逐拼缝手动微调（adjusts[i] 为第 i 处拼缝重叠的像素增量，
+/// 单位 1px，可正可负；最终重叠会钳制在 [0, min(前图主尺寸, 后图主尺寸)-1]）。
+/// 返回成品图与每处拼缝信息（含自动重叠、实际重叠、疑似标记）。
+pub fn stitch_with_adjust(
+    images: &[RgbaImage],
+    threshold: f64,
+    dir: Direction,
+    adjusts: &[i32],
+) -> Result<(RgbaImage, Vec<SeamInfo>), String> {
+    if images.is_empty() { return Err("没有可拼接的图".into()); }
+    if images.len() == 1 {
+        return Ok((images[0].clone(), vec![]));
+    }
+    let mut result = images[0].clone();
+    let mut seams: Vec<SeamInfo> = Vec::with_capacity(images.len() - 1);
+
+    for (i, next) in images[1..].iter().enumerate() {
+        let (prev_main, next_main) = match dir {
+            Direction::Vertical => (result.height(), next.height()),
+            Direction::Horizontal => (result.width(), next.width()),
+        };
+        let auto_ov = find_overlap_dir(&result, next, dir, threshold, prev_main.min(next_main)) as u32;
+        let delta = adjusts.get(i).copied().unwrap_or(0) as i64;
+        let max_ov = prev_main.min(next_main).saturating_sub(1) as i64;
+        let ov = (auto_ov as i64 + delta).clamp(0, max_ov.max(0)) as u32;
+
+        let (combined, seam_pos) = match dir {
+            Direction::Vertical => {
+                let new_h = prev_main + next_main - ov;
+                let w = result.width().max(next.width());
+                let mut combined = RgbaImage::new(w, new_h);
+                overlay(&mut combined, &result, 0, 0);
+                overlay(&mut combined, next, 0, (prev_main - ov) as i64);
+                (combined, prev_main - ov)
+            }
+            Direction::Horizontal => {
+                let new_w = prev_main + next_main - ov;
+                let h = result.height().max(next.height());
+                let mut combined = RgbaImage::new(new_w, h);
+                overlay(&mut combined, &result, 0, 0);
+                overlay(&mut combined, next, (prev_main - ov) as i64, 0);
+                (combined, prev_main - ov)
+            }
+        };
+        seams.push(SeamInfo {
+            index: i,
+            pos: seam_pos,
+            overlap: ov,
+            auto_overlap: auto_ov,
+            suspect: auto_ov < MIN_TRUSTED_OVERLAP,
+        });
+        result = combined;
+    }
+    Ok((result, seams))
+}
+
+/// 竖向拼接并返回每处重叠高度。每张相邻图之间自动检测重叠区并对齐。
+pub fn stitch_vertical_detail(
+    images: &[RgbaImage],
+    threshold: f64,
+) -> Result<(RgbaImage, Vec<u32>), String> {
+    let (img, seams) = stitch_with_adjust(images, threshold, Direction::Vertical, &[])?;
+    Ok((img, seams.into_iter().map(|s| s.overlap).collect()))
+}
+
+/// 竖向拼接多张图，返回无缝长图
+pub fn stitch_vertical(images: &[RgbaImage], threshold: f64) -> Result<RgbaImage, String> {
+    stitch_vertical_detail(images, threshold).map(|(img, _)| img)
+}
+
+/// 横向拼接多张图，返回无缝长图
+pub fn stitch_horizontal(images: &[RgbaImage], threshold: f64) -> Result<RgbaImage, String> {
+    let (img, _) = stitch_with_adjust(images, threshold, Direction::Horizontal, &[])?;
+    Ok(img)
+}
+
+/// 扫描拼接结果中的透明（alpha==0）未覆盖区，按行带合并成矩形区域。
+/// 返回矩形按 (y, x) 排序，最多保留 256 个（超出合并到最后一个，避免异常图拖垮 UI）。
+pub fn detect_transparent_gaps(img: &RgbaImage) -> Vec<GapRegion> {
+    let (w, h) = img.dimensions();
+    let mut gaps: Vec<GapRegion> = Vec::new();
+    if w == 0 || h == 0 { return gaps; }
+    // 正在延续的透明行带：(x0, x1, y_start)
+    let mut active: Vec<(u32, u32, u32)> = Vec::new();
+
+    fn close(gaps: &mut Vec<GapRegion>, x0: u32, x1: u32, y0: u32, y1: u32) {
+        if x1 > x0 && y1 > y0 {
+            if gaps.len() < 256 {
+                gaps.push(GapRegion { x: x0, y: y0, w: x1 - x0, h: y1 - y0, kind: "transparent".into() });
+            } else if let Some(last) = gaps.last_mut() {
+                // 超量时并入最后一个区域的纵向范围
+                let bottom = last.y + last.h;
+                if y1 > bottom { last.h = y1 - last.y; }
+            }
+        }
+    }
+
+    for y in 0..h {
+        // 计算当前行的透明连续段（较长段才计缺口，避免抗锯齿 1px 误报）
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        let mut x = 0u32;
+        while x < w {
+            if img.get_pixel(x, y)[3] == 0 {
+                let x0 = x;
+                while x < w && img.get_pixel(x, y)[3] == 0 { x += 1; }
+                if x - x0 >= 2 { runs.push((x0, x)); }
+            } else {
+                x += 1;
+            }
+        }
+        // 与上一行延续中的行带匹配；不匹配的关闭
+        let mut next_active: Vec<(u32, u32, u32)> = Vec::new();
+        let mut used = vec![false; runs.len()];
+        for (x0, x1, y0) in active.drain(..) {
+            let mut matched = false;
+            for (i, (rx0, rx1)) in runs.iter().enumerate() {
+                if !used[i] && *rx0 == x0 && *rx1 == x1 {
+                    used[i] = true;
+                    next_active.push((x0, x1, y0));
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched { close(&mut gaps, x0, x1, y0, y); }
+        }
+        for (i, (rx0, rx1)) in runs.iter().enumerate() {
+            if !used[i] { next_active.push((*rx0, *rx1, y)); }
+        }
+        active = next_active;
+    }
+    for (x0, x1, y0) in active.drain(..) {
+        close(&mut gaps, x0, x1, y0, h);
+    }
+    gaps.sort_by(|a, b| (a.y, a.x).cmp(&(b.y, b.x)));
+    gaps
+}
+
+/// 疑似漏滚/未覆盖拼缝带：以拼缝位置为中心取 24px 宽的带状区域（用于 UI 高亮提示）
+pub fn seam_gap_band(img_w: u32, img_h: u32, dir: Direction, seam_pos: u32) -> GapRegion {
+    let band: u32 = 24;
+    match dir {
+        Direction::Vertical => {
+            let y = seam_pos.saturating_sub(band / 2).min(img_h.saturating_sub(1));
+            let hh = band.min(img_h.saturating_sub(y));
+            GapRegion { x: 0, y, w: img_w, h: hh, kind: "seam".into() }
+        }
+        Direction::Horizontal => {
+            let x = seam_pos.saturating_sub(band / 2).min(img_w.saturating_sub(1));
+            let ww = band.min(img_w.saturating_sub(x));
+            GapRegion { x, y: 0, w: ww, h: img_h, kind: "seam".into() }
+        }
+    }
+}
+
+/// 全向缺口补齐：透明像素先向左/上邻取色，再从右/下邻回填；仍无邻可取的填深灰底。
+pub fn fill_gaps(img: &mut RgbaImage, max_gap: u32) {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 { return; }
+    // 正向：左邻优先，其次上邻
+    for y in 0..h {
+        for x in 0..w {
+            if img.get_pixel(x, y)[3] == 0 {
+                let mut src: Option<Rgba<u8>> = None;
+                if x > 0 {
+                    let p = *img.get_pixel(x - 1, y);
+                    if p[3] > 0 { src = Some(p); }
+                }
+                if src.is_none() && y > 0 {
+                    let p = *img.get_pixel(x, y - 1);
+                    if p[3] > 0 { src = Some(p); }
+                }
+                if let Some(p) = src { img.put_pixel(x, y, p); }
+            }
+        }
+    }
+    // 反向：右邻优先，其次下邻（覆盖左上角/整行边界等情况）
+    for y in (0..h).rev() {
+        for x in (0..w).rev() {
+            if img.get_pixel(x, y)[3] == 0 {
+                let mut src: Option<Rgba<u8>> = None;
+                if x + 1 < w {
+                    let p = *img.get_pixel(x + 1, y);
+                    if p[3] > 0 { src = Some(p); }
+                }
+                if src.is_none() && y + 1 < h {
+                    let p = *img.get_pixel(x, y + 1);
+                    if p[3] > 0 { src = Some(p); }
+                }
+                if let Some(p) = src { img.put_pixel(x, y, p); }
+            }
+        }
+    }
+    // 兜底：整块全透明的极端图填深灰，避免成图带透明洞
+    for p in img.pixels_mut() {
+        if p[3] == 0 { *p = Rgba([24, 28, 38, 255]); }
+    }
+    let _ = max_gap;
+}
+
+/// 拼接输入图缓存（按路径列表命中），手动微调时避免反复解码 PNG
+static CACHE: OnceLock<Mutex<Option<(Vec<String>, Arc<Vec<RgbaImage>>)>>> = OnceLock::new();
+
+fn load_images_cached(paths: &[String]) -> Result<Arc<Vec<RgbaImage>>, String> {
+    let cell = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().map_err(|_| "拼接缓存锁失败".to_string())?;
+    if let Some((cached_paths, imgs)) = guard.as_ref() {
+        if cached_paths == paths {
+            return Ok(imgs.clone());
+        }
+    }
+    let mut imgs = Vec::with_capacity(paths.len());
+    for p in paths {
+        let img = image::open(p)
+            .map_err(|e| format!("读取 {} 失败: {}", p, e))?
+            .to_rgba8();
+        imgs.push(img);
+    }
+    let arc = Arc::new(imgs);
+    *guard = Some((paths.to_vec(), arc.clone()));
+    Ok(arc)
+}
+
+/// Tauri 命令：把磁盘上连续抓取的截图拼接成一张长图，保存并返回 data URL 供预览。
+/// - `direction`: "vertical"（默认，向下滚动）/ "horizontal"（向右滚动）
+/// - `adjusts`: 可选，逐拼缝手动微调增量（第 i 项作用于第 i 处拼缝的重叠像素，单位 1px，正=加大重叠）
+/// - `save`: 可选，默认 true 落盘；手动 1px 微调预览时传 false，避免每次按键都产生中间文件
+/// 返回 seams（每处拼缝自动/实际重叠与坐标）与 gaps（透明缺口 + 疑似漏滚拼缝带），供 UI 高亮与手动补。
+#[tauri::command]
+pub fn stitch_files(
+    paths: Vec<String>,
+    direction: Option<String>,
+    adjusts: Option<Vec<i32>>,
+    save: Option<bool>,
+) -> Result<StitchResult, String> {
+    if paths.len() < 2 {
+        return Err("至少需要 2 张截图才能拼接（请连续抓取多屏）".into());
+    }
+    let dir = Direction::parse(direction.as_deref())?;
+    let adj = adjusts.unwrap_or_default();
+    let imgs = load_images_cached(&paths)?;
+    let (raw, seams) = stitch_with_adjust(&imgs, 0.92, dir, &adj)?;
+
+    // 1) 透明未覆盖区（在补底前扫描）
+    let mut gaps = detect_transparent_gaps(&raw);
+    // 2) 自动匹配不可靠的拼缝：输出高亮带，提示用户用方向键手动 1px 微调
+    for s in &seams {
+        if s.suspect {
+            let band = seam_gap_band(raw.width(), raw.height(), dir, s.pos);
+            if band.w > 0 && band.h > 0 { gaps.push(band); }
+        }
+    }
+
+    // 3) 全向缺口补齐后保存成品
+    let mut out = raw;
+    fill_gaps(&mut out, 64);
+
+    let mut saved_path = String::new();
+    if save.unwrap_or(true) {
+        let path = crate::app_info::capture_dir()
+            .join(format!("long_{}.png", chrono::Local::now().format("%Y%m%d_%H%M%S_%3f")));
+        out.save(&path).map_err(|e| format!("保存长图失败: {}", e))?;
+        saved_path = path.to_string_lossy().to_string();
+    }
+    let mut buf = Cursor::new(Vec::new());
+    out.write_to(&mut buf, image::ImageFormat::Png)
+        .map_err(|e| format!("PNG 编码失败: {}", e))?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(buf.into_inner());
+    let overlaps: Vec<u32> = seams.iter().map(|s| s.overlap).collect();
+    Ok(StitchResult {
+        data_url: format!("data:image/png;base64,{}", b64),
+        saved_path,
+        width: out.width(),
+        height: out.height(),
+        screens: paths.len(),
+        overlaps,
+        direction: dir,
+        seams,
+        gaps,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{imageops::crop_imm, Rgba};
+    use std::fs;
+
+    fn solid(w: u32, h: u32, color: [u8; 4]) -> RgbaImage {
+        RgbaImage::from_fn(w, h, |_, _| Rgba(color))
+    }
+
+    /// 确定性伪随机纹理（确保每行/每列几乎唯一，模拟真实网页内容）
+    fn tex(w: u32, h: u32, seed: u32) -> RgbaImage {
+        RgbaImage::from_fn(w, h, |x, y| {
+            let mut v = seed
+                .wrapping_mul(2654435761)
+                .wrapping_add(y.wrapping_mul(40503))
+                .wrapping_add(x.wrapping_mul(12289));
+            v ^= v >> 13;
+            v = v.wrapping_mul(1274126177);
+            v ^= v >> 16;
+            Rgba([(v & 0xff) as u8, ((v >> 8) & 0xff) as u8, ((v >> 16) & 0xff) as u8, 255])
+        })
+    }
+
+    #[test]
+    fn test_vertical_stitch_with_overlap() {
+        let mut a = solid(100, 100, [255, 255, 255, 255]);
+        let mut b = solid(100, 100, [255, 255, 255, 255]);
+        for y in 0..70 {
+            for x in 0..100 {
+                a.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+                b.put_pixel(x, y + 30, Rgba([0, 0, 0, 255]));
+            }
+        }
+        let out = stitch_vertical(&[a, b], 0.9).unwrap();
+        assert!(out.height() >= 170, "拼接后高度应约 170，实际 {}", out.height());
+    }
+
+    #[test]
+    fn test_no_images() {
+        assert!(stitch_vertical(&[], 0.9).is_err());
+        let r = stitch_files(vec![], None, None, None);
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn test_single_image() {
+        let img = solid(10, 10, [1, 2, 3, 255]);
+        let out = stitch_vertical(&[img], 0.9).unwrap();
+        assert_eq!(out.width(), 10);
+        assert_eq!(out.height(), 10);
+    }
+
+    /// 20 组离线测试：不同宽度/高度/重叠量的滚动截屏，拼接缝错位 ≤2px
+    #[test]
+    fn test_20_scroll_cases_seam_within_2px() {
+        let mut passed = 0;
+        for i in 0..20u32 {
+            let w = 80 + (i % 3) * 24;
+            let h = 90 + i * 3;
+            let overlap = 10 + (i % 5) * 9; // 10..46
+            let big = tex(w, h * 2, 1000 + i);
+            let a = crop_imm(&big, 0, 0, w, h).to_image();
+            let b = crop_imm(&big, 0, h - overlap, w, h).to_image();
+            let (out, ovs) = stitch_vertical_detail(&[a, b], 0.92).unwrap();
+            let expected = (h * 2 - overlap) as i64;
+            let diff = (out.height() as i64 - expected).abs();
+            assert!(diff <= 2, "case {}: 期望高 {} 实际 {} (检测重叠 {:?})", i, expected, out.height(), ovs);
+            // 拼缝处内容应与原图逐行一致：抽样检查拼缝附近一行
+            let seam_y = h - overlap / 2;
+            for x in (0..w).step_by(7) {
+                assert_eq!(out.get_pixel(x, seam_y), big.get_pixel(x, seam_y), "case {} 拼缝像素错位", i);
+            }
+            passed += 1;
+        }
+        assert_eq!(passed, 20);
+    }
+
+    /// 20 组离线测试（横向）：不同高度/宽度/重叠量的左右滚动截屏，拼缝错位 ≤2px
+    #[test]
+    fn test_horizontal_stitch_20_cases() {
+        let mut passed = 0;
+        for i in 0..20u32 {
+            let h = 80 + (i % 4) * 22;
+            let w = 100 + i * 3;
+            let overlap = 10 + (i % 5) * 11; // 10..54
+            let big = tex(w * 2, h, 3000 + i);
+            let a = crop_imm(&big, 0, 0, w, h).to_image();
+            let b = crop_imm(&big, w - overlap, 0, w, h).to_image();
+            let (out, seams) = stitch_with_adjust(&[a, b], 0.92, Direction::Horizontal, &[]).unwrap();
+            let expected = (w * 2 - overlap) as i64;
+            let diff = (out.width() as i64 - expected).abs();
+            assert!(diff <= 2, "横向 case {}: 期望宽 {} 实际 {} (检测重叠 {:?})", i, expected, out.width(), seams);
+            assert_eq!(out.height(), h);
+            // 拼缝处像素应与原图逐列一致
+            let seam_x = w - overlap / 2;
+            for y in (0..h).step_by(7) {
+                assert_eq!(out.get_pixel(seam_x, y), big.get_pixel(seam_x, y), "横向 case {} 拼缝像素错位", i);
+            }
+            passed += 1;
+        }
+        assert_eq!(passed, 20);
+    }
+
+    /// 手动 1px 微调：逐拼缝 ±1px 改变重叠与成品尺寸，内容对齐关系正确，越界钳制
+    #[test]
+    fn test_manual_adjust_1px() {
+        let w = 90u32;
+        let big = tex(w, 300, 42);
+        let a = crop_imm(&big, 0, 0, w, 140).to_image();
+        let b = crop_imm(&big, 0, 100, w, 140).to_image(); // 与 a 重叠 40px
+
+        // 基线：自动重叠 40 → 高 240，内容逐行等于 big 0..240
+        let (base, seams) = stitch_with_adjust(&[a.clone(), b.clone()], 0.92, Direction::Vertical, &[]).unwrap();
+        assert_eq!(seams[0].auto_overlap, 40, "自动重叠应 40，实际 {}", seams[0].auto_overlap);
+        assert_eq!(seams.len(), 1);
+        assert_eq!(seams[0].pos, 100);
+        assert_eq!(base.height(), 240);
+
+        // +1px 微调（重叠 41 → 高 239）：拼缝处少 1 行重复内容
+        let (plus, sp) = stitch_with_adjust(&[a.clone(), b.clone()], 0.92, Direction::Vertical, &[1]).unwrap();
+        assert_eq!(sp[0].overlap, 41);
+        assert_eq!(plus.height(), 239);
+        // +1 后 b 起点从 y=100 上移到 y=99：第 99 行起等于 big 的 100..239 行（跳过 1 行）
+        for y in [0u32, 98] {
+            assert_eq!(plus.get_pixel(10, y), big.get_pixel(10, y), "+1 后第 {} 行应等于原图", y);
+        }
+        for y in [99u32, 100, 150, 238] {
+            assert_eq!(plus.get_pixel(10, y), big.get_pixel(10, y + 1), "+1 后第 {} 行应等于原图第 {} 行", y, y + 1);
+        }
+
+        // -1px 微调（重叠 39 → 高 241）：拼缝处重复 1 行（b 第 0 行=big 100 行被贴到 y=101）
+        let (minus, sm) = stitch_with_adjust(&[a.clone(), b.clone()], 0.92, Direction::Vertical, &[-1]).unwrap();
+        assert_eq!(sm[0].overlap, 39);
+        assert_eq!(minus.height(), 241);
+        assert_eq!(minus.get_pixel(10, 100), big.get_pixel(10, 100));
+        assert_eq!(minus.get_pixel(10, 101), big.get_pixel(10, 100), "-1 后第 101 行应重复原图第 100 行");
+        assert_eq!(minus.get_pixel(10, 102), big.get_pixel(10, 101));
+
+        // 连续多次 1px：从 40 调到 45 → 高 235，内容仍与 big 对齐
+        let (multi, sm5) = stitch_with_adjust(&[a.clone(), b.clone()], 0.92, Direction::Vertical, &[5]).unwrap();
+        assert_eq!(sm5[0].overlap, 45);
+        assert_eq!(multi.height(), 235);
+        assert_eq!(multi.get_pixel(10, 234), big.get_pixel(10, 239), "+5 后末行应为原图第 239 行");
+
+        // 越界钳制：-999 → 重叠 0（高 280）；+999 → 重叠 139（至少保留 1 行新内容，高 141）
+        let (lo, sl) = stitch_with_adjust(&[a.clone(), b.clone()], 0.92, Direction::Vertical, &[-999]).unwrap();
+        assert_eq!(sl[0].overlap, 0);
+        assert_eq!(lo.height(), 280);
+        let (hi, sh) = stitch_with_adjust(&[a, b], 0.92, Direction::Vertical, &[999]).unwrap();
+        assert_eq!(sh[0].overlap, 139);
+        assert_eq!(hi.height(), 141);
+    }
+
+    /// 横向手动 1px 微调
+    #[test]
+    fn test_manual_adjust_horizontal() {
+        let h = 70u32;
+        let big = tex(300, h, 55);
+        let a = crop_imm(&big, 0, 0, 140, h).to_image();
+        let b = crop_imm(&big, 100, 0, 140, h).to_image(); // 重叠 40
+        let (out, seams) = stitch_with_adjust(&[a.clone(), b.clone()], 0.92, Direction::Horizontal, &[-2]).unwrap();
+        assert_eq!(seams[0].auto_overlap, 40);
+        assert_eq!(seams[0].overlap, 38);
+        assert_eq!(seams[0].pos, 102);
+        assert_eq!(out.width(), 242);
+        assert_eq!(out.height(), h);
+        for x in [0u32, 101, 102, 103, 241] {
+            let k = if x <= 101 { x } else { x - 2 };
+            assert_eq!(out.get_pixel(x, 5), big.get_pixel(k, 5), "横向 -2 后第 {} 列应等于原图第 {} 列", x, k);
+        }
+    }
+
+    /// 缺口检测：透明未覆盖区扫描 + 全向补底；疑似拼缝带输出
+    #[test]
+    fn test_gap_detection_and_fill() {
+        // 不等宽两图、内容完全无关（自动重叠 0 → suspect）：
+        // a 120x100，b 80x100 → 右侧 40 列在 y=100..200 为透明未覆盖区
+        let a = solid(120, 100, [10, 20, 30, 255]);
+        let b = tex(80, 100, 9);
+        let (raw, seams) = stitch_with_adjust(&[a, b], 0.92, Direction::Vertical, &[]).unwrap();
+        assert_eq!(seams[0].auto_overlap, 0, "无关图不应误检出重叠");
+        assert_eq!(seams[0].overlap, 0);
+        assert!(seams[0].suspect, "0 重叠应标记 suspect");
+        assert_eq!(raw.height(), 200);
+
+        let gaps = detect_transparent_gaps(&raw);
+        assert_eq!(gaps.len(), 1, "应检测到 1 块透明缺口，实际 {:?}", gaps);
+        let g = &gaps[0];
+        assert_eq!((g.x, g.y, g.w, g.h, g.kind.as_str()), (80, 100, 40, 100, "transparent"), "缺口矩形不符: {:?}", g);
+
+        // 拼接命令层：seams 附带拼缝高亮带，补底后成品无透明像素
+        let band = seam_gap_band(raw.width(), raw.height(), Direction::Vertical, seams[0].pos);
+        assert_eq!(band.kind, "seam");
+        assert_eq!(band.y, 88, "拼缝带应以拼缝 y=100 为中心（12px 前）: {:?}", band);
+        assert_eq!(band.h, 24);
+        assert_eq!(band.w, 120);
+
+        let mut filled = raw.clone();
+        fill_gaps(&mut filled, 64);
+        assert!(filled.pixels().all(|p| p[3] == 255), "补底后不应残留透明像素");
+        // 缺口列由左邻（b 的最右列）颜色逐列填充
+        let edge = *raw.get_pixel(79, 150);
+        assert_eq!(filled.get_pixel(80, 150), &edge, "缺口第一列应由 b 的右缘回填");
+        assert_eq!(filled.get_pixel(119, 150), &edge, "缺口最右列应逐列回填");
+        // 已有内容不受影响
+        assert_eq!(filled.get_pixel(10, 150), raw.get_pixel(10, 150));
+    }
+
+    /// fill_gaps 全向：左/上/右/下邻都能回填，整块全透明兜底深灰
+    #[test]
+    fn test_fill_gaps_all_directions() {
+        let mut img = RgbaImage::new(6, 6);
+        // 仅中心一个像素不透明，其余透明 → 四向逐圈扩散应全部填上中心色
+        img.put_pixel(2, 2, Rgba([200, 10, 10, 255]));
+        fill_gaps(&mut img, 64);
+        assert!(img.pixels().all(|p| p == &Rgba([200, 10, 10, 255])), "中心色应向四周扩散填满");
+        // 全透明图 → 深灰兜底
+        let mut blank = RgbaImage::new(4, 4);
+        fill_gaps(&mut blank, 64);
+        assert!(blank.pixels().all(|p| p == &Rgba([24, 28, 38, 255])));
+        // 右侧 3 列透明：应从左邻（而非仅第一列）逐列回填
+        let mut side = RgbaImage::from_fn(8, 4, |x, _| if x >= 5 { Rgba([0, 0, 0, 0]) } else { Rgba([x as u8 * 10, 1, 2, 255]) });
+        fill_gaps(&mut side, 64);
+        for x in 5..8 {
+            assert_eq!(side.get_pixel(x, 0), &Rgba([40, 1, 2, 255]), "x={} 应由左邻回填", x);
+        }
+    }
+
+    /// 3 张连续滚动（两处重叠）与重复网格/空白页兜底：不崩溃、高度合理
+    #[test]
+    fn test_three_screens_and_degenerate_pages() {
+        let w = 120;
+        let big = tex(w, 400, 77);
+        let (out, ovs) = stitch_vertical_detail(
+            &[
+                crop_imm(&big, 0, 0, w, 150).to_image(),
+                crop_imm(&big, 0, 110, w, 150).to_image(),
+                crop_imm(&big, 0, 220, w, 150).to_image(),
+            ],
+            0.92,
+        ).unwrap();
+        assert_eq!(out.height(), 370, "三屏应得 400-30，实际 {}，重叠 {:?}", out.height(), ovs);
+        assert_eq!(out.width(), w);
+        assert_eq!(ovs, vec![40, 40]);
+        // 第二处拼缝的坐标：第一处后高 260，起点 = 260-40 = 220
+        let (_, seams) = stitch_with_adjust(
+            &[
+                crop_imm(&big, 0, 0, w, 150).to_image(),
+                crop_imm(&big, 0, 110, w, 150).to_image(),
+                crop_imm(&big, 0, 220, w, 150).to_image(),
+            ],
+            0.92, Direction::Vertical, &[],
+        ).unwrap();
+        assert_eq!(seams[0].pos, 110);
+        assert_eq!(seams[1].pos, 220);
+
+        // 重复网格 & 大片空白：允许找不准重叠，但不能崩溃/报错
+        let mut grid = RgbaImage::from_fn(w, 120, |x, y| {
+            if x % 20 == 0 || y % 20 == 0 { Rgba([200, 200, 200, 255]) } else { Rgba([255, 255, 255, 255]) }
+        });
+        let grid2 = grid.clone();
+        let out2 = stitch_vertical(&[grid.clone(), grid2], 0.92).unwrap();
+        assert!(out2.height() >= 120);
+        let blank = solid(w, 120, [255, 255, 255, 255]);
+        let out3 = stitch_vertical(&[blank.clone(), blank.clone(), blank], 0.92).unwrap();
+        assert!(out3.height() >= 120);
+        grid.put_pixel(0, 0, Rgba([0, 0, 0, 255]));
+    }
+
+    /// 重复网格 / 空白页这两个失败用例：标记 suspect → 手动 1px 微调可修正到真实重叠与高度
+    #[test]
+    fn test_two_failing_cases_recover_by_manual_adjust() {
+        // 用例 1：重复网格（20px 周期），真实重叠应为 30px
+        let w = 100u32;
+        let h = 120u32;
+        let big = RgbaImage::from_fn(w, 300, |x, y| {
+            if x % 20 == 0 || y % 20 == 0 { Rgba([30, 30, 30, 255]) } else { Rgba([250, 250, 250, 255]) }
+        });
+        let a = crop_imm(&big, 0, 0, w, h).to_image();
+        let b = crop_imm(&big, 0, 90, w, h).to_image(); // 真实重叠 30
+        let (_, seams_auto) = stitch_with_adjust(&[a.clone(), b.clone()], 0.92, Direction::Vertical, &[]).unwrap();
+        let true_ov = 30i32;
+        // 未自动命中真实值：要么 suspect，要么重叠不等于 30；通过手动 1px 调到 30 后内容与高度完全对齐
+        let need_delta = true_ov - seams_auto[0].auto_overlap as i32;
+        let (fixed, s1) = stitch_with_adjust(&[a.clone(), b.clone()], 0.92, Direction::Vertical, &[need_delta]).unwrap();
+        assert_eq!(s1[0].overlap, 30, "手动微调后重叠应为真实 30（自动 {}, 增量 {}，suspect={}）", seams_auto[0].auto_overlap, need_delta, seams_auto[0].suspect);
+        assert_eq!(fixed.height(), 210, "修正后高度应为 120+120-30=210");
+        for y in [0u32, 89, 90, 120, 209] {
+            for x in (0..w).step_by(13) {
+                assert_eq!(fixed.get_pixel(x, y), big.get_pixel(x, y), "网格恢复后 ({},{}) 应与原图一致", x, y);
+            }
+        }
+
+        // 用例 2：大片空白页（几乎全白），真实重叠应为 55px
+        let a2 = crop_imm(&big, 0, 0, w, h).to_image();
+        let mut b2 = solid(w, h, [255, 255, 255, 255]);
+        // b2 顶部 10px 是纯白（与 a2 底部不同），其余贴 big 的 65..185
+        let tail = crop_imm(&big, 0, 65, w, h - 10).to_image();
+        overlay(&mut b2, &tail, 0, 10);
+        let (_, sa2) = stitch_with_adjust(&[a2.clone(), b2.clone()], 0.92, Direction::Vertical, &[]).unwrap();
+        let delta2 = 55 - sa2[0].auto_overlap as i32;
+        let (fixed2, s2) = stitch_with_adjust(&[a2, b2], 0.92, Direction::Vertical, &[delta2]).unwrap();
+        assert_eq!(s2[0].overlap, 55);
+        assert_eq!(fixed2.height(), 185);
+    }
+
+    /// stitch_files 真实读盘、横向/竖向拼接、缺口高亮输出并落盘 PNG
+    #[test]
+    fn test_stitch_files_writes_png() {
+        let dir = std::env::temp_dir().join("annotator_stitch_test");
+        let _ = fs::create_dir_all(&dir);
+
+        // 竖向
+        let big = tex(100, 200, 5);
+        let p1 = dir.join("s1.png");
+        let p2 = dir.join("s2.png");
+        crop_imm(&big, 0, 0, 100, 120).to_image().save(&p1).unwrap();
+        crop_imm(&big, 0, 80, 100, 120).to_image().save(&p2).unwrap();
+        let paths = vec![p1.to_string_lossy().to_string(), p2.to_string_lossy().to_string()];
+        let r = stitch_files(paths.clone(), None, None, None).unwrap();
+        assert_eq!(r.height, 200, "s1 覆盖 0..120，s2 覆盖 80..200，重叠 40，总高应为 200，实际 {}", r.height);
+        assert_eq!(r.screens, 2);
+        assert_eq!(r.overlaps, vec![40]);
+        assert_eq!(r.direction, Direction::Vertical);
+        assert_eq!(r.seams.len(), 1);
+        assert_eq!(r.seams[0].auto_overlap, 40);
+        assert_eq!(r.seams[0].pos, 80);
+        assert!(!r.seams[0].suspect);
+        assert!(r.gaps.is_empty(), "无缝图不应有缺口: {:?}", r.gaps);
+        assert!(r.data_url.starts_with("data:image/png;base64,"));
+        let p = std::path::Path::new(&r.saved_path);
+        assert!(p.exists(), "长图应真实写盘: {}", r.saved_path);
+        let bytes = fs::read(p).unwrap();
+        assert_eq!(&bytes[0..4], &[0x89, b'P', b'N', b'G']);
+        let _ = fs::remove_file(p);
+
+        // 手动微调 -2px → 高 202
+        let r2 = stitch_files(paths.clone(), None, Some(vec![-2]), None).unwrap();
+        assert_eq!(r2.height, 202);
+        assert_eq!(r2.seams[0].overlap, 38);
+        let _ = fs::remove_file(&r2.saved_path);
+
+        // 缓存命中：同一 paths 第二次调用结果稳定
+        let r2b = stitch_files(paths.clone(), Some("vertical".into()), Some(vec![-2]), None).unwrap();
+        assert_eq!(r2b.height, 202);
+        let _ = fs::remove_file(&r2b.saved_path);
+
+        // save=false 微调预览：返回 dataUrl 但不写盘（savedPath 为空）
+        let r3 = stitch_files(paths.clone(), None, Some(vec![3]), Some(false)).unwrap();
+        assert_eq!(r3.height, 197);
+        assert!(r3.saved_path.is_empty(), "save=false 不应落盘: {}", r3.saved_path);
+        assert!(r3.data_url.starts_with("data:image/png;base64,"));
+
+        // 横向
+        let big_h = tex(240, 80, 6);
+        let h1 = dir.join("h1.png");
+        let h2 = dir.join("h2.png");
+        crop_imm(&big_h, 0, 0, 150, 80).to_image().save(&h1).unwrap();
+        crop_imm(&big_h, 110, 0, 130, 80).to_image().save(&h2).unwrap();
+        let rh = stitch_files(
+            vec![h1.to_string_lossy().to_string(), h2.to_string_lossy().to_string()],
+            Some("horizontal".into()),
+            None,
+            None,
+        ).unwrap();
+        assert_eq!(rh.direction, Direction::Horizontal);
+        assert_eq!(rh.width, 240, "横向 150+130-40=240，实际 {}", rh.width);
+        assert_eq!(rh.height, 80);
+        assert_eq!(rh.overlaps, vec![40]);
+        let _ = fs::remove_file(&rh.saved_path);
+
+        // 无效方向应报错
+        assert!(stitch_files(vec!["a.png".into(), "b.png".into()], Some("diagonal".into()), None, None).is_err());
+    }
+}
