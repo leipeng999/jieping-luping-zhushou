@@ -174,10 +174,31 @@ pub(crate) fn make_thumb_for(dir: &Path, id: &str, src: &Path) -> String {
     }
 }
 
-fn remove_files(path: &str, thumb: &str) {
-    let _ = fs::remove_file(path);
+/// 安全删文件：canonicalize 后必须落在历史目录或应用根目录内才删，
+/// 防数据库路径被改/导入异常路径时误删任意文件。根目录外的原文件只删记录不删文件。
+fn safe_remove_in(dir: &Path, path: &str) {
+    if path.trim().is_empty() {
+        return;
+    }
+    let canon = match fs::canonicalize(path) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let roots = [dir.to_path_buf(), crate::app_info::root_dir()];
+    let inside = roots.iter().any(|root| {
+        fs::canonicalize(root)
+            .map(|r| canon.starts_with(&r))
+            .unwrap_or(false)
+    });
+    if inside {
+        let _ = fs::remove_file(&canon);
+    }
+}
+
+fn remove_files(dir: &Path, path: &str, thumb: &str) {
+    safe_remove_in(dir, path);
     if thumb != path {
-        let _ = fs::remove_file(thumb);
+        safe_remove_in(dir, thumb);
     }
 }
 
@@ -281,7 +302,7 @@ fn save_asset_full_in(
             .filter_map(|r| r.ok())
             .collect();
         for (oid, opath, othumb) in olds {
-            remove_files(&opath, &othumb);
+            remove_files(dir, &opath, &othumb);
             let _ = conn.execute("DELETE FROM assets WHERE id=?1", [&oid]);
         }
     }
@@ -299,7 +320,7 @@ fn delete_asset_in(dir: &Path, id: &str) -> Result<StoreResult, String> {
         .ok();
     match rec {
         Some((path, thumb)) => {
-            remove_files(&path, &thumb);
+            remove_files(dir, &path, &thumb);
             conn.execute("DELETE FROM assets WHERE id=?1", [id])
                 .map_err(|e| e.to_string())?;
             Ok(StoreResult { ok: true, message: "已删除记录及文件".into() })
@@ -319,7 +340,7 @@ fn clear_assets_in(dir: &Path) -> Result<StoreResult, String> {
         .filter_map(|r| r.ok())
         .collect();
     for (path, thumb) in &items {
-        remove_files(path, thumb);
+        remove_files(dir, path, thumb);
     }
     conn.execute("DELETE FROM assets", []).map_err(|e| e.to_string())?;
     Ok(StoreResult { ok: true, message: format!("已清空 {} 条记录", items.len()) })
@@ -397,7 +418,7 @@ fn delete_assets_in(dir: &Path, ids: &[String]) -> Result<StoreResult, String> {
             )
             .ok();
         if let Some((path, thumb)) = rec {
-            remove_files(&path, &thumb);
+            remove_files(dir, &path, &thumb);
             conn.execute("DELETE FROM assets WHERE id=?1", [id])
                 .map_err(|e| e.to_string())?;
             removed += 1;
@@ -407,6 +428,94 @@ fn delete_assets_in(dir: &Path, ids: &[String]) -> Result<StoreResult, String> {
         ok: true,
         message: format!("已删除 {} 条记录及文件", removed),
     })
+}
+
+/// 取若干记录的原文件路径（保留备用）
+#[allow(dead_code)]
+fn asset_paths_in(dir: &Path, ids: &[String]) -> Vec<String> {
+    let conn = match open_db(dir) {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for id in ids {
+        if let Ok(p) = conn.query_row(
+            "SELECT path FROM assets WHERE id=?1",
+            [id],
+            |r| r.get::<_, String>(0),
+        ) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// 按原文件路径删历史记录（含缩略图）：小窗删原文件后同步清历史库
+pub(crate) fn delete_assets_by_path(path: &str) -> Result<StoreResult, String> {
+    let dir = store_dir();
+    let conn = open_db(&dir)?;
+    let mut stmt = conn
+        .prepare("SELECT id,thumb FROM assets WHERE path=?1")
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map([path], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| e.to_string())?
+        .filter_map(|r| r.ok())
+        .collect();
+    drop(stmt);
+    let mut removed = 0usize;
+    for (id, thumb) in &rows {
+        if thumb != path {
+            safe_remove_in(&dir, thumb);
+        }
+        conn.execute("DELETE FROM assets WHERE id=?1", [id])
+            .map_err(|e| e.to_string())?;
+        removed += 1;
+    }
+    Ok(StoreResult {
+        ok: true,
+        message: format!("已清 {} 条历史记录", removed),
+    })
+}
+
+/// 按 id 取完整记录（删除进暂存前留底，撤销时恢复）
+pub(crate) fn assets_by_ids(ids: &[String]) -> Vec<AssetRecord> {
+    let dir = store_dir();
+    let all = list_assets_in(&dir).unwrap_or_default();
+    all.into_iter().filter(|a| ids.iter().any(|i| i == &a.id)).collect()
+}
+
+/// 按原文件路径取完整记录
+pub(crate) fn assets_by_paths(paths: &[String]) -> Vec<AssetRecord> {
+    if paths.is_empty() { return Vec::new(); }
+    let dir = store_dir();
+    let all = list_assets_in(&dir).unwrap_or_default();
+    all.into_iter().filter(|a| paths.iter().any(|p| p == &a.path)).collect()
+}
+
+/// 只删记录不动文件（文件已进暂存区）
+pub(crate) fn delete_asset_records(ids: &[String]) {
+    if ids.is_empty() { return; }
+    let dir = store_dir();
+    if let Ok(conn) = open_db(&dir) {
+        for id in ids {
+            let _ = conn.execute("DELETE FROM assets WHERE id=?1", [id]);
+        }
+    }
+}
+
+/// 撤销删除：恢复历史记录（已存在则忽略）
+pub(crate) fn restore_assets(records: &[AssetRecord]) {
+    if records.is_empty() { return; }
+    let dir = store_dir();
+    if let Ok(conn) = open_db(&dir) {
+        for a in records {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO assets(id,path,thumb,created_at,width,height,bytes,pinned,source,meta) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                rusqlite::params![a.id, a.path, a.thumb, a.created_at, a.width as i64, a.height as i64, a.bytes as i64, if a.pinned { 1i64 } else { 0i64 }, a.source, a.meta],
+            );
+        }
+    }
 }
 
 fn save_asset_as_in(dir: &Path, id: &str, dest: &str) -> Result<String, String> {
@@ -493,9 +602,25 @@ pub fn set_asset_pinned(id: String, pinned: bool) -> Result<StoreResult, String>
     set_asset_pinned_in(&store_dir(), &id, pinned)
 }
 
+/// 批量删除历史截图：先进暂存区，60 秒内可撤销（到期真删原文件）
 #[tauri::command(async)]
-pub fn delete_assets(ids: Vec<String>) -> Result<StoreResult, String> {
-    delete_assets_in(&store_dir(), &ids)
+pub fn delete_assets(
+    app: tauri::AppHandle,
+    ids: Vec<String>,
+) -> Result<crate::store::trash::TrashResult, String> {
+    if ids.is_empty() {
+        return Ok(crate::store::trash::TrashResult {
+            ok: false,
+            message: "先勾选要删除的截图".into(),
+            trash_id: None,
+            count: 0,
+            expires_in_sec: crate::store::trash::UNDO_WINDOW_SEC,
+        });
+    }
+    let r = crate::store::trash::delete_assets(&ids)?;
+    use tauri::Emitter;
+    let _ = app.emit("batch-changed", ());
+    Ok(r)
 }
 
 #[tauri::command(async)]
@@ -509,8 +634,14 @@ pub fn import_asset(src: String) -> Result<AssetRecord, String> {
 }
 
 #[tauri::command(async)]
-pub fn delete_asset(id: String) -> Result<StoreResult, String> {
-    delete_asset_in(&store_dir(), &id)
+pub fn delete_asset(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<crate::store::trash::TrashResult, String> {
+    let r = crate::store::trash::delete_assets(std::slice::from_ref(&id))?;
+    use tauri::Emitter;
+    let _ = app.emit("batch-changed", ());
+    Ok(r)
 }
 
 #[tauri::command(async)]

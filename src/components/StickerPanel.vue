@@ -1,9 +1,10 @@
 <script setup lang="ts">
-// 贴纸面板：内置分类（标记/表情/箭头/气泡）+ 自定义贴纸（导入 PNG/JPG/WebP/GIF，存 stickers.rs 目录）
+// 贴纸面板：内置分类（标记/数字/箭头/提示，全部矢量 SVG）+ 自定义贴纸（导入 PNG/JPG/WebP/GIF，存 stickers.rs 目录）
 import { ref, computed, onMounted, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { BUILTIN_STICKERS } from "../editor/stickers";
 import { StickerChoice } from "../editor/types";
+import AppConfirm from "./AppConfirm.vue";
 
 interface CustomSticker {
   id: string; name: string; category: string; path: string;
@@ -86,8 +87,20 @@ async function importFiles() {
   }
 }
 
+// 应用内确认（与主窗/小窗/历史库同一确认卡，替代系统 confirm 大弹窗）
+const confirmMsg = ref("");
+let confirmResolve: ((v: boolean) => void) | null = null;
+function askConfirm(message: string): Promise<boolean> {
+  confirmMsg.value = message;
+  return new Promise((resolve) => { confirmResolve = resolve; });
+}
+function settleConfirm(v: boolean) {
+  confirmMsg.value = "";
+  const r = confirmResolve; confirmResolve = null;
+  if (r) r(v);
+}
 async function removeCustom(c: CustomSticker) {
-  if (!window.confirm(`删除自定义贴纸「${c.name}」？\n会同时删除本机贴纸文件，不可恢复。`)) return;
+  if (!(await askConfirm(`删除自定义贴纸「${c.name}」？\n会同时删除本机贴纸文件，不可恢复。`))) return;
   try {
     const msg = await invoke<string>("delete_sticker", { id: c.id });
     delete customImgs.value[c.id];
@@ -166,5 +179,6 @@ defineExpose({ refreshCustom });
       <span v-else>未选择贴纸（点上方网格中的贴纸）</span>
       <span class="sp-hint">点击画布放置 · 拖动移动 · 拖角缩放 · Delete 删除</span>
     </div>
+    <AppConfirm v-if="confirmMsg" :message="confirmMsg" @confirm="settleConfirm(true)" @cancel="settleConfirm(false)" />
   </div>
 </template>

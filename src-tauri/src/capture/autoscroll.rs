@@ -106,6 +106,35 @@ mod win {
         }
     }
 
+    /// 前台窗口是不是本工具自己的窗口（长截图悬浮条被点击后会拿到焦点，
+    /// 此时不能把滚轮发到悬浮条中心，要回退到主屏中心落到目标页面上）
+    pub fn foreground_is_own() -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return false;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid as *mut u32));
+            pid == std::process::id()
+        }
+    }
+
+    /// 主屏中心（物理坐标），前台是自身窗口时的滚轮落点回退
+    pub fn primary_center() -> (i32, i32) {
+        if let Ok(ms) = xcap::Monitor::all() {
+            if let Some(m) = ms.iter().find(|m| m.is_primary().unwrap_or(false)).or_else(|| ms.first()) {
+                let x = m.x().unwrap_or(0);
+                let y = m.y().unwrap_or(0);
+                let w = m.width().unwrap_or(1920) as i32;
+                let h = m.height().unwrap_or(1080) as i32;
+                return (x + w / 2, y + h / 2);
+            }
+        }
+        (960, 540)
+    }
+
     /// 取前台窗口矩形。
     pub fn foreground_rect() -> Option<RECT> {
         use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
@@ -123,7 +152,12 @@ mod win {
 
 #[cfg(windows)]
 #[tauri::command]
-pub fn auto_scroll_step(direction: String, notches: i32) -> Result<ScrollStepResult, String> {
+pub fn auto_scroll_step(
+    direction: String,
+    notches: i32,
+    x: Option<i32>,
+    y: Option<i32>,
+) -> Result<ScrollStepResult, String> {
     if notches == 0 {
         return Err("滚动档位不能为 0".into());
     }
@@ -133,15 +167,21 @@ pub fn auto_scroll_step(direction: String, notches: i32) -> Result<ScrollStepRes
         "horizontal" | "h" => true,
         _ => return Err(format!("不支持的滚动方向: {}", direction)),
     };
-    let rect = win::foreground_rect()
-        .ok_or_else(|| "没有可滚动的前台窗口，请切到目标页面".to_string())?;
-    let w = rect.right - rect.left;
-    let h = rect.bottom - rect.top;
-    if w <= 0 || h <= 0 {
-        return Err("目标窗口尺寸无效".into());
-    }
-    let cx = rect.left + w / 2;
-    let cy = rect.top + h / 2;
+    // 区域长截图传选区中心（物理坐标），滚轮落在选区内；整屏长截图不传，用前台窗口中心
+    let (cx, cy) = match (x, y) {
+        (Some(px), Some(py)) => (px, py),
+        _ if win::foreground_is_own() => win::primary_center(),
+        _ => {
+            let rect = win::foreground_rect()
+                .ok_or_else(|| "没有可滚动的前台窗口，请切到目标页面".to_string())?;
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            if w <= 0 || h <= 0 {
+                return Err("目标窗口尺寸无效".into());
+            }
+            (rect.left + w / 2, rect.top + h / 2)
+        }
+    };
     let n = notches.clamp(-12, 12);
     win::send_wheel_at(cx, cy, horizontal, n)?;
     Ok(ScrollStepResult {
@@ -156,7 +196,12 @@ pub fn auto_scroll_step(direction: String, notches: i32) -> Result<ScrollStepRes
 
 #[cfg(not(windows))]
 #[tauri::command]
-pub fn auto_scroll_step(_direction: String, _notches: i32) -> Result<ScrollStepResult, String> {
+pub fn auto_scroll_step(
+    _direction: String,
+    _notches: i32,
+    _x: Option<i32>,
+    _y: Option<i32>,
+) -> Result<ScrollStepResult, String> {
     Err("自动滚动仅支持 Windows".into())
 }
 
@@ -195,9 +240,9 @@ mod tests {
 
     #[test]
     fn auto_scroll_step_rejects_bad_args() {
-        let e = super::auto_scroll_step("vertical".into(), 0).unwrap_err();
+        let e = super::auto_scroll_step("vertical".into(), 0, None, None).unwrap_err();
         assert!(e.contains("滚动档位不能为 0"), "{e}");
-        let e = super::auto_scroll_step("diagonal".into(), 1).unwrap_err();
+        let e = super::auto_scroll_step("diagonal".into(), 1, None, None).unwrap_err();
         assert!(e.contains("不支持的滚动方向"), "{e}");
     }
 

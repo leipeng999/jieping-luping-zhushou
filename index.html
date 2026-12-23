@@ -3,7 +3,17 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>截屏标注工具</title>
+    <title>截屏助手</title>
+    <script>
+      // 首帧前按主题上色（与 src/theme.ts 同 key/同规则），防深色闪浅色
+      try {
+        var m = localStorage.getItem("annot.themeMode") || "system";
+        var dark = m === "dark" || (m !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+        document.documentElement.dataset.themeMode = m;
+        document.documentElement.style.colorScheme = dark ? "dark" : "light";
+      } catch (e) {}
+    </script>
   </head>
   <body>
     <div id="app"></div>

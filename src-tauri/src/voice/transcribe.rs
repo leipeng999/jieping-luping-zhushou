@@ -1,10 +1,12 @@
-// N8 本地转写：whisper.cpp 走子进程调用，不嵌入主进程；全程离线
+// N8 转写：默认本地 whisper.cpp 子进程（离线）；asrEngine = "openai" 时走通用 OpenAI 兼容接口（openai_compat）
 // 录音由前端 WebAudio 采集 PCM 编码为 WAV → save_audio_wav 落盘 → transcribe_audio 调 whisper-cli
 use base64::Engine;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -191,15 +193,81 @@ pub fn save_audio_wav_in(
     Ok(path.to_string_lossy().to_string())
 }
 
-/// 调用 whisper.cpp 进行转写（子进程，离线）
-/// whisper_bin: whisper-cli.exe 路径；model: ggml 模型路径；audio: wav 文件
-#[tauri::command]
+/// 通用 OpenAI 兼容接口转写（asrEngine = "openai" 时）：WAV 按段切分上传，非 WAV 整文件上传
+fn transcribe_openai(audio: &str, language: Option<String>) -> Result<TranscribeResult, String> {
+    if !Path::new(audio).is_file() {
+        return Err(format!("录音文件不存在: {}", audio));
+    }
+    let cfg = crate::voice::cloud_asr::openai_cfg();
+    let lang = language
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let bytes = fs::read(audio).map_err(|e| format!("读取音频失败: {}", e))?;
+    if let Ok(pcm) = crate::voice::cloud_asr::parse_wav(&bytes) {
+        let chunks = crate::openai_compat::transcribe_wav_chunks(
+            &cfg,
+            &pcm,
+            0.0,
+            f64::MAX,
+            lang.as_deref(),
+        )?;
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut parts: Vec<String> = Vec::new();
+        for c in chunks {
+            if !c.text.trim().is_empty() {
+                parts.push(c.text.clone());
+                segments.push(Segment {
+                    start: c.start,
+                    end: c.end,
+                    text: c.text,
+                });
+            }
+        }
+        let transcript = crate::voice::cloud_asr::join_pieces(&parts);
+        if transcript.is_empty() {
+            return Err("通用接口转写结果为空：音频里可能只有静音，或模型名不是语音转写模型".into());
+        }
+        return Ok(TranscribeResult {
+            transcript,
+            segments,
+            model: cfg.model.trim().to_string(),
+        });
+    }
+    // 非 WAV（mp3/m4a 等）：整文件上传，超大文件先拦下避免白等
+    if bytes.len() > 100 * 1024 * 1024 {
+        return Err("音频文件超过 100MB：请先压缩或截短后再转写".into());
+    }
+    let filename = Path::new(audio)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "audio.wav".to_string());
+    let text = crate::openai_compat::transcribe_file(&cfg, &filename, &bytes, lang.as_deref())?;
+    if text.is_empty() {
+        return Err("通用接口转写结果为空：音频里可能只有静音，或模型名不是语音转写模型".into());
+    }
+    Ok(TranscribeResult {
+        transcript: text.clone(),
+        segments: vec![Segment {
+            start: 0.0,
+            end: 0.0,
+            text,
+        }],
+        model: cfg.model.trim().to_string(),
+    })
+}
+
+/// 转写音频：asrEngine = "openai" 时走通用 OpenAI 兼容接口（忽略 whisper_bin/model）；
+/// 否则调用 whisper.cpp（子进程，离线）。whisper_bin: whisper-cli.exe 路径；model: ggml 模型路径；audio: wav 文件
+#[tauri::command(async)]
 pub fn transcribe_audio(
     whisper_bin: String,
     model: String,
     audio: String,
     language: Option<String>,
 ) -> Result<TranscribeResult, String> {
+    if crate::voice::cloud_asr::resolve_engine(None) == "openai" {
+        return transcribe_openai(&audio, language);
+    }
     let bin = whisper_bin.trim().to_string();
     let mdl = model.trim().to_string();
     if bin.is_empty() || !Path::new(&bin).is_file() {
@@ -217,12 +285,15 @@ pub fn transcribe_audio(
         "asr_{}",
         chrono::Local::now().format("%Y%m%d_%H%M%S_%3f")
     ));
-    let output = Command::new(&bin)
-        .arg("-m").arg(&mdl)
+    let mut cmd = Command::new(&bin);
+    cmd.arg("-m").arg(&mdl)
         .arg("-f").arg(&audio)
         .arg("-l").arg(&lang)
         .arg("-oj")
-        .arg("-of").arg(&prefix)
+        .arg("-of").arg(&prefix);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW：转写时不弹黑窗口
+    let output = cmd
         .output()
         .map_err(|e| format!("启动 whisper.cpp 失败: {}（请检查可执行文件路径）", e))?;
 

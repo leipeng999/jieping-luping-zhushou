@@ -1,71 +1,89 @@
 <script setup lang="ts">
 // 完整工作台：真实接入截屏/批注（文字/贴画/裁剪/马赛克/撤销重做）/长截图拼接/录音转写/历史库/导出
-import { ref, computed, onMounted, onUnmounted, nextTick } from "vue";
+import { ref, computed, onMounted, onUnmounted, nextTick, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { listen } from "@tauri-apps/api/event";
+import { listen, emit as tauriEmit } from "@tauri-apps/api/event";
+import AppConfirm from "./AppConfirm.vue";
 import HistoryPane from "./HistoryPane.vue";
 import StickerPanel from "./StickerPanel.vue";
-import { EditorObj, ObjKind, TextStyle, StickerChoice, DEFAULT_TEXT_STYLE, newObjId } from "../editor/types";
+import ImageTextOverlay, { type TextBlock } from "./ImageTextOverlay.vue";
+import { EditorObj, ObjKind, TextStyle, StickerChoice, DEFAULT_TEXT_STYLE, newObjId, bboxOf } from "../editor/types";
 import { drawObject, drawSelectionUi, hitHandle, Handle, topObjectAt, moveObject, resizeObject, measureText, ensureImage } from "../editor/render";
+import { feedbackKind, feedbackIcon, feedbackDuration, type FeedbackKind } from "../feedback";
+import { getThemeMode, setThemeMode, type ThemeMode } from "../theme";
 
 interface MonitorInfo {
   index: number; name: string; x: number; y: number;
   width: number; height: number; scaleFactor: number; isPrimary: boolean;
 }
 interface AppPaths {
-  root: string; captureDir: string; historyDir: string; exportDir: string; recordingDir: string;
+  root: string; captureDir: string; historyDir: string; exportDir: string; recordingDir: string; stickerDir?: string;
 }
 interface AssetRecord {
   id: string; path: string; thumb: string; createdAt: string; width: number; height: number; bytes: number;
   pinned?: boolean; source?: string; meta?: string;
 }
 interface NoteItem { id: string; text: string; time: string; imagePath: string }
+// 原图判定：新数据 meta.original 明确记录（截屏入历史=true，画布保存=false）；
+// 旧数据无标记时只推断整屏/延时/固定区域这类必然未编辑的来源，其余（shot/overlay/long/merge/gif/import）不乱标
+function isOriginalAsset(a: AssetRecord): boolean {
+  try {
+    const m = JSON.parse(a.meta || "{}");
+    if (m && typeof m.original === "boolean") return m.original;
+  } catch { /* meta 非 JSON 按旧数据推断 */ }
+  return a.source === "full" || a.source === "delay" || a.source === "region";
+}
 interface CaptureResult { path: string; width: number; height: number; monitorIndex: number }
-interface SeamInfo { index: number; pos: number; overlap: number; autoOverlap: number; suspect: boolean }
+interface SeamInfo { index: number; pos: number; overlap: number; autoOverlap: number; suspect: boolean; axis?: string; seamX?: number; seamY?: number; seamW?: number; seamH?: number }
 interface GapRegion { x: number; y: number; w: number; h: number; kind: string }
 interface StitchResult {
   dataUrl: string; savedPath: string; width: number; height: number; screens: number;
-  overlaps: number[]; direction: "vertical" | "horizontal"; seams: SeamInfo[]; gaps: GapRegion[];
+  overlaps: number[]; direction: "vertical" | "horizontal" | "mixed"; seams: SeamInfo[]; gaps: GapRegion[];
 }
 interface Segment { start: number; end: number; text: string }
 interface TranscribeResult { transcript: string; segments: Segment[]; model: string }
 interface WhisperStatus { ready: boolean; whisperBinOk: boolean; modelOk: boolean; message: string; suggestedBin?: string; suggestedModel?: string }
-interface AsrConfig { engine: string; secretId: string; hasSecretKey: boolean; region: string; engineType: string }
+interface AsrConfig { engine: string; secretId: string; hasSecretKey: boolean; region: string; engineType: string; openaiBaseUrl?: string; openaiModel?: string; hasOpenaiApiKey?: boolean }
+interface OpenAiCompatSettings { baseUrl: string; apiKey: string; model: string }
 interface MediaTranscript { text: string; engine: string; durationSec: number; chunks: number; message: string }
 interface ExportResult { markdown: string; imageCount: number; path: string; outputDir: string }
+interface AiPackResult { dir: string; imagePath: string; notePath: string; promptText: string }
+interface StorageSettings { endpoint: string; region: string; bucket: string; accessKey: string; secretKey: string; publicBaseUrl: string; expireDays: number }
+interface AiLinkStatus { configured: boolean; missing: string[]; expireDays: number }
+interface AiLinkResult { promptText: string; noteUrl: string; fileUrl: string; manifestUrl: string; expireAt: string; dir: string; uploadedBytes: number; warning?: string }
+interface AiLinkProgress { stage: string; file: string; uploadedBytes: number; totalBytes: number; percent: number }
 interface Snapshot { data: ImageData; w: number; h: number }
 interface HotkeyInfo { hotkey: string; registered: boolean; message: string }
 interface RecordingStart { id: string; dir: string; videoPath: string; systemAudioPath: string | null; micPath: string | null; startedAtMs: number; systemAudioMessage: string; micMessage: string }
-interface RecordingStop { id: string; dir: string; videoPath: string; systemAudioPath: string | null; micPath: string | null; durationSec: number; videoBytes: number; message: string }
+interface RecordingStop { id: string; dir: string; videoPath: string; savedPath?: string | null; systemAudioPath: string | null; micPath: string | null; durationSec: number; videoBytes: number; message: string }
 interface AudioStart { id: string; dir: string; startedAtMs: number; micPath: string | null; systemAudioPath: string | null; message: string }
 interface AudioStop { id: string; dir: string; wavPath: string; durationSec: number; micPath: string | null; systemAudioPath: string | null; message: string }
 interface AudioLevel { mic: number; system: number }
 interface RecordingEnv { ffmpegOk: boolean; ffmpegPath: string; systemAudioAvailable: boolean; message: string }
-interface MarkItem { index: number; id: string; timeSec: number; fullPath: string; thumbPath: string; width: number; height: number; region: number[] | null; text: string }
+interface MarkItem { index: number; id: string; timeSec: number; fullPath: string; thumbPath: string; width: number; height: number; region: number[] | null; text: string; segment?: boolean; endSec?: number | null }
+interface CutResult { outputDir: string; segments: { index: number; startSec: number; endSec: number; mediaPath: string; textPath: string; hasText: boolean }[]; highlightPath: string; message: string }
 interface MarkNote { index: number; id: string; timeSec: number; endSec: number; thumbPath: string; fullPath: string; region: number[] | null; text: string }
 interface SessionTranscript { marks: MarkNote[]; intro: string; transcript: string; withheld: number; message: string }
 interface NotesExport { markdown: string; outputDir: string; path: string; imageCount: number; videoCopied: boolean; message: string }
-interface CaptureSettings { delaySec: number; saveHistory: boolean; flash: boolean; maskEnabled: boolean; maskOpacity: number; monitorMode: string }
+interface CaptureSettings { delaySec: number; saveHistory: boolean; flash: boolean; maskEnabled: boolean; maskOpacity: number; monitorMode: string; autoCopy: boolean; contentProtection: boolean }
 interface StickerSettings { quality: string; defaultScale: number }
-interface GifSettings { durationSec: number; fps: number; width: number }
 interface OcrSettings { engine: string; lang: string }
 interface TranslateSettings { engine: string; target: string }
-interface ShortcutsSettings { overlay: string; delayShot: string; directOcr: string }
+interface ShortcutsSettings { overlay: string; delayShot: string; directOcr: string; recordMark: string; fullShot: string; recordToggle: string; longShot: string; pinClipboard: string }
 interface RegionPreset { id: string; name: string; monitor: number; x1: number; y1: number; x2: number; y2: number; hotkey: string }
 interface AppSettings {
-  capture: CaptureSettings; sticker: StickerSettings; gif: GifSettings; ocr: OcrSettings;
+  capture: CaptureSettings; sticker: StickerSettings; ocr: OcrSettings;
   translate: TranslateSettings; shortcuts: ShortcutsSettings; textStyle: TextStyle; regionPresets: RegionPreset[];
+  storage: StorageSettings; ocrOpenai: OpenAiCompatSettings; translateOpenai: OpenAiCompatSettings;
+  asrOpenai: OpenAiCompatSettings; asrEngine: string;
 }
 interface ActionHotkeyInfo { action: string; hotkey: string; registered: boolean; message: string }
 interface GlobalHotkeyAction { action: string; hotkey: string }
-interface GifEnv { ffmpegOk: boolean; ffmpegPath: string; message: string }
-interface GifResult { path: string; dataUrl: string; width: number; height: number; bytes: number; fps: number; durationSec: number }
-interface GifParams { durationSec: number; fps: number; width: number; region: number[] | null }
 interface RegionCaptured { id: string; name: string; dataUrl: string; width: number; height: number }
 
-const mode = ref<"shot" | "long" | "voice" | "history" | "gif">("shot");
+const mode = ref<"shot" | "long" | "voice" | "history">("shot");
 const appSettings = ref<AppSettings | null>(null);
 const historyPaneRef = ref<InstanceType<typeof HistoryPane> | null>(null);
 const historyCount = ref(0);
@@ -75,11 +93,14 @@ function currentMonitorArg(): number | undefined {
 const tool = ref("cursor");
 const toolName = ref("选择");
 const colorIdx = ref(0);
+const customColor = ref("");
+const colorPopOpen = ref(false);
 const lineWidth = ref(3);
 const monitors = ref<MonitorInfo[]>([]);
 const monitorText = ref("检测中…");
 const toastMsg = ref("");
-const modal = ref<"set" | "export" | "edit" | "text" | "region" | "ocrResult" | null>(null);
+const toastKind = ref<FeedbackKind>("info");
+const modal = ref<"set" | "export" | "edit" | "text" | "region" | "barcodeResult" | null>(null);
 const hotkeyReady = ref(false);
 const hotkeyInfo = ref<HotkeyInfo>({ hotkey: "Alt+A", registered: false, message: "" });
 const hotkeyRecording = ref(false);
@@ -88,6 +109,7 @@ let unlistenCrop: (() => void) | null = null;
 let unlistenOverlayAction: (() => void) | null = null;
 let unlistenOverlaySaved: (() => void) | null = null;
 let unlistenRecStop: (() => void) | null = null;
+let unlistenTrayStartRec: (() => void) | null = null;
 let unlistenRecErr: (() => void) | null = null;
 let unlistenCountdownFire: (() => void) | null = null;
 let unlistenCountdownCancel: (() => void) | null = null;
@@ -96,8 +118,8 @@ let unlistenOverlayOcr: (() => void) | null = null;
 let unlistenHotkeyAction: (() => void) | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
-const COLORS = ["#ff3b3b", "#ff8a3d", "#ffd93d", "#00d4aa", "#4a9eff", "#a97bff", "#ffffff", "#1c2230"];
-const COLOR_NAMES = ["红", "橙", "黄", "青", "蓝", "紫", "白", "黑"];
+const COLORS = ["#ff3b3b", "#ff8a3d", "#ffd93d", "#7ed321", "#00d4aa", "#4a9eff", "#a97bff", "#ff6bb5", "#ffffff", "#9aa7b8", "#5b4a3f", "#1c2230"];
+const COLOR_NAMES = ["红", "橙", "黄", "绿", "青", "蓝", "紫", "粉", "白", "灰", "棕", "黑"];
 const LONG_FRAMES = 12;
 
 const TOOLS = [
@@ -128,6 +150,14 @@ function fmtClock(sec: number) {
   return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 }
 function fmtSec(sec: number) { return fmtClock(sec); }
+// 录制标记位置：写成人话，如「录制到 1 分 23 秒处」
+function fmtMarkTime(sec: number) {
+  const s = Math.max(0, Math.round(sec));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
+  if (h > 0) return `录制到 ${h} 小时 ${m} 分 ${ss} 秒处`;
+  if (m > 0) return `录制到 ${m} 分 ${ss} 秒处`;
+  return `录制到第 ${ss} 秒处`;
+}
 function fmtElapsed(sec: number) { return fmtClock(sec); }
 function fmtBytes(n: number) {
   if (n < 1024) return `${n} B`;
@@ -141,22 +171,71 @@ function fmtDate(iso: string) {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-function toast(msg: string) {
+// 统一反馈条（第 8 项）：所有轻量提示走这一条，底部居中与删除撤销条同堆叠；
+function toast(msg: string, kind?: FeedbackKind) {
   toastMsg.value = msg;
+  toastKind.value = kind ?? feedbackKind(msg);
+  if (toastKind.value === "err") {
+    void invoke("write_app_log", { level: "错误", module: "主窗", message: msg }).catch(() => {});
+  }
   if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (toastMsg.value = ""), 2600);
+  toastTimer = setTimeout(() => (toastMsg.value = ""), feedbackDuration(msg, toastKind.value));
 }
-function setMode(m: "shot" | "long" | "voice" | "history" | "gif") {
+function dismissToast() {
+  toastMsg.value = "";
+  if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
+}
+// 应用内确认（替代系统 confirm 大弹窗，尺寸贴合主窗）
+const confirmMsg = ref("");
+let confirmResolve: ((v: boolean) => void) | null = null;
+function askConfirm(message: string): Promise<boolean> {
+  confirmMsg.value = message;
+  return new Promise((resolve) => { confirmResolve = resolve; });
+}
+function settleConfirm(v: boolean) {
+  confirmMsg.value = "";
+  const r = confirmResolve; confirmResolve = null;
+  if (r) r(v);
+}
+// 三处同步广播：截屏/录屏/删除/撤销后通知小窗与历史库一起刷新
+function broadcastAssetsChanged() { void tauriEmit("assets-changed").catch(() => {}); }
+// 删除撤销条：60 秒倒计时；点 × 只关提示，暂存保留到到期真删（防误点）
+interface TrashResult { ok: boolean; message: string; trashId: string | null; count: number; expiresInSec: number }
+interface UndoEntry { trashId: string; count: number; left: number }
+const undoList = ref<UndoEntry[]>([]);
+let undoTimer: ReturnType<typeof setInterval> | null = null;
+function pushUndo(trashId: string | null, count: number) {
+  if (!trashId) return;
+  undoList.value = [...undoList.value, { trashId, count, left: 60 }];
+  if (!undoTimer) {
+    undoTimer = setInterval(() => {
+      undoList.value = undoList.value
+        .map((u) => ({ ...u, left: u.left - 1 }))
+        .filter((u) => u.left > 0);
+      if (!undoList.value.length && undoTimer) { clearInterval(undoTimer); undoTimer = null; }
+    }, 1000);
+  }
+}
+async function doUndo(u: UndoEntry) {
+  undoList.value = undoList.value.filter((x) => x.trashId !== u.trashId);
+  try {
+    const r = await invoke<{ ok: boolean; message: string }>("undo_trash", { trashId: u.trashId });
+    toast(r.message);
+    await loadHistory();
+    await loadRecordings();
+    broadcastAssetsChanged();
+  } catch (e) { toast("撤销失败：" + e); }
+}
+function dismissUndo(u: UndoEntry) {
+  undoList.value = undoList.value.filter((x) => x.trashId !== u.trashId);
+}
+function onHistoryUndo(r: TrashResult) {
+  pushUndo(r.trashId, r.count);
+}
+function setMode(m: "shot" | "long" | "voice" | "history") {
   mode.value = m;
   if (m === "history") loadHistory();
-  if (m === "voice") checkWhisper(true);
-  if (m === "gif") {
-    const g = appSettings.value?.gif;
-    if (g) gifParams.value = { ...gifParams.value, durationSec: g.durationSec, fps: g.fps, width: g.width };
-    const ps = appSettings.value?.regionPresets;
-    if (ps && ps.length && !gifParams.value.presetId) gifParams.value.presetId = ps[0].id;
-    void checkGifEnv();
-  }
+  if (m === "voice") { checkWhisper(true); void loadRecordings(); }
 }
 function toolTipFor(id: string): string {
   if (id === "text") return "点击画布输入文字（可调字号/描边/阴影）";
@@ -167,29 +246,42 @@ function toolTipFor(id: string): string {
   return "在画布上拖动绘制";
 }
 function pickTool(id: string, name: string) {
+  closeCanvasText(); // 切换标注工具即清翻译/识别贴图层，不让它赖在图上挡标注
   tool.value = id; toolName.value = name;
   const msg = toolTipFor(id);
   toast(`已选择工具：${name}（${msg}）`);
 }
-function pickColor(i: number) {
-  colorIdx.value = i;
+function applyPickedColor(hex: string, name: string) {
   const sel = objects.value.find((o) => o.id === selectedId.value);
   if (sel && tool.value === "cursor") {
     const before = clone(objects.value);
     if (sel.kind === "text" && sel.style) {
-      sel.style.color = COLORS[i];
-      sel.color = COLORS[i];
-      textStyle.value = { ...textStyle.value, color: COLORS[i] };
+      sel.style.color = hex;
+      sel.color = hex;
+      textStyle.value = { ...textStyle.value, color: hex };
       persistTextStyle();
     } else if (sel.kind !== "sticker") {
-      sel.color = COLORS[i];
+      sel.color = hex;
     }
     commitObjects(before);
     redraw();
-    toast(`已选择颜色：${COLOR_NAMES[i]}（已应用到选中对象）`);
+    toast(`已选择颜色：${name}（已应用到选中对象）`);
     return;
   }
-  toast(`已选择颜色：${COLOR_NAMES[i]}`);
+  toast(`已选择颜色：${name}`);
+}
+function pickColor(i: number) {
+  colorIdx.value = i;
+  customColor.value = "";
+  colorPopOpen.value = false;
+  applyPickedColor(COLORS[i], COLOR_NAMES[i]);
+}
+function pickCustomColor(e: Event) {
+  const hex = (e.target as HTMLInputElement).value;
+  if (!hex) return;
+  customColor.value = hex;
+  colorIdx.value = -1;
+  applyPickedColor(hex, hex.toUpperCase());
 }
 function closeModal() {
   if (modal.value === "region") { regionDrag = false; regionSrc.value = ""; regionRect.value = null; }
@@ -199,23 +291,57 @@ function closeModal() {
 // ===== 窗口按钮 =====
 // 显示主窗口：优先用窗口 API，失败时回退到 Rust 命令（保证权限异常时也能把主窗口找回来）
 async function showMainWindow() {
+  // 优先 Rust show_main_window：unminimize+show+focus。只用 JS show() 时，
+  // 主窗处于最小化状态不会还原，看起来像「点了没弹窗」（小窗添加区域即此坑）。
   try {
-    const w = getCurrentWindow();
-    await w.show();
-    await w.setFocus();
+    await invoke("show_main_window");
   } catch {
-    await invoke("show_main_window").catch(() => { /* ignore */ });
+    try {
+      const w = getCurrentWindow();
+      await w.unminimize();
+      await w.show();
+      await w.setFocus();
+    } catch { /* ignore */ }
   }
 }
-function minimizeWindow() { getCurrentWindow().minimize().catch((e) => toast("最小化失败：" + e)); }
-function toggleMaximize() { getCurrentWindow().toggleMaximize().catch((e) => toast("最大化失败：" + e)); }
-function closeWindow() { getCurrentWindow().close(); }
+// 画布放大：收起侧栏/顶栏/标记卡 + 窗口最大化，画布占满；还原恢复原布局与窗口大小
+const canvasFull = ref(false);
+// 右侧截图历史预览收起状态：记在本机，下次打开保持
+const sideHistCollapsed = ref(localStorage.getItem("annot.sideHistCollapsed") === "1");
+function toggleSideHist() {
+  sideHistCollapsed.value = !sideHistCollapsed.value;
+  localStorage.setItem("annot.sideHistCollapsed", sideHistCollapsed.value ? "1" : "0");
+}
+let canvasFullMaximizedByUs = false;
+async function toggleCanvasFull() {
+  const win = getCurrentWindow();
+  if (!canvasFull.value) {
+    canvasFull.value = true;
+    try {
+      if (!(await win.isMaximized())) { await win.maximize(); canvasFullMaximizedByUs = true; }
+    } catch { /* 最大化失败也只收起栏位 */ }
+    toast("画布已放大占满窗口：点「还原画布」或按 Esc 恢复");
+  } else {
+    canvasFull.value = false;
+    if (canvasFullMaximizedByUs) {
+      canvasFullMaximizedByUs = false;
+      try { await win.unmaximize(); } catch { /* ignore */ }
+    }
+  }
+}
 
 // ===== 画布与绘制（位图底 + 可编辑对象层：序号/贴纸/文字样式/翻译叠加） =====
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 const textInputRef = ref<HTMLInputElement | null>(null);
+let textCursorPos: number | null = null;
+function rememberTextCursor() {
+  const el = textInputRef.value;
+  if (el && typeof el.selectionStart === "number") textCursorPos = el.selectionStart;
+}
 const hasShot = ref(false);
 const dirty = ref(false);
+// 画布底图本身是否原图（新截未编辑/打开的原图=true）；保存时没改过才保留「原」
+const canvasBaseOriginal = ref(false);
 const lastSavedPath = ref("");
 const undoCount = ref(0);
 const redoCount = ref(0);
@@ -235,13 +361,83 @@ let dragOrig: EditorObj | null = null;
 let dragObjId = "";
 let dragHandle: Handle = "se";
 let dragStart = { x: 0, y: 0 };
+let dragStartClient = { x: 0, y: 0 }; // 按下时视口坐标：拖出图外画布外扩时按位移换算，坐标不漂移
+let dragScale = 1;
+let viewMinX = 0, viewMinY = 0; // 当前显示画布左上角在原图坐标系的位置（标注超界时为负）
 let dragBefore: EditorObj[] | null = null;
 let mosaicBefore: ImageData | null = null;
 let cropBefore: FullSnap | null = null;
 let pendingTextPos: { x: number; y: number } | null = null;
 let editingTextId: string | null = null;
+// 文字标注小窗：贴近点击位置出现（视口坐标），标题栏可拖动；null = 居中兜底
+const TEXT_POP_W = 260;
+const textPopSize = ref<{ w: number; h: number | null }>({ w: TEXT_POP_W, h: null });
+const textPopPos = ref<{ x: number; y: number } | null>(null);
+const textPopRef = ref<HTMLElement | null>(null);
+let textPopDrag: { dx: number; dy: number } | null = null;
+function clampTextPop(x: number, y: number, w = TEXT_POP_W, h = 220) {
+  return {
+    x: Math.max(8, Math.min(x, Math.max(8, window.innerWidth - w - 8))),
+    y: Math.max(8, Math.min(y, Math.max(8, window.innerHeight - h - 8))),
+  };
+}
+function placeTextPop(anchor: { x: number; y: number }) {
+  textPopSize.value = { w: TEXT_POP_W, h: null };
+  const w = Math.min(TEXT_POP_W, window.innerWidth - 16);
+  const h = 220; // 预估高度（内容自适应，拖动时会按真实尺寸再钳制）
+  let x = anchor.x + 14, y = anchor.y + 14;
+  if (x + w > window.innerWidth - 8) x = anchor.x - w - 14; // 右边放不下翻到点击点左侧
+  if (y + h > window.innerHeight - 8) y = anchor.y - h - 14; // 下边放不下翻到点击点上方
+  textPopPos.value = clampTextPop(x, y, w, h);
+}
+function onTextPopDragStart(e: PointerEvent) {
+  if (e.button !== 0) return;
+  if ((e.target as HTMLElement).closest("button,input,textarea,select")) return;
+  const el = textPopRef.value;
+  if (!el) return;
+  const r = el.getBoundingClientRect();
+  textPopDrag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+  const move = (ev: PointerEvent) => {
+    if (!textPopDrag) return;
+    const cur = textPopRef.value;
+    const w = cur?.offsetWidth || TEXT_POP_W, h = cur?.offsetHeight || 220;
+    textPopPos.value = clampTextPop(ev.clientX - textPopDrag.dx, ev.clientY - textPopDrag.dy, w, h);
+  };
+  const up = () => {
+    textPopDrag = null;
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", up);
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", up);
+  e.preventDefault();
+}
 
-// ---- 主画布缩放 / 平移（滚轮缩放、按钮、中键拖动）----
+function onTextPopResizeStart(e: PointerEvent, dir: string) {
+  if (e.button !== 0) return;
+  const el = textPopRef.value; if (!el) return;
+  const r = el.getBoundingClientRect();
+  const sx = e.clientX, sy = e.clientY, sw = r.width, sh = r.height, sl = r.left, st = r.top;
+  const move = (ev: PointerEvent) => {
+    const dx = ev.clientX - sx, dy = ev.clientY - sy;
+    let w = sw, h = sh, x = sl, y = st;
+    if (dir.includes("e")) w = sw + dx;
+    if (dir.includes("w")) { w = sw - dx; x = sl + dx; }
+    if (dir.includes("s")) h = sh + dy;
+    if (dir.includes("n")) { h = sh - dy; y = st + dy; }
+    w = Math.max(220, Math.min(w, window.innerWidth - 16));
+    h = Math.max(150, Math.min(h, window.innerHeight - 16));
+    if (dir.includes("w")) x = sl + (sw - w);
+    if (dir.includes("n")) y = st + (sh - h);
+    textPopSize.value = { w, h };
+    textPopPos.value = clampTextPop(x, y, w, h);
+  };
+  const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
+  window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
+  e.preventDefault(); e.stopPropagation();
+}
+
+// ---- 主画布缩放 / 平移（滚轮缩放、按钮、选择工具左键/中键拖动）----
 const SHOT_ZOOM_MAX = 8;
 const shotViewRef = ref<HTMLElement | null>(null);     // .canvas-view（量可用宽度）
 const shotScrollRef = ref<HTMLElement | null>(null);   // .canvas-scroll（真正滚动/平移的容器）
@@ -251,6 +447,7 @@ const shotZoom = ref(0);    // 0 = 适应窗口；>0 = 相对自然像素的缩�
 const shotViewW = ref(0);
 const winH = ref(typeof window !== "undefined" ? window.innerHeight : 800);
 let shotPanning = false, shotPanX = 0, shotPanY = 0, shotPanSL = 0, shotPanST = 0;
+let shotObjDrag = false; // 本次按下点中了对象/手柄（拖对象），不要同时平移画布
 let shotRO: ResizeObserver | null = null;
 
 interface FullSnap { w: number; h: number; img: ImageData; objects: EditorObj[] }
@@ -263,13 +460,13 @@ const redoStack: HistEntry[] = [];
 
 function getCtx() { return canvasRef.value!.getContext("2d")!; }
 function baseCtx() { return baseCanvas!.getContext("2d")!; }
-function curColor() { return COLORS[colorIdx.value]; }
+function curColor() { return customColor.value || COLORS[colorIdx.value] || COLORS[0]; }
 function toCanvas(e: MouseEvent) {
   const c = canvasRef.value!;
   const rect = c.getBoundingClientRect();
   return {
-    x: (e.clientX - rect.left) * (c.width / rect.width),
-    y: (e.clientY - rect.top) * (c.height / rect.height),
+    x: (e.clientX - rect.left) * (c.width / rect.width) + viewMinX,
+    y: (e.clientY - rect.top) * (c.height / rect.height) + viewMinY,
   };
 }
 // 适应窗口的缩放倍数：小图不放大（最多 100%），大图按可用宽高等比缩小
@@ -277,8 +474,9 @@ const shotFitScale = computed(() => {
   const nw = shotNW.value, nh = shotNH.value;
   if (!nw || !nh) return 1;
   const availW = Math.max(120, shotViewW.value - 32);
-  const availH = Math.max(180, winH.value - 360);
-  return Math.min(1, availW / nw, availH / nh);
+  const availH = Math.max(180, winH.value - (canvasFull.value ? 215 : 360));
+  // 放大模式允许图片放大填满可用区（拉到底部操作条上方）；普通模式小图不放大
+  return Math.min(canvasFull.value ? 3 : 1, availW / nw, availH / nh);
 });
 const shotScale = computed(() => (shotZoom.value > 0 ? shotZoom.value : shotFitScale.value));
 const shotZoomText = computed(() => Math.round(shotScale.value * 100) + "%");
@@ -305,8 +503,8 @@ function applyShotZoom(z: number | "fit", anchor?: { x: number; y: number }) {
   const cr = cv.getBoundingClientRect();
   const ax = anchor ? anchor.x : vr.left + view.clientWidth / 2;
   const ay = anchor ? anchor.y : vr.top + view.clientHeight / 2;
-  const nx = (ax - cr.left) / oldScale; // 锚点在画布上的自然像素坐标
-  const ny = (ay - cr.top) / oldScale;
+  const nx = (ax - cr.left) / oldScale + viewMinX; // 锚点在原图坐标系的位置
+  const ny = (ay - cr.top) / oldScale + viewMinY;
   shotZoom.value = target;
   void nextTick(() => {
     const v = shotScrollRef.value, c = canvasRef.value;
@@ -317,8 +515,8 @@ function applyShotZoom(z: number | "fit", anchor?: { x: number; y: number }) {
     const wantX = Math.min(Math.max(ax, vr2.left), vr2.right);
     const wantY = Math.min(Math.max(ay, vr2.top), vr2.bottom);
     const cr2 = c.getBoundingClientRect();
-    v.scrollLeft += cr2.left + nx * newScale - wantX;
-    v.scrollTop += cr2.top + ny * newScale - wantY;
+    v.scrollLeft += cr2.left + (nx - viewMinX) * newScale - wantX;
+    v.scrollTop += cr2.top + (ny - viewMinY) * newScale - wantY;
   });
 }
 function shotZoomStep(dir: number) {
@@ -334,7 +532,9 @@ function onShotWheel(e: WheelEvent) {
   applyShotZoom(shotScale.value * factor, { x: e.clientX, y: e.clientY });
 }
 function onShotPanStart(e: MouseEvent) {
-  if (e.button !== 1 || !hasShot.value) return;
+  // 中键随时拖；左键在「选择」工具且没点中对象时拖动画布平移（放大后最顺手）
+  const leftPan = e.button === 0 && tool.value === "cursor" && !shotObjDrag;
+  if ((e.button !== 1 && !leftPan) || !hasShot.value) return;
   const v = shotScrollRef.value;
   if (!v) return;
   e.preventDefault();
@@ -436,6 +636,15 @@ function redo() {
   toast("已重做一步");
 }
 
+/** 画布右键 = 撤销上一步；任何弹窗（含文字标注编辑小窗）打开时不触发，不干扰编辑 */
+function onCanvasContextMenu(e: MouseEvent) {
+  e.preventDefault();
+  if (canvasTextMode.value) { closeCanvasText(); return; }
+  if (modal.value) return;
+  if (!hasShot.value) { toast("画布还没有图，没有可撤销的步骤"); return; }
+  undo();
+}
+
 function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -445,6 +654,9 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   });
 }
 async function putImageToCanvas(img: HTMLImageElement, savedPath: string) {
+  closeCanvasText(); // 翻译/识别贴图层只属于上一张图，换图/新截屏载入必须清掉，防旧译文贴到新图
+  trResultBlocks.value = [];
+  ocrResultBlocks.value = [];
   hasShot.value = true;
   await nextTick();
   const w = img.naturalWidth, h = img.naturalHeight;
@@ -458,10 +670,12 @@ async function putImageToCanvas(img: HTMLImageElement, savedPath: string) {
   undoStack.length = 0; redoStack.length = 0; syncUndoCounts();
   lastSavedPath.value = savedPath;
   dirty.value = false;
+  canvasBaseOriginal.value = false; // 换图默认非原，截屏/打开原图处再明确置 true
   draftObj = null; drawing = false; drawMode = "";
   pendingTextPos = null; editingTextId = null;
   tool.value = "cursor"; toolName.value = "选择";
   shotZoom.value = 0;
+  viewMinX = 0; viewMinY = 0;
   redraw();
   void nextTick(() => {
     const v = shotScrollRef.value;
@@ -471,11 +685,76 @@ async function putImageToCanvas(img: HTMLImageElement, savedPath: string) {
 }
 
 /** 把位图底 + 所有对象烘焙到一个离屏 canvas（保存/复制/导出用，不含选中框等界面元素） */
+/** 内容范围：原图与全部标注的并集。标注可拖到原图外（坐标可为负/超界），
+ *  显示与导出都按并集外扩；没有标注超界时与原图同尺寸、不加边。 */
+function contentBounds(includeDraft = false) {
+  const bc = baseCanvas!;
+  let minX = 0, minY = 0, maxX = bc.width, maxY = bc.height;
+  const list = includeDraft && draftObj ? [...objects.value, draftObj] : objects.value;
+  for (const o of list) {
+    const b = bboxOf(o);
+    const pad = Math.max(2, o.width || 2);
+    minX = Math.min(minX, b.x - pad); minY = Math.min(minY, b.y - pad);
+    maxX = Math.max(maxX, b.x + b.w + pad); maxY = Math.max(maxY, b.y + b.h + pad);
+  }
+  if (minX < 0) minX -= 4;
+  if (minY < 0) minY -= 4;
+  if (maxX > bc.width) maxX += 4;
+  if (maxY > bc.height) maxY += 4;
+  minX = Math.floor(Math.min(0, minX)); minY = Math.floor(Math.min(0, minY));
+  maxX = Math.ceil(Math.max(bc.width, maxX)); maxY = Math.ceil(Math.max(bc.height, maxY));
+  return { minX, minY, w: maxX - minX, h: maxY - minY, expanded: minX < 0 || minY < 0 || maxX > bc.width || maxY > bc.height };
+}
+/** 外扩区铺底：每边取边缘平均色平滑渐变铺开，不逐像素拉伸（拉伸会出一条条花色）；
+ *  坐标系为原图坐标（调用方已 translate 到并集左上角）。预览与导出共用，同口径。 */
+function drawExpandedBg(ctx: CanvasRenderingContext2D, b: ReturnType<typeof contentBounds>) {
+  const bc = baseCanvas!;
+  const W = bc.width, H = bc.height;
+  const maxX = b.minX + b.w, maxY = b.minY + b.h;
+  type RGB = [number, number, number];
+  const avg = (d: Uint8ClampedArray): RGB => {
+    let r = 0, g = 0, bl = 0, n = 0;
+    for (let i = 0; i < d.length; i += 16) { r += d[i]; g += d[i + 1]; bl += d[i + 2]; n++; }
+    return n ? [r / n, g / n, bl / n] : [255, 255, 255];
+  };
+  const css = (c: RGB) => `rgb(${Math.round(c[0])},${Math.round(c[1])},${Math.round(c[2])})`;
+  let top: RGB = [255, 255, 255], bottom: RGB = top, left: RGB = top, right: RGB = top;
+  try {
+    const bcx = bc.getContext("2d")!;
+    // 取边缘内侧几行/列平均，单行噪点不带进铺底
+    const band = Math.max(1, Math.min(8, Math.floor(Math.min(W, H) / 16)));
+    top = avg(bcx.getImageData(0, 0, W, band).data);
+    bottom = avg(bcx.getImageData(0, H - band, W, band).data);
+    left = avg(bcx.getImageData(0, 0, band, H).data);
+    right = avg(bcx.getImageData(W - band, 0, band, H).data);
+  } catch { /* 取色失败用白底 */ }
+  const overall: RGB = [(top[0] + bottom[0] + left[0] + right[0]) / 4,
+    (top[1] + bottom[1] + left[1] + right[1]) / 4,
+    (top[2] + bottom[2] + left[2] + right[2]) / 4];
+  ctx.fillStyle = css(overall);
+  ctx.fillRect(b.minX, b.minY, b.w, b.h);
+  // 每边：靠原图处用该边平均色，向外渐变到整体平均色，平滑过渡无花纹
+  const side = (x: number, y: number, w: number, h: number, gx0: number, gy0: number, gx1: number, gy1: number, c: RGB) => {
+    if (w <= 0 || h <= 0) return;
+    const gr = ctx.createLinearGradient(gx0, gy0, gx1, gy1);
+    gr.addColorStop(0, css(c));
+    gr.addColorStop(1, css(overall));
+    ctx.fillStyle = gr;
+    ctx.fillRect(x, y, w, h);
+  };
+  side(b.minX, 0, -b.minX, H, 0, 0, b.minX, 0, left);
+  side(W, 0, maxX - W, H, W, 0, maxX, 0, right);
+  side(0, b.minY, W, -b.minY, 0, 0, 0, b.minY, top);
+  side(0, H, W, maxY - H, 0, H, 0, maxY, bottom);
+}
 function flattenCanvas(): HTMLCanvasElement {
   const bc = baseCanvas!;
+  const b = contentBounds();
   const out = document.createElement("canvas");
-  out.width = bc.width; out.height = bc.height;
+  out.width = b.w; out.height = b.h;
   const ctx = out.getContext("2d")!;
+  ctx.translate(-b.minX, -b.minY);
+  if (b.expanded) drawExpandedBg(ctx, b);
   ctx.drawImage(bc, 0, 0);
   for (const o of objects.value) drawObject(ctx, o);
   return out;
@@ -485,12 +764,17 @@ function canvasDataUrl(): string { return flattenCanvas().toDataURL("image/png")
 function redraw() {
   const cv = canvasRef.value;
   if (!cv || !baseCanvas) return;
-  if (cv.width !== baseCanvas.width) cv.width = baseCanvas.width;
-  if (cv.height !== baseCanvas.height) cv.height = baseCanvas.height;
+  const b = contentBounds(true);
+  viewMinX = b.minX; viewMinY = b.minY;
+  if (cv.width !== b.w) cv.width = b.w;
+  if (cv.height !== b.h) cv.height = b.h;
   if (shotNW.value !== cv.width) shotNW.value = cv.width;
   if (shotNH.value !== cv.height) shotNH.value = cv.height;
   const ctx = cv.getContext("2d")!;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.translate(-b.minX, -b.minY);
+  if (b.expanded) drawExpandedBg(ctx, b);
   ctx.drawImage(baseCanvas, 0, 0);
   for (const o of objects.value) drawObject(ctx, o);
   if (draftObj) drawObject(ctx, draftObj);
@@ -504,23 +788,31 @@ function redraw() {
   } else if (drawMode === "crop") {
     drawCropOverlay(startX, startY, curX, curY);
   }
-  if (tool.value === "cursor" && selectedId.value) {
+  if (selectedId.value && tool.value === "cursor") {
     const sel = objects.value.find((o) => o.id === selectedId.value);
-    if (sel) drawSelectionUi(ctx, sel);
+    if (sel) drawSelectionUi(ctx, sel, shotScale.value || 1);
   }
 }
 
-// 真截屏：后端截屏 → base64 PNG → 画布
+// 截取整屏 = 截当前画面原样：不藏主窗、不藏小窗、不最小化，
+// 屏幕上现在是什么样就截什么样（主窗/小窗在画面里也照截）。
+// 主窗按钮、左侧快捷操作、小窗「截取整屏」共用；截完再把主窗带到前面进画布标注。
+let takeShotBusy = false;
 async function takeShot() {
+  if (takeShotBusy) return;
+  takeShotBusy = true;
   try {
-    toast("正在截屏…");
     const dataUrl = await invoke<string>("capture_full_base64", { monitor: currentMonitorArg() });
     const img = await loadImage(dataUrl);
     mode.value = "shot";
     await putImageToCanvas(img, "");
+    // 截后不弹主窗打断当前工作：画布后台载入，只进小窗+右侧预览同步
+    // 整屏截完立即落盘入批次（小窗实时同步，连截后回窗口统一编辑）
+    await completeShotFlow(img, "full");
     if (appSettings.value?.capture.flash) invoke("trigger_flash").catch(() => { /* ignore */ });
-    toast(`截屏成功 ${img.naturalWidth}×${img.naturalHeight}，选工具后在图上拖动`);
+    toast(`已截取当前画面 ${img.naturalWidth}×${img.naturalHeight} 并加入小窗${lastShotCopyNote}`);
   } catch (e) { toast("截屏失败：" + e); }
+  finally { takeShotBusy = false; }
 }
 
 // 马赛克：16px 块取平均色，直接糊在位图底上（破坏性像素操作，撤销栈按 ImageData 快照）
@@ -617,12 +909,12 @@ function addSeqAt(p: { x: number; y: number }) {
     x: p.x - r, y: p.y - r, w: r * 2, h: r * 2,
   };
   objects.value.push(obj);
-  selectedId.value = obj.id;
+  selectedId.value = null;
   commitObjects(before);
   addNote(`序号 ${num}`);
-  tool.value = "cursor"; toolName.value = "选择";
+  // 保持序号工具选中：连点画布连续生成 1、2、3…（切其它工具才停），撤销后按现存最大号+1 续排
   redraw();
-  toast(`已添加序号 ${num}（已切到选择工具，可拖动/缩放/换色/Delete 删除）`);
+  toast(`已添加序号 ${num}，继续点画布生成 ${num + 1}（切选择工具可拖动/删除）`);
 }
 
 // ---- 贴纸 ----
@@ -655,16 +947,29 @@ function placeStickerAt(p: { x: number; y: number }) {
     ensureImage(src, () => redraw());
     invoke("list_custom_stickers").catch(() => { /* noop */ });
   }
-  selectedId.value = obj.id;
+  selectedId.value = null;
   commitObjects(before);
   addNote(`贴纸：${st.name}`);
-  tool.value = "cursor"; toolName.value = "选择";
   redraw();
-  toast(`已贴贴纸「${st.name}」（${w}×${h}），可拖动/拖角缩放/Delete 删除`);
+  toast(`已贴贴纸「${st.name}」（${w}×${h}），切选择工具点中它可拖动/缩放/删除`);
 }
 
 // ---- 文字 ----
-function openTextModalAt(p: { x: number; y: number }, editId: string | null = null) {
+/** 文字标注测宽测高：框宽独立、可超原图宽，位置可到图外（画布外扩承接） */
+function clampTextObj(o: EditorObj) {
+  if (!baseCanvas || !o.style) return;
+  // 文字框宽度独立于位置：新建时按内容自然宽（长文默认 560 宽换行），之后拖动只改位置、
+  // 拖角只改框宽，绝不按「到右边缘的剩余宽度」重算——那会让右边缘永远贴着画面右边缘。
+  // 小图长文字：框宽可大于原图、位置可拖到图外，画布按并集外扩、背景按边缘颜色铺开，
+  // 不再把文字钳回原图内盖满整张图。
+  if (!(o.w > 0)) {
+    const natural = measureText(o.text || "", o.style).w;
+    o.w = Math.max(160, Math.min(560, natural));
+  }
+  o.w = Math.max(80, o.w);
+  o.h = measureText(o.text || "", o.style, o.w).h;
+}
+function openTextModalAt(p: { x: number; y: number }, editId: string | null = null, anchor?: { x: number; y: number }) {
   pendingTextPos = p;
   editingTextId = editId;
   if (editId) {
@@ -678,10 +983,21 @@ function openTextModalAt(p: { x: number; y: number }, editId: string | null = nu
     textStyle.value = { ...st, color: curColor() };
     textModalTitle.value = "添加文字标注";
   }
+  textCursorPos = null;
+  textVoiceMsg.value = "";
+  // 小窗贴近点击位置；没给锚点时按画布坐标换算视口位置
+  if (anchor) placeTextPop(anchor);
+  else if (canvasRef.value) {
+    const r = canvasRef.value.getBoundingClientRect();
+    const sx = canvasRef.value.width ? r.width / canvasRef.value.width : 1;
+    const sy = canvasRef.value.height ? r.height / canvasRef.value.height : 1;
+    placeTextPop({ x: r.left + (p.x - viewMinX) * sx, y: r.top + (p.y - viewMinY) * sy });
+  } else textPopPos.value = null;
   modal.value = "text";
   nextTick(() => textInputRef.value?.focus());
 }
 function saveText() {
+  if (textVoiceState.value !== "idle") { toast("语音输入进行中：先点「停止并转写」再保存"); return; }
   const text = textValue.value.trim();
   if (!text) { closeModal(); toast("文字为空，未添加"); return; }
   const st: TextStyle = { ...textStyle.value };
@@ -692,8 +1008,7 @@ function saveText() {
       o.text = text;
       o.style = { ...st };
       o.color = st.color;
-      const m = measureText(text, st);
-      o.w = m.w; o.h = m.h;
+      clampTextObj(o);
       commitObjects(before);
       addNote(`编辑文字：「${text.split("\n")[0].slice(0, 24)}」`);
       toast("已更新文字标注");
@@ -701,23 +1016,25 @@ function saveText() {
   } else if (pendingTextPos) {
     const pos = pendingTextPos;
     const before = clone(objects.value);
-    const m = measureText(text, st);
     const obj: EditorObj = {
       id: newObjId(), kind: "text", text, style: { ...st }, color: st.color, width: Number(lineWidth.value),
-      x: pos.x, y: pos.y, w: m.w, h: m.h,
+      x: pos.x, y: pos.y, w: 0, h: 0,
     };
+    clampTextObj(obj);
     objects.value.push(obj);
-    selectedId.value = obj.id;
+    selectedId.value = null;
     commitObjects(before);
     addNote(`文字：「${text.split("\n")[0].slice(0, 24)}」`);
-    tool.value = "cursor"; toolName.value = "选择";
-    toast("已添加文字标注（已切到选择工具，可拖动/改样式）");
+    toast("已添加文字标注（切选择工具点中它，可拖动/拉大字号/删除）");
   }
   pendingTextPos = null; editingTextId = null; modal.value = null;
   persistTextStyle();
   redraw();
 }
-function cancelText() { pendingTextPos = null; editingTextId = null; closeModal(); }
+function cancelText() {
+  if (textVoiceState.value !== "idle") { toast("语音输入进行中：先点「停止并转写」再取消"); return; }
+  pendingTextPos = null; editingTextId = null; closeModal();
+}
 
 /** 把当前文字样式应用到选中的文字对象（实时预览），不单独压入撤销栈 */
 function applyTextStyleToSelected() {
@@ -725,8 +1042,7 @@ function applyTextStyleToSelected() {
   if (!sel || !sel.style) return;
   sel.style = { ...textStyle.value };
   sel.color = textStyle.value.color;
-  const m = measureText(sel.text || "", sel.style);
-  sel.w = m.w; sel.h = m.h;
+  clampTextObj(sel);
   redraw();
 }
 let styleSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -776,9 +1092,11 @@ function hitSelectedHandle(p: { x: number; y: number }): Handle | null {
 }
 
 function onDown(e: MouseEvent) {
+  if (modal.value === "text") { textInputRef.value?.focus(); return; } // 文字小窗开着时点画布不重置已输入内容
   if (!hasShot.value) { toast("请先点「截屏」"); return; }
   if (e.button !== 0) return;
   const p = toCanvas(e);
+  dragStart = p; dragStartClient = { x: e.clientX, y: e.clientY }; dragScale = shotScale.value || 1;
   const t = tool.value;
   if (t === "cursor") {
     const sel = objects.value.find((o) => o.id === selectedId.value);
@@ -786,7 +1104,7 @@ function onDown(e: MouseEvent) {
       const hd = hitHandle(sel, p.x, p.y);
       if (hd) {
         dragHandle = hd; dragObjId = sel.id; dragOrig = clone(sel);
-        dragBefore = clone(objects.value); dragStart = p; drawMode = "resize";
+        dragBefore = clone(objects.value); dragStart = p; drawMode = "resize"; shotObjDrag = true;
         return;
       }
     }
@@ -794,16 +1112,17 @@ function onDown(e: MouseEvent) {
     if (hit) {
       selectedId.value = hit.id;
       dragObjId = hit.id; dragOrig = clone(hit);
-      dragBefore = clone(objects.value); dragStart = p; drawMode = "move";
-      // 选中文字对象时把它的样式载入样式条
-      if (hit.kind === "text" && hit.style) textStyle.value = { ...hit.style };
+      dragBefore = clone(objects.value); dragStart = p; drawMode = "move"; shotObjDrag = true;
+      // 选中文字对象时把它的样式载入样式条；双击可改内容
+      if (hit.kind === "text" && hit.style) { textStyle.value = { ...hit.style }; toast("已选中文字标注：拖动移位置，拖左右边调框宽，拖上下边拉大拉小字号，双击改内容"); }
+      else toast("已选中这个标注：点旁边「× 删除」或按 Delete 单独删它，其余保留");
       redraw();
       return;
     }
     if (selectedId.value) { selectedId.value = null; redraw(); }
     return;
   }
-  if (t === "text") { openTextModalAt(p); return; }
+  if (t === "text") { openTextModalAt(p, null, { x: e.clientX, y: e.clientY }); return; }
   if (t === "seq") { addSeqAt(p); return; }
   if (t === "sticker") { placeStickerAt(p); return; }
   if (t === "mosaic") {
@@ -833,10 +1152,17 @@ function onDown(e: MouseEvent) {
   }
 }
 function dragStartSet(p: { x: number; y: number }) { startX = p.x; startY = p.y; curX = p.x; curY = p.y; }
+/** 拖动中指针的原图坐标：按下点 + 视口位移/缩放。画布外扩导致布局移动时坐标不漂移、不失控。 */
+function dragPoint(e: MouseEvent) {
+  return {
+    x: dragStart.x + (e.clientX - dragStartClient.x) / Math.max(0.01, dragScale),
+    y: dragStart.y + (e.clientY - dragStartClient.y) / Math.max(0.01, dragScale),
+  };
+}
 
 function onMove(e: MouseEvent) {
   if (!drawMode) return;
-  const p = toCanvas(e);
+  const p = dragPoint(e);
   if (drawMode === "move") {
     const o = objects.value.find((x) => x.id === dragObjId);
     if (!o || !dragOrig) return;
@@ -888,6 +1214,7 @@ function finishDraw() {
   drawMode = ""; drawing = false;
   if (modeNow === "move" || modeNow === "resize") {
     const o = objects.value.find((x) => x.id === dragObjId);
+    if (o && o.kind === "text") clampTextObj(o);
     if (o && dragOrig && dragBefore) {
       const changed = o.x !== dragOrig.x || o.y !== dragOrig.y || o.w !== dragOrig.w || o.h !== dragOrig.h
         || (o.style?.fontSize || 0) !== (dragOrig.style?.fontSize || 0);
@@ -910,6 +1237,7 @@ function finishDraw() {
     else ok = o.w >= 4 && o.h >= 4;
     if (ok) {
       objects.value.push(o);
+      selectedId.value = null; // 刚画完不自动选中、不出删除标志；要删切选择工具点中它（右键也可退一步）
       commitObjects(dragBefore);
       addNote(`${toolName.value}标注一处`);
     }
@@ -953,7 +1281,7 @@ function finishDraw() {
 function onUp(e: MouseEvent) {
   if (!drawMode) return;
   if (drawMode === "mosaic" || drawMode === "crop" || drawMode === "shape" || drawMode === "pen") {
-    const p = toCanvas(e);
+    const p = dragPoint(e);
     curX = p.x; curY = p.y;
     if (drawMode === "pen" && draftObj && draftObj.points) {
       const last = draftObj.points[draftObj.points.length - 1];
@@ -969,16 +1297,19 @@ function onUp(e: MouseEvent) {
   }
   finishDraw();
 }
-function onLeave() { if (drawMode) finishDraw(); }
+function onLeave() { /* 拖出画布不结束：window mousemove 继续跟随，松手才结束（标注可拖到图外） */ }
+function onWinMove(e: MouseEvent) {
+  if (drawMode && e.target !== canvasRef.value) onMove(e);
+}
 // 鼠标移出画布后在窗口外松开：window 上兜底复位，避免卡在 move/resize/draw 状态
-function onWinUp() { shotPanning = false; if (drawMode) finishDraw(); }
+function onWinUp() { shotPanning = false; shotObjDrag = false; if (drawMode) finishDraw(); }
 function onDblClick(e: MouseEvent) {
   if (!hasShot.value || tool.value !== "cursor") return;
   const p = toCanvas(e);
   const hit = topObjectAt(objects.value, p.x, p.y);
   if (hit && hit.kind === "text") {
     selectedId.value = hit.id;
-    openTextModalAt({ x: hit.x, y: hit.y }, hit.id);
+    openTextModalAt({ x: hit.x, y: hit.y }, hit.id, { x: e.clientX, y: e.clientY });
   }
 }
 
@@ -987,27 +1318,36 @@ async function saveShot(showToast = true, register = true, toBatch = true, sourc
   if (!hasShot.value) { if (showToast) toast("请先截屏"); return null; }
   try {
     const flat = flattenCanvas();
+    // 没改过就保存（底图是原图、无标注对象、未脏）仍算原图；改过一律不标
+    const keepOriginal = canvasBaseOriginal.value && !dirty.value && objects.value.length === 0;
     const dataUrl = flat.toDataURL("image/png");
     const path = await invoke<string>("save_canvas_png", { dataUrl });
     lastSavedPath.value = path;
     dirty.value = false;
+    canvasBaseOriginal.value = keepOriginal;
     let batchCount = 0;
     const saveHistoryOn = appSettings.value ? appSettings.value.capture.saveHistory : true;
     if (register && saveHistoryOn) {
       try {
-        await invoke("save_asset", { path, thumb: path, width: flat.width, height: flat.height, source, meta });
+        let metaObj: Record<string, unknown> = {};
+        try { metaObj = JSON.parse(meta || "{}"); } catch { metaObj = {}; }
+        metaObj.original = keepOriginal; // 改过保存不标「原」，没改过保存保留原图标记
+        await invoke("save_asset", { path, thumb: path, width: flat.width, height: flat.height, source, meta: JSON.stringify(metaObj) });
         await loadHistory();
       } catch (e) { toast("写入历史库失败：" + e); }
-      if (toBatch) {
-        try {
-          await invoke("add_batch_item", { path, width: flat.width, height: flat.height, kind: "image" });
-          const list = await invoke<unknown[]>("list_batch");
-          batchCount = list.length;
-          await invoke("show_tray").catch(() => { /* 托盘显示失败不阻断保存 */ });
-        } catch (e) { toast("加入批次失败：" + e); }
-      }
     } else if (register && !saveHistoryOn) {
       if (showToast) toast("已保存 PNG（设置中「保存历史」已关闭，未写入历史库）");
+    }
+    // 入批次与「保存历史」开关解耦：保存即进小窗
+    if (register && toBatch) {
+      try {
+        await invoke("add_batch_item", { path, width: flat.width, height: flat.height, kind: "image", original: keepOriginal });
+        const list = await invoke<unknown[]>("list_batch");
+        batchCount = list.length;
+        await invoke("show_tray", { expand: false }).catch(() => { /* 托盘显示失败不阻断保存 */ });
+      } catch (e) { toast("加入小窗失败：" + e); }
+      await refreshSideAssets();
+      broadcastAssetsChanged();
     }
     if (showToast) toast(batchCount ? `已保存并入库，已加入批次托盘（本批 ${batchCount} 项）` : "已保存并入库：" + path);
     return path;
@@ -1020,6 +1360,24 @@ async function copyShot() {
     const msg = await invoke<string>("copy_image_to_clipboard", { dataUrl });
     toast(msg);
   } catch (e) { toast("复制失败：" + e); }
+}
+// 截完自动复制到系统剪贴板（设置「截屏后自动复制到剪贴板」默认开）：
+// 复用后端 copy_image_to_clipboard（隐藏窗口、不闪进程窗，PNG 图片格式可直接粘贴到微信/QQ/输入框）；
+// 剪贴板被占用时自动重试 3 次；返回拼到完成提示后面的话，失败明说、不假报成功。
+let lastShotCopyNote = "";
+async function autoCopyAfterShot(dataUrl: string): Promise<string> {
+  if (appSettings.value && appSettings.value.capture.autoCopy === false) return "";
+  let lastErr: unknown = null;
+  for (let i = 0; i < 3; i++) {
+    try {
+      await invoke<string>("copy_image_to_clipboard", { dataUrl });
+      return "，已复制到剪贴板，可直接粘贴";
+    } catch (e) {
+      lastErr = e;
+      if (i < 2) await sleep(250 * (i + 1));
+    }
+  }
+  return `，自动复制失败（${lastErr}），截图已保存，可在小窗或画布手动复制`;
 }
 
 // ===== 框选截屏 =====
@@ -1103,7 +1461,8 @@ async function confirmRegion() {
     const out = await loadImage(tmp.toDataURL("image/png"));
     modal.value = null; regionSrc.value = ""; regionRect.value = null;
     await putImageToCanvas(out, "");
-    toast(`已框选 ${sw}×${sh} 并送入画布`);
+    await completeShotFlow(out, "overlay");
+    toast(`已框选 ${sw}×${sh} 并送入画布、加入小窗${lastShotCopyNote}`);
   } catch (e) { toast("框选失败：" + e); }
 }
 async function confirmFullShot() {
@@ -1112,7 +1471,8 @@ async function confirmFullShot() {
     const img = await loadImage(regionSrc.value);
     modal.value = null; regionSrc.value = ""; regionRect.value = null;
     await putImageToCanvas(img, "");
-    toast(`已截取整屏 ${img.naturalWidth}×${img.naturalHeight}`);
+    await completeShotFlow(img, "full");
+    toast(`已截取整屏 ${img.naturalWidth}×${img.naturalHeight} 并加入小窗${lastShotCopyNote}`);
   } catch (e) { toast("截取整屏失败：" + e); }
 }
 function cancelRegion() {
@@ -1181,7 +1541,7 @@ async function doExport() {
       lastSavedPath.value = imgPath;
       dirty.value = false;
       // 入库/缩略图在后台做，不阻塞导出流程
-      invoke("save_asset", { path: imgPath, thumb: imgPath, width: flat.width, height: flat.height, source: "shot", meta: "{}" })
+      invoke("save_asset", { path: imgPath, thumb: imgPath, width: flat.width, height: flat.height, source: "shot", meta: JSON.stringify({ original: false }) })
         .then(() => loadHistory())
         .catch(() => { /* 历史库失败不影响导出 */ });
     }
@@ -1235,6 +1595,320 @@ async function openFolder(path: string) {
   try { const msg = await invoke<string>("open_folder", { path }); toast(msg); }
   catch (e) { toast("打开失败：" + e); }
 }
+/** 设置页傻瓜链接：用系统默认浏览器打开官方控制台/下载页 */
+async function openExternal(url: string) {
+  try { const msg = await invoke<string>("open_url", { url }); toast(msg); }
+  catch (e) { toast("打开链接失败：" + e); }
+}
+const EXT_LINKS = {
+  camKey: "https://console.cloud.tencent.com/cam/capi",
+  camUser: "https://console.cloud.tencent.com/cam/user",
+  cam: "https://console.cloud.tencent.com/cam",
+  cos: "https://console.cloud.tencent.com/cos5",
+  ocr: "https://console.cloud.tencent.com/ocr",
+  asr: "https://console.cloud.tencent.com/asr",
+  tmt: "https://console.cloud.tencent.com/tmt",
+  whisperReleases: "https://github.com/ggml-org/whisper.cpp/releases",
+  whisperModel: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
+};
+// ===== AI 链接包：配置了对象存储就上传生成直链；未配置保留本地打包并提示去设置 =====
+const packBusy = ref(false);
+const lastPackDir = ref("");
+const packProgress = ref<AiLinkProgress | null>(null);
+let unlistenAiLink: (() => void) | null = null;
+async function ensureAiLinkListener() {
+  if (unlistenAiLink) return;
+  unlistenAiLink = await listen<AiLinkProgress>("ai-link-progress", (e) => { packProgress.value = e.payload; });
+}
+/** 公开访问域名是否明显填错（像是控制台登录地址）：带 login 路径 / username 参数 / 查询串 */
+function publicBaseLooksWrong(v: string): boolean {
+  const s = (v || "").trim().toLowerCase();
+  return !!s && (s.includes("cloud.tencent.com") || s.includes("login") || s.includes("subaccount") || s.includes("username=") || s.includes("?"));
+}
+/** Endpoint 是否误填成腾讯云控制台登录地址（子账号登录页等） */
+function endpointLooksLikeLogin(v: string): boolean {
+  const s = (v || "").trim().toLowerCase();
+  return s.includes("cloud.tencent.com/login") || (s.includes("cloud.tencent.com") && s.includes("subaccount"));
+}
+const aiLinkEndpointFixMsg = ref("");
+/** Endpoint 误填登录地址时当场自动修正为 COS 存储地址，返回是否修正过 */
+function correctEndpointIfLogin(): boolean {
+  const st = appSettings.value?.storage;
+  if (!st || !endpointLooksLikeLogin(st.endpoint)) return false;
+  const r = st.region.trim().toLowerCase();
+  const region = /^[a-z]{2}-[a-z]+$/.test(r) ? r : "ap-guangzhou";
+  st.endpoint = `https://cos.${region}.myqcloud.com`;
+  if (!/^[a-z]{2}-[a-z]+$/.test(r)) st.region = region;
+  aiLinkEndpointFixMsg.value = "这是登录地址，不是存储地址，已帮你改成正确地址";
+  return true;
+}
+/** 一键填入广州 COS 的 Endpoint（和 Region） */
+function fillCosEndpoint() {
+  const st = appSettings.value?.storage;
+  if (!st) return;
+  const r = st.region.trim().toLowerCase();
+  const region = /^[a-z]{2}-[a-z]+$/.test(r) ? r : "ap-guangzhou";
+  st.endpoint = `https://cos.${region}.myqcloud.com`;
+  if (!/^[a-z]{2}-[a-z]+$/.test(r)) st.region = region;
+  aiLinkEndpointFixMsg.value = "";
+  toast("Endpoint 已填好，记得点右下角「保存并生效」");
+}
+/** AI 链接包配置强校验：填错直接拦截（保存/测试/生成前），返回人话原因，空串=没问题 */
+function storageProblem(): string {
+  const st = appSettings.value?.storage;
+  if (!st) return "";
+  if (endpointLooksLikeLogin(st.endpoint)) return "Endpoint 填的是登录地址，不是存储地址，请改成 https://cos.ap-guangzhou.myqcloud.com";
+  if (publicBaseLooksWrong(st.publicBaseUrl)) return "公开访问域名填错了（像是腾讯云控制台/子用户登录地址），请清空「公开访问域名」，一般留空即可";
+  const bp = bucketSuffixProblem();
+  if (bp) return bp;
+  const m = st.endpoint.toLowerCase().match(/\.cos\.([a-z]{2}-[a-z]+)\.myqcloud\.com/) || st.endpoint.toLowerCase().match(/\/\/cos\.([a-z]{2}-[a-z]+)\.myqcloud\.com/);
+  if (m && st.region.trim() && st.region.trim().toLowerCase() !== "auto" && st.region.trim().toLowerCase() !== m[1])
+    return `Region 与 Endpoint 地域不一致：Endpoint 是 ${m[1]}，Region 填的是 ${st.region.trim()}，请改成一致（都填 ${m[1]}）`;
+  return "";
+}
+/** COS 桶名后缀应是 10 位 APPID；填错返回人话提示，非 COS 存储不校验 */
+function bucketSuffixProblem(): string {
+  const st = appSettings.value?.storage;
+  if (!st || !st.endpoint.toLowerCase().includes("myqcloud.com")) return "";
+  const b = st.bucket.trim();
+  if (!b) return "";
+  const suffix = b.slice(b.lastIndexOf("-") + 1);
+  return /^\d{10}$/.test(suffix)
+    ? ""
+    : "Bucket 后缀应是 10 位 APPID，不是主账号 ID，去 COS 控制台存储桶列表复制完整桶名";
+}
+async function cancelAiLink() {
+  try { toast(await invoke<string>("cancel_ai_link_upload")); } catch (e) { toast("取消失败：" + e); }
+}
+async function uploadAiLink(params: Record<string, unknown>): Promise<boolean> {
+  const st = await invoke<AiLinkStatus>("ai_link_status");
+  if (!st.configured) return false;
+  await ensureAiLinkListener();
+  packProgress.value = null;
+  const res = await invoke<AiLinkResult>("upload_ai_link_pack", { params });
+  lastPackDir.value = res.dir;
+  setProbe(probeAi, "ok");
+  await copyText(res.promptText, `AI 链接包已生成并通过匿名验证（AI 可直接打开），提示文本已复制（${res.expireAt} 过期）`);
+  toast("链接包完成：" + res.noteUrl);
+  if (res.warning) toast(res.warning);
+  return true;
+}
+async function packForAi() {
+  if (!hasShot.value) { toast("请先截屏"); return; }
+  if (packBusy.value) return;
+  packBusy.value = true;
+  try {
+    const flat = flattenCanvas();
+    const annotations = objects.value
+      .filter((o) => o.kind === "text" && (o.text || "").trim())
+      .map((o) => (o.text || "").trim());
+    const done = await uploadAiLink({
+      title: "截图",
+      imageDataUrl: flat.toDataURL("image/png"),
+      width: flat.width,
+      height: flat.height,
+      annotations,
+      notes: notes.value.map((n) => n.text),
+      ocrText: ocrResultText(),
+      transcript: "",
+    });
+    if (!done) {
+      const res = await withTimeout(
+        invoke<AiPackResult>("pack_for_ai", {
+          params: {
+            dataUrl: flat.toDataURL("image/png"),
+            width: flat.width,
+            height: flat.height,
+            annotations,
+            notes: notes.value.map((n) => n.text),
+            ocrText: ocrResultText(),
+          },
+        }),
+        30000,
+        "打包超时：画布过大或导出目录不可写，可先裁剪画布或在设置里打开导出目录检查",
+      );
+      lastPackDir.value = res.dir;
+      await copyText(res.promptText, "已本地打包并复制提示文本（本地路径，非公网链接）");
+      toast("想生成能发给 AI 的链接：到设置 → AI 链接包填对象存储配置");
+    }
+  } catch (e) {
+    toast("打包失败：" + (e instanceof Error ? e.message : String(e)));
+  } finally {
+    packBusy.value = false;
+    packProgress.value = null;
+  }
+}
+// 录屏结果生成链接包：原视频 + 转写稿 + 标记讲解，视频自动抽关键帧拼图
+async function packRecordingForAi() {
+  const r = recVideoResult.value;
+  if (!r) { toast("还没有录屏结果"); return; }
+  if (packBusy.value) return;
+  packBusy.value = true;
+  try {
+    const parts: string[] = [];
+    if (sessionAsr.value?.intro) parts.push("【开场】\n" + sessionAsr.value.intro);
+    if (sessionAsr.value?.transcript) parts.push("【口述全文】\n" + sessionAsr.value.transcript);
+    const done = await uploadAiLink({
+      title: "录屏",
+      filePath: r.savedPath || r.videoPath,
+      annotations: [],
+      notes: sessionMarks.value.map((m) => `#${m.index} ${m.text}`),
+      ocrText: "",
+      transcript: parts.join("\n\n"),
+    });
+    if (!done) {
+      toast("未配置对象存储：到设置 → AI 链接包填写后，就能把录屏生成链接发给 AI");
+      openSettings("ailink");
+    }
+  } catch (e) {
+    toast("生成链接包失败：" + (e instanceof Error ? e.message : String(e)));
+  } finally {
+    packBusy.value = false;
+    packProgress.value = null;
+  }
+}
+// 任意大文件生成链接包（设置页入口）
+async function packAnyFileForAi() {
+  if (packBusy.value) return;
+  const problem = bucketSuffixProblem();
+  if (problem) { toast(problem); return; }
+  if (!(await saveAppSettings(true))) return;
+  const file = await invoke<string | null>("pick_any_file");
+  if (!file) return;
+  packBusy.value = true;
+  try {
+    const done = await uploadAiLink({
+      title: "",
+      filePath: file,
+      annotations: [],
+      notes: [],
+      ocrText: "",
+      transcript: "",
+    });
+    if (!done) toast("未配置对象存储：先在本页填好配置并保存");
+  } catch (e) {
+    toast("生成链接包失败：" + (e instanceof Error ? e.message : String(e)));
+  } finally {
+    packBusy.value = false;
+    packProgress.value = null;
+  }
+}
+// ===== AI 链接包：一键粘贴填入（整段文本解析到七个框，不自动保存） =====
+const aiLinkPasteText = ref("");
+const aiLinkPasteMsg = ref("");
+const AI_LINK_TEMPLATE = [
+  "# 照这个格式填，# 开头的行不用管；桶名换成你自己的完整桶名，地域按你的桶改（示例是广州 ap-guangzhou）；密钥只填子账号的",
+  "Endpoint: https://cos.ap-guangzhou.myqcloud.com",
+  "Region: ap-guangzhou",
+  "Bucket: your-bucket-1234567890",
+  "AccessKey: ",
+  "SecretKey: ",
+  "公开访问域名: ",
+  "过期天数: 7",
+].join("\n");
+async function copyAiLinkTemplate() {
+  await copyText(AI_LINK_TEMPLATE, "填写模板已复制，改成你的值再整段粘回来");
+}
+function parseAiLinkPaste() {
+  const st = appSettings.value?.storage;
+  if (!st) { toast("设置还没加载好，稍等再试"); return; }
+  const text = aiLinkPasteText.value.trim();
+  if (!text) { toast("先把整段配置粘进上面的框，再点解析"); return; }
+  type Key = "endpoint" | "region" | "bucket" | "accessKey" | "secretKey" | "publicBaseUrl" | "expireDays";
+  const defs: { key: Key; name: string; aliases: string[] }[] = [
+    { key: "endpoint", name: "Endpoint", aliases: ["endpoint", "端点", "访问端点", "服务地址", "s3endpoint"] },
+    { key: "region", name: "Region", aliases: ["region", "地域", "区域", "地区"] },
+    { key: "bucket", name: "Bucket", aliases: ["bucket", "bucketname", "存储桶", "存储桶名称", "桶", "桶名"] },
+    { key: "accessKey", name: "AccessKey", aliases: ["accesskey", "accesskeyid", "secretid", "访问密钥id", "密钥id"] },
+    { key: "secretKey", name: "SecretKey", aliases: ["secretkey", "访问密钥", "密钥"] },
+    { key: "publicBaseUrl", name: "公开访问域名", aliases: ["publicbaseurl", "公开访问域名", "公开域名", "自定义域名", "访问域名", "cdn域名"] },
+    { key: "expireDays", name: "过期天数", aliases: ["expiredays", "过期天数", "链接过期天数", "有效天数"] },
+  ];
+  const norm = (v: string) => v.toLowerCase().replace(/[\s_-]/g, "");
+  const found = new Map<Key, string>();
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^\s*([^:=：＝]{1,30}?)\s*[:=：＝]\s*(.*?)\s*$/);
+    if (!m) continue;
+    const label = norm(m[1].replace(/^[-*•\d.、\s]+/, ""));
+    const def = defs.find((d) => d.aliases.some((a) => norm(a) === label));
+    if (!def) continue;
+    const value = m[2].replace(/^["'`]|["'`,;；]$/g, "").trim();
+    if (value || def.key === "publicBaseUrl") found.set(def.key, value);
+  }
+  // 没写标签时尽量从整段里认：COS 桶域名 / 地域代码 / 桶名 / AKID
+  if (!found.has("bucket") || !found.has("region") || !found.has("endpoint")) {
+    const cos = text.match(/([a-z0-9][a-z0-9-]*)\.cos\.([a-z]{2}-[a-z]+)\.myqcloud\.com/i);
+    if (cos) {
+      if (!found.has("bucket")) found.set("bucket", cos[1]);
+      if (!found.has("region")) found.set("region", cos[2]);
+      if (!found.has("endpoint")) found.set("endpoint", `https://cos.${cos[2]}.myqcloud.com`);
+    }
+  }
+  if (!found.has("endpoint") || !found.has("region")) {
+    const ep = text.match(/cos\.([a-z]{2}-[a-z]+)\.myqcloud\.com/i);
+    if (ep) {
+      if (!found.has("endpoint")) found.set("endpoint", `https://cos.${ep[1]}.myqcloud.com`);
+      if (!found.has("region")) found.set("region", ep[1]);
+    }
+  }
+  if (!found.has("region")) {
+    const r = text.match(/\b(ap-[a-z]+|auto)\b/i);
+    if (r) found.set("region", r[1].toLowerCase());
+  }
+  if (!found.has("bucket")) {
+    const b = text.match(/\b([a-z0-9][a-z0-9-]*-\d{10})\b/i);
+    if (b) found.set("bucket", b[1]);
+  }
+  if (!found.has("accessKey")) {
+    const ak = text.match(/\b(AKID[A-Za-z0-9]{16,})\b/);
+    if (ak) found.set("accessKey", ak[1]);
+  }
+  if (!found.size) {
+    aiLinkPasteMsg.value = "没识别到任何一项。点「复制填写模板」，照模板格式改好再整段粘进来。";
+    toast("没识别到配置项，检查一下格式");
+    return;
+  }
+  const warnings: string[] = [];
+  for (const def of defs) {
+    if (!found.has(def.key)) continue;
+    let v = found.get(def.key) || "";
+    if (def.key === "expireDays") {
+      const n = parseInt(v, 10);
+      if (Number.isFinite(n)) st.expireDays = Math.min(90, Math.max(1, n));
+      continue;
+    }
+    if (def.key === "endpoint" && v && !/^https?:\/\//i.test(v)) v = "https://" + v;
+    if (def.key === "endpoint" || def.key === "publicBaseUrl") v = v.replace(/\/+$/, "");
+    st[def.key] = v;
+  }
+  if (correctEndpointIfLogin()) warnings.push("Endpoint 是登录地址，不是存储地址，已帮你改成正确地址");
+  if (/\d{12}$/.test(st.bucket)) warnings.push("Bucket 以 12 位数字结尾，像主账号 ID 不是桶的 APPID（正常是 10 位），去 COS 控制台存储桶列表核对完整桶名");
+  if (publicBaseLooksWrong(st.publicBaseUrl)) { st.publicBaseUrl = ""; warnings.push("公开访问域名是登录地址，已拦截清空（一般留空即可）"); }
+  else if (st.publicBaseUrl.trim()) warnings.push("公开访问域名非空，请确认它已绑定到这个 COS 桶且桶是公有读，测试连接会匿名实测");
+  const sp = storageProblem();
+  if (sp) warnings.push(sp);
+  const filled = defs.filter((d) => found.has(d.key)).map((d) => d.name);
+  const missing = defs.filter((d) => !found.has(d.key)).map((d) => d.name);
+  aiLinkPasteText.value = "";
+  aiLinkPasteMsg.value = `已填入：${filled.join("、")}。` +
+    (missing.length ? `没识别到：${missing.join("、")}（保持原值，公开访问域名可留空）。` : "七项全识别到了。") +
+    (warnings.length ? "注意：" + warnings.join("；") + "。" : "") +
+    "检查无误后点右下角「保存并生效」，再点「测试连接」。粘贴框已清空，免得密钥留在屏幕上。";
+  toast(`已填入 ${filled.length} 项，确认后记得保存`);
+}
+const aiLinkTestMsg = ref("");
+async function testAiLink() {
+  correctEndpointIfLogin();
+  const problem = storageProblem();
+  if (problem) { aiLinkTestMsg.value = "测试失败：" + problem; return; }
+  aiLinkTestMsg.value = "正在保存并测试连接（含匿名验证链接 AI 能否打开）…";
+  if (!(await saveAppSettings(true))) { aiLinkTestMsg.value = "设置保存失败，先点右下角「保存并生效」再测试"; return; }
+  try {
+    aiLinkTestMsg.value = await invoke<string>("ai_link_test");
+  } catch (e) {
+    aiLinkTestMsg.value = "测试失败：" + (e instanceof Error ? e.message : String(e));
+  }
+}
 function dirOf(p: string) {
   const i = Math.max(p.lastIndexOf("\\"), p.lastIndexOf("/"));
   return i > 0 ? p.slice(0, i) : p;
@@ -1242,9 +1916,7 @@ function dirOf(p: string) {
 
 // ===== 历史库（列表/置顶/另存/导入/批量删 由 HistoryPane 负责） =====
 function onHistoryChanged() {
-  invoke<AssetRecord[]>("list_assets")
-    .then((l) => { historyCount.value = l.length; })
-    .catch(() => { /* ignore */ });
+  void refreshSideAssets();
 }
 async function loadHistory() {
   if (historyPaneRef.value) await historyPaneRef.value.reload(true);
@@ -1256,16 +1928,382 @@ async function openAsset(a: AssetRecord) {
     const img = await loadImage(dataUrl);
     mode.value = "shot";
     await putImageToCanvas(img, a.path);
-    toast("已打开历史截图，可继续标注");
+    canvasBaseOriginal.value = isOriginalAsset(a);
+    currentAssetId.value = a.id;
+    toast("已打开历史截图，可继续标注（Ctrl+Z 回退，双击文字改内容）");
   } catch (e) { toast("打开失败：" + e); }
+}
+
+// ===== 右侧「截图历史预览」面板（替代原标记·讲解清单）=====
+const sideAssets = ref<AssetRecord[]>([]);
+const sideThumbs = ref<Record<string, string>>({});
+const sideChecked = ref<string[]>([]);
+const currentAssetId = ref("");
+const sideBusy = ref(false);
+let sideFingerprint = "";
+async function refreshSideAssets() {
+  try {
+    const list = await invoke<AssetRecord[]>("list_assets");
+    // 防闪：指纹（id+路径）没变就不换数组、不重渲染，只补缺的缩略图
+    const fp = list.map((a) => a.id + "|" + a.path + "|" + (a.source || "") + "|" + (a.meta || "")).join("\n");
+    if (fp !== sideFingerprint) { sideFingerprint = fp; sideAssets.value = list; }
+    historyCount.value = list.length;
+    void refreshRecordingCount();
+    const alive = new Set(list.map((a) => a.id));
+    sideChecked.value = sideChecked.value.filter((id) => alive.has(id));
+    // 缩略图逐张懒加载（只补缺的，避免每次刷新全量重读）
+    for (const a of list.slice(0, 60)) {
+      if (sideThumbs.value[a.id]) continue;
+      try {
+        const url = await invoke<string>("read_image_base64", { path: a.thumb || a.path });
+        sideThumbs.value = { ...sideThumbs.value, [a.id]: url };
+      } catch { /* 文件丢失留占位 */ }
+    }
+  } catch { /* 历史库读取失败不阻断画布 */ }
+}
+function toggleSideCheck(id: string) {
+  sideChecked.value = sideChecked.value.includes(id)
+    ? sideChecked.value.filter((x) => x !== id)
+    : [...sideChecked.value, id];
+}
+// 勾选框按住下拉扫选：只选指针真正扫过的项（pointermove 命中检测，
+// 列表滚动从指针下溜过的不算）；拖到列表上下边缘自动滚动，
+// 新露出的项在指针下继续按起点状态勾/取消，松开/失焦即停。
+// 旧版用 pointerenter 且不查按键：窗外松手会残留扫选状态，之后悬停就误选，计数对不上。
+let sideDragSel: { value: boolean; visited: Set<string>; x: number; y: number; raf: number } | null = null;
+const sideHistEl = ref<HTMLElement | null>(null);
+function applySideDragSel(id: string) {
+  if (!sideDragSel || sideDragSel.visited.has(id)) return;
+  sideDragSel.visited.add(id);
+  const has = sideChecked.value.includes(id);
+  if (sideDragSel.value && !has) sideChecked.value = [...sideChecked.value, id];
+  if (!sideDragSel.value && has) sideChecked.value = sideChecked.value.filter((x) => x !== id);
+}
+function sideSweepHit() {
+  if (!sideDragSel) return;
+  const el = document.elementFromPoint(sideDragSel.x, sideDragSel.y)?.closest<HTMLElement>("[data-side-id]");
+  if (el?.dataset.sideId) applySideDragSel(el.dataset.sideId);
+}
+function sideSweepAutoScroll() {
+  if (!sideDragSel) return;
+  const box = sideHistEl.value;
+  if (box) {
+    const r = box.getBoundingClientRect(), edge = 40;
+    let dy = 0;
+    if (sideDragSel.y > r.bottom - edge) dy = Math.min(16, (sideDragSel.y - (r.bottom - edge)) / 2 + 3);
+    else if (sideDragSel.y < r.top + edge) dy = -Math.min(16, (r.top + edge - sideDragSel.y) / 2 + 3);
+    if (dy) { box.scrollTop += dy; sideSweepHit(); }
+  }
+  sideDragSel.raf = requestAnimationFrame(sideSweepAutoScroll);
+}
+function onSideCheckPointerDown(e: PointerEvent, id: string) {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  e.stopPropagation();
+  sideDragSel = { value: !sideChecked.value.includes(id), visited: new Set(), x: e.clientX, y: e.clientY, raf: 0 };
+  applySideDragSel(id);
+  sideDragSel.raf = requestAnimationFrame(sideSweepAutoScroll);
+  const move = (ev: PointerEvent) => {
+    if (!sideDragSel) return;
+    if (!(ev.buttons & 1)) { up(); return; }
+    sideDragSel.x = ev.clientX; sideDragSel.y = ev.clientY;
+    sideSweepHit();
+  };
+  const up = () => {
+    if (sideDragSel) cancelAnimationFrame(sideDragSel.raf);
+    sideDragSel = null;
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", up);
+    window.removeEventListener("pointercancel", up);
+    window.removeEventListener("blur", up);
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", up);
+  window.addEventListener("pointercancel", up);
+  window.addEventListener("blur", up);
+}
+// 计数只数列表里真实存在的勾选项，与眼前绿框一致
+const sideCheckedCount = computed(() => sideAssets.value.filter((a) => sideChecked.value.includes(a.id)).length);
+// 右侧预览拖出：勾选多张后按住任一已勾选图拖动，一次拖出全部勾选原文件；
+// 没勾选（或拖未勾选图）只拖该张。移动超 6px 才启动系统拖放，单击仍载入画布。
+const sideDragBusy = ref(false);
+let sidePress: { x: number; y: number; asset: AssetRecord; moved: boolean } | null = null;
+let sideSuppressClickUntil = 0;
+async function dragOutSidePaths(paths: string[]) {
+  if (sideDragBusy.value || !paths.length) return;
+  sideDragBusy.value = true;
+  toast(`拖出 ${paths.length} 个文件：拖到桌面或聊天窗口后松手（Esc 取消）`);
+  try {
+    toast(await invoke<string>("drag_out_paths", { paths }));
+  } catch (e) { toast("拖出失败：" + e); }
+  finally { sideDragBusy.value = false; }
+}
+function onSideThumbPointerDown(e: PointerEvent, a: AssetRecord) {
+  if (e.button !== 0) return;
+  sidePress = { x: e.clientX, y: e.clientY, asset: a, moved: false };
+  const move = (ev: PointerEvent) => {
+    if (!sidePress || sidePress.moved) return;
+    if (Math.hypot(ev.clientX - sidePress.x, ev.clientY - sidePress.y) > 6) {
+      sidePress.moved = true;
+      sideSuppressClickUntil = Date.now() + 800;
+      const a0 = sidePress.asset;
+      const paths = sideChecked.value.includes(a0.id) && sideChecked.value.length > 1
+        ? sideCheckedAssets().map((x) => x.path)
+        : [a0.path];
+      cleanup();
+      void dragOutSidePaths(paths);
+    }
+  };
+  const up = () => cleanup();
+  const cleanup = () => {
+    sidePress = null;
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", up);
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", up);
+}
+function onSideThumbClick(a: AssetRecord) {
+  if (Date.now() < sideSuppressClickUntil) return;
+  void openAsset(a);
+}
+function clearSideChecked() { sideChecked.value = []; }
+function checkAllSide() { sideChecked.value = sideAssets.value.map((a) => a.id); }
+/** 批量删除：勾选图原文件进暂存区，60 秒内可撤销 */
+async function batchDeleteSide() {
+  const sel = sideCheckedAssets();
+  if (!sel.length) { toast("先在右侧历史预览里勾选要删除的截图"); return; }
+  if (sideBusy.value) return;
+  if (!(await askConfirm(`删除选中的 ${sel.length} 张截图原文件？\n60 秒内可撤销，超时真删。`))) return;
+  sideBusy.value = true;
+  try {
+    const r = await invoke<TrashResult>("delete_assets", { ids: sel.map((a) => a.id) });
+    if (!r.trashId) toast(r.message);
+    pushUndo(r.trashId, r.count);
+    sideChecked.value = [];
+    if (sel.some((a) => a.id === currentAssetId.value)) currentAssetId.value = "";
+    await loadHistory();
+    broadcastAssetsChanged();
+  } catch (e) { toast("删除失败：" + e); }
+  finally { sideBusy.value = false; }
+}
+function sideCheckedAssets(): AssetRecord[] {
+  return sideAssets.value.filter((a) => sideChecked.value.includes(a.id));
+}
+function assetFileName(path: string) {
+  const i = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
+  return i >= 0 ? path.slice(i + 1) : path;
+}
+/** 复制选中：勾选截图文件复制到剪贴板，去微信/QQ/文件夹 Ctrl+V 粘贴 */
+async function copySelectedSide() {
+  const sel = sideCheckedAssets();
+  if (!sel.length) { toast("先勾选要复制的截图"); return; }
+  if (sideBusy.value) return;
+  sideBusy.value = true;
+  try {
+    const n = await invoke<number>("copy_files_to_clipboard", { paths: sel.map((a) => a.path) });
+    toast(`已复制 ${n} 张，去微信/QQ/文件夹按 Ctrl+V 粘贴`);
+  } catch (e) { toast(String(e)); }
+  finally { sideBusy.value = false; }
+}
+/** 批量 AI 打包链接：勾选截图打成一个链接包上传；未配置存储时提示去设置 */
+async function batchPackForAi() {
+  const sel = sideCheckedAssets();
+  if (!sel.length) { toast("先在右侧历史预览里勾选要打包的截图"); return; }
+  if (packBusy.value || sideBusy.value) return;
+  packBusy.value = true;
+  try {
+    const annotations = objects.value
+      .filter((o) => o.kind === "text" && (o.text || "").trim())
+      .map((o) => (o.text || "").trim());
+    const done = await uploadAiLink({
+      title: `截图（${sel.length} 张）`,
+      filePaths: sel.map((a) => a.path),
+      annotations,
+      notes: notes.value.map((n) => n.text),
+      ocrText: "",
+      transcript: "",
+    });
+    if (!done) {
+      toast("未配置对象存储：到设置 → AI 链接包填写后，就能打包生成链接发给 AI");
+      openSettings("ailink");
+    }
+  } catch (e) {
+    toast("打包失败：" + (e instanceof Error ? e.message : String(e)));
+  } finally {
+    packBusy.value = false;
+    packProgress.value = null;
+  }
+}
+
+// ===== 多选自由拼接：小窗/右侧预览/历史库勾选 ≥2 张，画布上自由拖动/缩放/层级 =====
+interface CollageItem { id: string; path: string; src: string; img: HTMLImageElement; nw: number; nh: number; x: number; y: number; w: number }
+const collageOpen = ref(false);
+const collageItems = ref<CollageItem[]>([]);
+const collageSel = ref("");
+const collageBg = ref<"white" | "black" | "transparent">("white");
+const collageBusy = ref(false);
+const collageView = ref(0.5);
+const collageStageRef = ref<HTMLElement | null>(null);
+function collageH(it: CollageItem) { return it.w * it.nh / Math.max(1, it.nw); }
+function collageBBox() {
+  const items = collageItems.value;
+  if (!items.length) return { x: 0, y: 0, w: 1, h: 1 };
+  const x = Math.min(...items.map((i) => i.x)), y = Math.min(...items.map((i) => i.y));
+  const r = Math.max(...items.map((i) => i.x + i.w)), b = Math.max(...items.map((i) => i.y + collageH(i)));
+  return { x, y, w: Math.max(1, r - x), h: Math.max(1, b - y) };
+}
+function collageFit() {
+  const stage = collageStageRef.value;
+  const bb = collageBBox();
+  const sw = stage?.clientWidth || 900, sh = stage?.clientHeight || 560;
+  collageView.value = Math.min(1.5, Math.max(0.02, Math.min((sw - 48) / bb.w, (sh - 48) / bb.h)));
+}
+function collageArrange(kind: "grid" | "vertical" | "horizontal") {
+  const items = collageItems.value;
+  const gap = 16;
+  if (kind === "vertical") {
+    const w = Math.min(1400, Math.max(...items.map((i) => i.w)));
+    let y = 0;
+    for (const it of items) { it.w = w; it.x = 0; it.y = y; y += collageH(it) + gap; }
+  } else if (kind === "horizontal") {
+    const h = Math.min(1400, Math.max(...items.map((i) => collageH(i))));
+    let x = 0;
+    for (const it of items) { it.w = h * it.nw / Math.max(1, it.nh); it.x = x; it.y = 0; x += it.w + gap; }
+  } else {
+    const cols = Math.ceil(Math.sqrt(items.length));
+    const colW = Math.min(900, Math.max(...items.map((i) => i.w)));
+    const colY = Array.from({ length: cols }, () => 0);
+    items.forEach((it, idx) => {
+      const c = idx % cols;
+      it.w = colW; it.x = c * (colW + gap); it.y = colY[c];
+      colY[c] += collageH(it) + gap;
+    });
+  }
+  collageItems.value = [...items];
+  void nextTick(collageFit);
+}
+async function openCollage(paths: string[]) {
+  const uniq = [...new Set(paths)].filter(Boolean);
+  if (uniq.length < 2) { toast("先勾选至少 2 张图片再拼接"); return; }
+  collageBusy.value = true;
+  try {
+    const items: CollageItem[] = [];
+    for (const path of uniq) {
+      const src = await invoke<string>("read_image_base64", { path });
+      const img = await loadImage(src);
+      items.push({
+        id: path + "#" + items.length, path, src, img,
+        nw: img.naturalWidth, nh: img.naturalHeight,
+        x: 0, y: 0, w: Math.min(900, img.naturalWidth),
+      });
+    }
+    collageItems.value = items;
+    collageSel.value = items[0]?.id || "";
+    collageOpen.value = true;
+    await nextTick();
+    collageArrange("grid");
+    toast(`自由拼接：${items.length} 张已上画布，拖动摆放、拖右下角缩放、滚轮缩放选中图`);
+  } catch (e) { toast("打开拼接失败：" + e); }
+  finally { collageBusy.value = false; }
+}
+function closeCollage() { collageOpen.value = false; collageItems.value = []; collageSel.value = ""; }
+function collageLayer(dir: 1 | -1) {
+  const items = [...collageItems.value];
+  const i = items.findIndex((x) => x.id === collageSel.value);
+  const j = i + dir;
+  if (i < 0 || j < 0 || j >= items.length) return;
+  [items[i], items[j]] = [items[j], items[i]];
+  collageItems.value = items;
+}
+function collageRemove() {
+  collageItems.value = collageItems.value.filter((x) => x.id !== collageSel.value);
+  collageSel.value = collageItems.value[collageItems.value.length - 1]?.id || "";
+  if (!collageItems.value.length) closeCollage();
+}
+let collageDrag: { id: string; mode: "move" | "resize"; sx: number; sy: number; x: number; y: number; w: number } | null = null;
+function onCollagePointerDown(e: PointerEvent, it: CollageItem, mode: "move" | "resize") {
+  e.preventDefault(); e.stopPropagation();
+  collageSel.value = it.id;
+  collageDrag = { id: it.id, mode, sx: e.clientX, sy: e.clientY, x: it.x, y: it.y, w: it.w };
+  const move = (ev: PointerEvent) => {
+    if (!collageDrag) return;
+    const target = collageItems.value.find((x) => x.id === collageDrag!.id);
+    if (!target) return;
+    const dx = (ev.clientX - collageDrag.sx) / collageView.value;
+    const dy = (ev.clientY - collageDrag.sy) / collageView.value;
+    if (collageDrag.mode === "move") { target.x = collageDrag.x + dx; target.y = collageDrag.y + dy; }
+    else target.w = Math.max(40, collageDrag.w + dx);
+    collageItems.value = [...collageItems.value];
+  };
+  const up = () => {
+    collageDrag = null;
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", up);
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", up);
+}
+function onCollageWheel(e: WheelEvent, it: CollageItem) {
+  e.preventDefault();
+  collageSel.value = it.id;
+  it.w = Math.max(40, Math.min(8000, it.w * (e.deltaY < 0 ? 1.08 : 0.92)));
+  collageItems.value = [...collageItems.value];
+}
+async function exportCollage() {
+  if (collageItems.value.length < 1 || collageBusy.value) return;
+  const bb = collageBBox();
+  const W = Math.round(bb.w), H = Math.round(bb.h);
+  if (W > 30000 || H > 30000 || W * H > 120_000_000) { toast(`拼图 ${W}×${H} 太大了，请缩小图片再导出`); return; }
+  collageBusy.value = true;
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = W; canvas.height = H;
+    const ctx = canvas.getContext("2d")!;
+    if (collageBg.value !== "transparent") {
+      ctx.fillStyle = collageBg.value === "black" ? "#000000" : "#ffffff";
+      ctx.fillRect(0, 0, W, H);
+    }
+    for (const it of collageItems.value) {
+      ctx.drawImage(it.img, it.x - bb.x, it.y - bb.y, it.w, collageH(it));
+    }
+    const dataUrl = canvas.toDataURL("image/png");
+    const path = await invoke<string>("save_canvas_png", { dataUrl });
+    const count = collageItems.value.length;
+    try {
+      await invoke("save_asset", {
+        path, thumb: path, width: W, height: H, source: "merge",
+        meta: JSON.stringify({ count, mode: "free", bg: collageBg.value }),
+      });
+    } catch (e) { toast("拼图已保存但写入历史库失败：" + e); }
+    await invoke("add_batch_item", { path, width: W, height: H, kind: "image" }).catch(() => { /* ignore */ });
+    await loadHistory();
+    await refreshSideAssets();
+    broadcastAssetsChanged();
+    sideChecked.value = [];
+    closeCollage();
+    toast(`已拼好 ${count} 张为 ${W}×${H}，已入库并同步小窗：${path}`);
+  } catch (e) { toast("导出拼图失败：" + e); }
+  finally { collageBusy.value = false; }
 }
 
 // ===== 长截图 =====
 const longShots = ref<string[]>([]);
+const longEnabled = ref<boolean[]>([]); // 每屏是否计入拼接（点屏标签切换，如评论区那屏点掉不展示）
+const longEnabledIdx = computed(() => longShots.value.map((_, i) => i).filter((i) => longEnabled.value[i] !== false));
 const longDataUrl = ref("");
 const longResult = ref<StitchResult | null>(null);
 const longBusy = ref(false);
+let longBatchPath = ""; // 已入批次的长图路径，防重复入批次
 const longRemain = ref(0);
+const longStopRequested = ref(false);
+const longPaused = ref(false);
+const longCancelRequested = ref(false);
+type LongScrollDir = "up" | "down" | "left" | "right";
+const longScrollDir = ref<LongScrollDir>("down");
+// 逐段滚动方向：longDirs[i] 是第 i 帧到第 i+1 帧实际滚的方向（中途换向靠它二维拼接）
+const longDirs = ref<LongScrollDir[]>([]);
+const longBarMessage = ref("");
 const longDir = ref<"vertical" | "horizontal">("vertical");
 const longAdjusts = ref<number[]>([]);
 const longSeam = ref(0);
@@ -1319,9 +2357,14 @@ const longCropPxText = computed(() => {
 });
 
 function sleep(ms: number) { return new Promise((r) => setTimeout(r, ms)); }
-async function captureOne() {
-  const r = await invoke<CaptureResult>("capture_full");
+// 区域长截图选区：逻辑坐标（相对所在显示器）+ 显示器物理原点/缩放（算选区中心物理坐标发滚轮）
+interface LongRegion { x: number; y: number; width: number; height: number; monitorX: number; monitorY: number; scaleFactor: number }
+async function captureOne(region?: LongRegion) {
+  const r = region
+    ? await invoke<CaptureResult>("capture_region", { x: region.x, y: region.y, width: region.width, height: region.height })
+    : await invoke<CaptureResult>("capture_full");
   longShots.value.push(r.path);
+  longEnabled.value.push(true);
   return r;
 }
 async function captureOneManual() {
@@ -1329,22 +2372,40 @@ async function captureOneManual() {
   longBusy.value = true;
   try {
     await sleep(250);
+    const hadFrames = longShots.value.length;
     const r = await captureOne();
+    // 手动帧按当前方向记段（与自动采集混用时二维拼接仍对齐）
+    if (hadFrames >= 1 && longDirs.value.length === hadFrames - 1) longDirs.value.push(longScrollDir.value);
     toast(`已抓一屏：${r.width}×${r.height}（共 ${longShots.value.length} 屏）`);
   } catch (e) { toast("抓屏失败：" + e); }
   finally { longBusy.value = false; }
 }
 async function doRestitch(opts: { save?: boolean } = {}): Promise<StitchResult | undefined> {
-  if (longShots.value.length < 2) return undefined;
+  const idx = longEnabledIdx.value;
+  if (idx.length < 1) return undefined;
   const seq = ++longStitchSeq;
   longRestitchBusy.value = true;
   try {
-    const r = await invoke<StitchResult>("stitch_files", {
-      paths: longShots.value,
-      direction: longDir.value,
-      adjusts: longAdjusts.value,
-      save: opts.save !== false,
-    });
+    let r: StitchResult;
+    if (idx.length === 1) {
+      // 只剩 1 屏：直接展示该屏原图
+      const path = longShots.value[idx[0]];
+      const dataUrl = await invoke<string>("read_image_base64", { path });
+      const img = await loadImage(dataUrl);
+      r = { dataUrl, savedPath: path, width: img.naturalWidth, height: img.naturalHeight, screens: 1, overlaps: [], direction: longDir.value, seams: [], gaps: [] };
+    } else {
+      // 逐段方向按选中帧映射：相邻选中帧之间取进入后一帧那段的方向
+      const dirs = longDirs.value.length === longShots.value.length - 1
+        ? idx.slice(1).map((j) => longDirs.value[j - 1])
+        : null;
+      r = await invoke<StitchResult>("stitch_files", {
+        paths: idx.map((i) => longShots.value[i]),
+        direction: longDir.value,
+        adjusts: longAdjusts.value,
+        save: opts.save !== false,
+        directions: dirs,
+      });
+    }
     if (seq !== longStitchSeq) return undefined; // 已有更新的拼接请求，丢弃旧结果
     longResult.value = r;
     longDataUrl.value = r.dataUrl;
@@ -1357,20 +2418,44 @@ async function doRestitch(opts: { save?: boolean } = {}): Promise<StitchResult |
 }
 async function stitchNow() {
   if (longBusy.value || longRestitchBusy.value) return;
-  if (longShots.value.length < 2) { toast("至少需要 2 屏才能拼接"); return; }
+  if (longEnabledIdx.value.length < 1) { toast("还不能拼接：没有选中的屏，点屏标签至少选 1 屏"); return; }
   longBusy.value = true;
   try {
-    longAdjusts.value = Array.from({ length: longShots.value.length - 1 }, () => 0);
+    longAdjusts.value = Array.from({ length: Math.max(0, longEnabledIdx.value.length - 1) }, () => 0);
     longSeam.value = 0;
     longZoom.value = 0;
     cancelLongCrop();
     const r = await doRestitch({ save: true });
     if (!r) return;
+    if (r.savedPath && r.savedPath !== longBatchPath) {
+      longBatchPath = r.savedPath;
+      await invoke("add_batch_item", { path: r.savedPath, width: r.width, height: r.height, kind: "image" }).catch(() => { /* ignore */ });
+      await invoke("show_tray", { expand: false }).catch(() => { /* ignore */ });
+    }
     const sus = r.seams.findIndex((x) => x.suspect);
     if (sus >= 0) longSeam.value = sus;
-    toast(`拼接完成（${r.direction === "horizontal" ? "横向" : "竖向"}）：${r.screens} 屏 → ${r.width}×${r.height}${r.gaps.length ? ` · 检出 ${r.gaps.length} 处缺口已高亮` : ""}${sus >= 0 ? " · 有疑似拼缝，按方向键可 1px 微调" : ""}`);
+    // 长截图拼接完成同样自动复制到剪贴板
+    const copyNote = await autoCopyAfterShot(r.dataUrl);
+    toast(`拼接完成（${r.direction === "mixed" ? "多方向" : r.direction === "horizontal" ? "横向" : "竖向"}）：${r.screens} 屏 → ${r.width}×${r.height}${r.gaps.length ? ` · 检出 ${r.gaps.length} 处缺口已高亮` : ""}${sus >= 0 ? " · 有疑似拼缝，按方向键可 1px 微调" : ""}${copyNote}`);
   } catch (e) { toast("拼接失败：" + e); }
   finally { longBusy.value = false; }
+}
+async function toggleLongShot(i: number) {
+  if (longBusy.value || longRestitchBusy.value) return;
+  const on = longEnabled.value[i] !== false;
+  if (on && longEnabledIdx.value.length <= 1) { toast("至少保留 1 屏在长图里"); return; }
+  longEnabled.value[i] = !on;
+  longAdjusts.value = Array.from({ length: Math.max(0, longEnabledIdx.value.length - 1) }, () => 0);
+  longSeam.value = 0;
+  cancelLongCrop();
+  if (longResult.value) {
+    try {
+      const r = await doRestitch({ save: false });
+      if (r) toast(`屏 ${i + 1} ${on ? "已移出长图" : "已加入长图"}，现 ${r.screens} 屏 → ${r.width}×${r.height}（点「保存长图」落盘）`);
+    } catch (e) { toast("重新拼接失败：" + e); }
+  } else {
+    toast(`屏 ${i + 1} ${on ? "不计入拼接" : "计入拼接"}（已选 ${longEnabledIdx.value.length}/${longShots.value.length} 屏）`);
+  }
 }
 function scheduleRestitch(delay = 70) {
   if (longNudgeTimer) clearTimeout(longNudgeTimer);
@@ -1380,7 +2465,7 @@ function scheduleRestitch(delay = 70) {
   }, delay);
 }
 function ensureAdjusts() {
-  const n = Math.max(0, longShots.value.length - 1);
+  const n = Math.max(0, longEnabledIdx.value.length - 1);
   if (longAdjusts.value.length !== n) {
     longAdjusts.value = Array.from({ length: n }, (_, i) => longAdjusts.value[i] || 0);
   }
@@ -1405,8 +2490,8 @@ async function setLongDir(dir: "vertical" | "horizontal") {
   longZoom.value = 0;
   longSeam.value = 0;
   cancelLongCrop();
-  if (longShots.value.length >= 2 && longResult.value) {
-    longAdjusts.value = Array.from({ length: longShots.value.length - 1 }, () => 0);
+  if (longEnabledIdx.value.length >= 2 && longResult.value) {
+    longAdjusts.value = Array.from({ length: longEnabledIdx.value.length - 1 }, () => 0);
     try {
       const r = await doRestitch({ save: false });
       if (r) toast(`已切换为${dir === "horizontal" ? "横向 →" : "竖向 ↓"}拼接：${r.width}×${r.height}${r.gaps.length ? ` · ${r.gaps.length} 处缺口已高亮` : ""}（微调后点「保存长图」落盘）`);
@@ -1415,68 +2500,189 @@ async function setLongDir(dir: "vertical" | "horizontal") {
     toast(`拼接方向：${dir === "horizontal" ? "横向 →（适合左右滚动页面）" : "竖向 ↓（适合上下滚动页面）"}`);
   }
 }
-async function startLongCapture() {
+function longDirArrow(d: LongScrollDir) {
+  return d === "up" ? "↑" : d === "left" ? "←" : d === "right" ? "→" : "↓";
+}
+function syncLongBar() {
+  if (!longBusy.value) return;
+  invoke("update_long_bar", {
+    count: longShots.value.length,
+    total: LONG_FRAMES,
+    paused: longPaused.value,
+    direction: longScrollDir.value,
+    message: longBarMessage.value,
+  }).catch(() => { /* 悬浮条未建时忽略 */ });
+}
+function pauseLongCapture() {
+  if (!longBusy.value || longPaused.value) return;
+  longPaused.value = true;
+  longBarMessage.value = "已暂停，可手动滚动或换方向";
+  syncLongBar();
+}
+function resumeLongCapture() {
+  if (!longBusy.value || !longPaused.value) return;
+  longPaused.value = false;
+  longBarMessage.value = "";
+  syncLongBar();
+}
+function setLongScrollDir(d: LongScrollDir) {
+  // 只在暂停时换向：保证每段过渡是纯单轴滚动，拼接偏移才算得准
+  if (!longBusy.value || !longPaused.value) return;
+  longScrollDir.value = d;
+  longDir.value = d === "left" || d === "right" ? "horizontal" : "vertical";
+  longBarMessage.value = `已换${longDirArrow(d)}，点继续采集`;
+  syncLongBar();
+}
+function stopLongCapture() {
+  if (!longBusy.value) return;
+  longStopRequested.value = true;
+  longPaused.value = false; // 暂停中停止也要能退出等待
+  toast("正在停止采集，抓完当前屏就回来拼接…");
+}
+function cancelLongCapture() {
+  if (!longBusy.value) return;
+  longCancelRequested.value = true;
+  longPaused.value = false;
+}
+// 悬浮条按钮动作（暂停/继续/换向/停止拼接/取消）
+function handleLongBarControl(action: string, direction?: string) {
+  if (action === "pause") pauseLongCapture();
+  else if (action === "resume") resumeLongCapture();
+  else if (action === "stop") stopLongCapture();
+  else if (action === "cancel") cancelLongCapture();
+  else if (action === "dir" && (direction === "up" || direction === "down" || direction === "left" || direction === "right")) {
+    setLongScrollDir(direction);
+  }
+}
+async function startLongCapture(region?: LongRegion, scroll?: LongScrollDir) {
   if (longBusy.value) return;
+  // 框边箭头定的初始方向；采集途中暂停后可在悬浮条换向（向下接完再向左等）
+  longScrollDir.value = scroll || "down";
+  longDir.value = longScrollDir.value === "left" || longScrollDir.value === "right" ? "horizontal" : "vertical";
+  const scrollArrow = longDirArrow(longScrollDir.value);
   longBusy.value = true;
-  longShots.value = []; longDataUrl.value = ""; longResult.value = null;
+  longStopRequested.value = false;
+  longCancelRequested.value = false;
+  longPaused.value = false;
+  longBarMessage.value = "";
+  longShots.value = []; longEnabled.value = []; longDataUrl.value = ""; longResult.value = null;
+  longDirs.value = [];
   longAdjusts.value = []; longSeam.value = 0; longZoom.value = 0;
   cancelLongCrop();
   const win = getCurrentWindow();
   let minimized = false;
+  let cancelled = false;
   try {
-    toast("1 秒后最小化并自动滚动截屏：请立刻切到目标页面，采集期间不要动鼠标");
-    await sleep(1000);
+    toast(region
+      ? `开始区域长截图（${scrollArrow}滚动）：悬浮条可暂停、换方向、停止拼接`
+      : "开始采集：窗口马上最小化，悬浮条可暂停、换方向、停止拼接");
     try { await win.minimize(); minimized = true; } catch { /* 最小化失败也继续 */ }
-    await sleep(900);
-    const first = await captureOne();
+    await sleep(350); // 只等最小化动画落定，不读秒
+    const first = await captureOne(region);
     let prev = first.path;
     let sameRun = 0;
     longRemain.value = LONG_FRAMES - 1;
-    for (let i = 1; i < LONG_FRAMES; i++) {
+    // 第一帧抓完再出悬浮条（内容保护本就不进画面，双保险）
+    await invoke("show_long_bar", {
+      count: longShots.value.length,
+      total: LONG_FRAMES,
+      paused: false,
+      direction: longScrollDir.value,
+      message: "",
+    }).catch(() => { /* 悬浮条建不出来也不阻断采集，主窗仍可停止 */ });
+    while (longShots.value.length < LONG_FRAMES) {
+      if (longCancelRequested.value) { cancelled = true; break; }
+      if (longStopRequested.value) break;
+      if (longPaused.value) {
+        // 暂停：不滚动不抓帧，用户可手动滚动页面调整；继续后按当前方向接着抓，
+        // 手动位移只要与上一帧仍有重叠，拼接时会被重叠检测吸收
+        await sleep(150);
+        continue;
+      }
+      const dir = longScrollDir.value;
+      const horizontal = dir === "left" || dir === "right";
+      const sign = dir === "up" || dir === "left" ? -1 : 1;
       const st = await invoke<{ sent: boolean; message: string }>("auto_scroll_step", {
-        direction: longDir.value,
-        notches: 3,
+        direction: horizontal ? "horizontal" : "vertical",
+        notches: 3 * sign,
+        // 区域长截图把滚轮发到选区中心（物理坐标）；整屏不传，后端用前台窗口中心
+        // （悬浮条拿到焦点时后端自动回退主屏中心，不会滚到悬浮条上）
+        x: region ? Math.round(region.monitorX + (region.x + region.width / 2) * region.scaleFactor) : null,
+        y: region ? Math.round(region.monitorY + (region.y + region.height / 2) * region.scaleFactor) : null,
       });
       if (!st.sent) throw new Error(st.message);
       await sleep(520);
-      const r = await invoke<CaptureResult>("capture_full");
+      const r = region
+        ? await invoke<CaptureResult>("capture_region", { x: region.x, y: region.y, width: region.width, height: region.height })
+        : await invoke<CaptureResult>("capture_full");
       const same = await invoke<boolean>("files_same", { a: prev, b: r.path });
       if (same) {
         sameRun += 1;
-        if (sameRun >= 3) break;
+        if (sameRun >= 3) {
+          // 画面连续不变（到底/滚不动）：自动暂停等用户决定，不再一路滚到没法停
+          sameRun = 0;
+          longPaused.value = true;
+          longBarMessage.value = "画面不变已暂停，可换方向或停止拼接";
+          syncLongBar();
+        }
       } else {
         sameRun = 0;
         longShots.value.push(r.path);
+        longDirs.value.push(dir);
         prev = r.path;
+        syncLongBar();
       }
-      longRemain.value = LONG_FRAMES - i - 1;
+      longRemain.value = Math.max(0, LONG_FRAMES - longShots.value.length);
     }
-    if (sameRun >= 3) {
-      toast("画面连续 3 次未变化（已到底或目标窗口未响应自动滚动），提前结束；可补点「手动抓一屏」");
-    }
+    if (longCancelRequested.value) cancelled = true;
   } catch (e) {
     toast("自动滚动截屏失败：" + e);
+    await invoke("hide_long_bar").catch(() => { /* ignore */ });
     longBusy.value = false;
+    longPaused.value = false;
     if (minimized) { try { await win.unminimize(); await win.setFocus(); } catch { /* ignore */ } }
     return;
   }
+  await invoke("hide_long_bar").catch(() => { /* ignore */ });
   longRemain.value = 0;
+  longPaused.value = false;
   if (minimized) {
     try { await win.unminimize(); await win.setFocus(); }
     catch (e) { toast("窗口恢复失败，请手动切回：" + e); }
   }
   longBusy.value = false;
+  if (cancelled) {
+    longShots.value = []; longEnabled.value = []; longDirs.value = []; longDataUrl.value = ""; longResult.value = null;
+    toast("已取消长截图，未拼接");
+    return;
+  }
+  // 逐段方向已记录，向上/向左也由二维拼接摆放，不再倒转帧序
   if (longShots.value.length >= 2) {
     await stitchNow();
   } else {
     toast("采集到 " + longShots.value.length + " 屏（目标页面可能未响应滚动），可切换手动抓屏或重试");
   }
 }
+// 小窗「长截图」：先框选区域→确认区域→点框边箭头定方向，选区回传后走 startLongCapture(region, 方向)
+async function startLongRegionShot() {
+  if (longBusy.value || regionBusy.value) return;
+  regionBusy.value = true;
+  try {
+    await invoke("hide_tray").catch(() => { /* ignore */ });
+    await getCurrentWindow().hide().catch(() => { /* ignore */ });
+    await new Promise((r) => setTimeout(r, 180));
+    await invoke("open_overlay", { mode: "long" });
+  } catch (e) {
+    toast("打开长截图选区失败：" + e);
+    await showMainWindow();
+  } finally { regionBusy.value = false; }
+}
 function resetLong() {
   if (longBusy.value) return;
   if (longNudgeTimer) { clearTimeout(longNudgeTimer); longNudgeTimer = null; }
   longStitchSeq++;
-  longShots.value = []; longDataUrl.value = ""; longResult.value = null;
+  longShots.value = []; longEnabled.value = []; longDataUrl.value = ""; longResult.value = null;
+  longDirs.value = []; longPaused.value = false; longBarMessage.value = "";
   longAdjusts.value = []; longSeam.value = 0; longZoom.value = 0;
   cancelLongCrop();
   toast("长截图缓存已清空");
@@ -1507,7 +2713,7 @@ async function openLongFolder() {
     if (!saved) { toast("保存长图失败，无法打开文件夹"); return; }
     p = saved;
   }
-  openFolder(dirOf(p));
+  openFolder(p);
 }
 async function sendLongToCanvas(toolId?: string, toolLabel?: string) {
   if (!longDataUrl.value || !longResult.value) return;
@@ -1520,6 +2726,11 @@ async function sendLongToCanvas(toolId?: string, toolLabel?: string) {
     try {
       await invoke("save_asset", { path: saved, thumb: saved, width: img.naturalWidth, height: img.naturalHeight, source: "long", meta: JSON.stringify({ screens: longResult.value?.screens, direction: longResult.value?.direction }) });
       await loadHistory();
+      if (saved !== longBatchPath) {
+        longBatchPath = saved;
+        await invoke("add_batch_item", { path: saved, width: img.naturalWidth, height: img.naturalHeight, kind: "image" }).catch(() => { /* ignore */ });
+        await invoke("show_tray", { expand: false }).catch(() => { /* ignore */ });
+      }
     } catch (e) { toast("长图入库失败：" + e); }
     if (toolId) pickTool(toolId, toolLabel || toolId);
     toast("长图已送入画布，可继续标注（已入库）" + (toolId ? `，当前工具：${toolLabel || toolId}` : ""));
@@ -1646,6 +2857,16 @@ function longRectStyle(g: { x: number; y: number; w: number; h: number }) {
 function longSeamStyle(s: SeamInfo) {
   const r = longResult.value;
   if (!r) return {};
+  // 有拼缝矩形就精确盖住重叠带（中途换向的 L 形拼接不横贯全图）
+  if (s.seamW != null && s.seamH != null && (s.seamW > 0 || s.seamH > 0)) {
+    const horiz = s.axis === "horizontal";
+    return {
+      left: ((s.seamX || 0) / r.width) * 100 + "%",
+      top: ((s.seamY || 0) / r.height) * 100 + "%",
+      width: Math.max(0.4, ((horiz ? Math.max(s.seamW, 8) : s.seamW) / r.width) * 100) + "%",
+      height: Math.max(0.4, ((horiz ? s.seamH : Math.max(s.seamH, 8)) / r.height) * 100) + "%",
+    };
+  }
   const len = Math.max(s.overlap, 8);
   if (r.direction === "horizontal") {
     return {
@@ -1679,20 +2900,162 @@ const whisperModel = ref(localStorage.getItem("annot.whisperModel") || "");
 const whisperMsg = ref("");
 const whisperReady = ref(false);
 // ===== 转写引擎：本地 whisper / 腾讯云 ASR（可选）+ 任意音视频转文字 =====
-const asrEngine = ref<"local" | "cloud">("local");
+const asrEngine = ref<"local" | "cloud" | "openai">("local");
+const asrOpenaiBaseUrl = ref("");
+const asrOpenaiModel = ref("");
+const asrOpenaiApiKey = ref("");
+const asrHasOpenaiKey = ref(false);
+const openaiTestBusy = ref("");
+const openaiTestMsg = ref<Record<string, string>>({});
+const openaiTestRaw = ref<Record<string, string>>({});
+/** 模型名填错类报错（model not found / invalid model 等）翻译成人话 */
+function isModelNameError(raw: unknown): boolean {
+  return /model[_\s-]?(not[_\s-]?found|does\s*not\s*exist|invalid|unknown|not\s*(exist|supported|available))|invalid\s+model|unknown\s+model|no\s+such\s+model|模型[^，。]{0,8}(不存在|无效|不对|错误|不支持|未找到)/i.test(String(raw || ""));
+}
+function modelNameProblem(kind: "ocr" | "translate" | "asr"): string {
+  const extra = kind === "ocr" ? "识别的模型还必须支持看图（vision），纯文字模型识别不了。" : kind === "asr" ? "转写要用语音模型（如 whisper 类），聊天模型转不了写。" : "";
+  return "模型名不对，去服务商控制台复制准确名字粘贴过来，注意大小写和连字符。" + extra;
+}
+/** 实际使用失败时：模型名错说人话并附原始报错，其余原样 */
+function friendlyModelError(prefix: string, e: unknown, kind: "ocr" | "translate" | "asr"): string {
+  return isModelNameError(e) ? prefix + modelNameProblem(kind) + "（原始报错：" + e + "）" : prefix + e;
+}
+/** 通用接口测试连接：用当前表单值测（不要求先保存），结果显示在对应区块下方 */
+async function testOpenaiCompat(kind: "ocr" | "translate" | "asr") {
+  if (openaiTestBusy.value) return;
+  const seg = kind === "asr"
+    ? { baseUrl: asrOpenaiBaseUrl.value, apiKey: asrOpenaiApiKey.value, model: asrOpenaiModel.value }
+    : kind === "ocr" ? appSettings.value?.ocrOpenai : appSettings.value?.translateOpenai;
+  if (!seg || !seg.baseUrl.trim()) { openaiTestMsg.value = { ...openaiTestMsg.value, [kind]: "先填接口地址（base_url），如 https://api.example.com/v1" }; return; }
+  openaiTestBusy.value = kind;
+  openaiTestMsg.value = { ...openaiTestMsg.value, [kind]: "正在测试连接…" };
+  openaiTestRaw.value = { ...openaiTestRaw.value, [kind]: "" };
+  try {
+    const r = await invoke<string>("test_openai_compat", { kind, baseUrl: seg.baseUrl, apiKey: seg.apiKey, model: seg.model });
+    openaiTestMsg.value = { ...openaiTestMsg.value, [kind]: r };
+  } catch (e) {
+    if (isModelNameError(e)) {
+      openaiTestMsg.value = { ...openaiTestMsg.value, [kind]: "测试失败：" + modelNameProblem(kind) };
+      openaiTestRaw.value = { ...openaiTestRaw.value, [kind]: String(e) };
+    } else {
+      openaiTestMsg.value = { ...openaiTestMsg.value, [kind]: "测试失败：" + e };
+      openaiTestRaw.value = { ...openaiTestRaw.value, [kind]: "" };
+    }
+  } finally { openaiTestBusy.value = ""; }
+}
+// ===== 腾讯云未开通/无权限报错翻译成人话 + 高亮对应三步卡 =====
+type TencentSvc = "tmt" | "ocr" | "asr";
+const permAlert = ref<Record<TencentSvc, boolean>>({ tmt: false, ocr: false, asr: false });
+const apiTestRaw = ref<Record<string, string>>({});
+function isTencentPermError(raw: unknown): boolean {
+  return /UnauthorizedOperation|ActionNotFound|AccessDenied|未开通|无权限|没权限|没有权限|权限不足|not authorized/i.test(String(raw || ""));
+}
+function tencentPermProblem(svc: TencentSvc): string {
+  return svc === "tmt" ? "机器翻译没开通或子账号没翻译权限，照下面三步开"
+    : svc === "ocr" ? "文字识别没开通或子账号没识别权限，照下面三步开"
+    : "语音识别没开通或子账号没转写权限，照下面三步开";
+}
+/** 滚动到对应三步卡并高亮（复用状态点 .set-hl 高亮样式） */
+function highlightStepsCard(svc: TencentSvc) {
+  const locate = (tries: number) => {
+    const el = document.getElementById("set-steps-" + svc);
+    if (!el) { if (tries > 0) window.setTimeout(() => locate(tries - 1), 200); return; }
+    el.scrollIntoView({ block: "center", behavior: "smooth" });
+    el.classList.add("set-hl");
+    window.setTimeout(() => el.classList.remove("set-hl"), 3000);
+  };
+  window.setTimeout(() => locate(3), 80);
+}
+const apiTestBusy = ref("");
+const apiTestMsg = ref<Record<string, string>>({});
+const apiTestOk = ref<Record<string, boolean>>({});
+/** 全接口小样本测试：用当前表单值真发小样本（不必先保存），成功绿勾、失败红字原因 */
+async function testApiSample(kind: string) {
+  if (apiTestBusy.value) return;
+  apiTestBusy.value = kind;
+  apiTestMsg.value = { ...apiTestMsg.value, [kind]: "正在发小样本测试…" };
+  try {
+    const r = await invoke<string>("test_api_sample", {
+      kind,
+      secretId: asrSecretId.value, secretKey: asrSecretKey.value, region: asrRegion.value,
+      whisperBin: whisperBin.value, whisperModel: whisperModel.value,
+    });
+    apiTestOk.value = { ...apiTestOk.value, [kind]: true };
+    apiTestMsg.value = { ...apiTestMsg.value, [kind]: r };
+    apiTestRaw.value = { ...apiTestRaw.value, [kind]: "" };
+    const okSvc = kind === "tencent-translate" ? "tmt" : kind === "tencent-ocr" ? "ocr" : kind === "tencent-asr" ? "asr" : null;
+    if (okSvc) permAlert.value = { ...permAlert.value, [okSvc]: false };
+  } catch (e) {
+    apiTestOk.value = { ...apiTestOk.value, [kind]: false };
+    const svc: TencentSvc | null = kind === "tencent-translate" ? "tmt" : kind === "tencent-ocr" ? "ocr" : kind === "tencent-asr" ? "asr" : null;
+    if (svc && isTencentPermError(e)) {
+      // 未开通/无权限：只显示人话 + 高亮三步卡，英文原文折叠小字
+      apiTestMsg.value = { ...apiTestMsg.value, [kind]: "✗ " + tencentPermProblem(svc) };
+      apiTestRaw.value = { ...apiTestRaw.value, [kind]: String(e) };
+      permAlert.value = { ...permAlert.value, [svc]: true };
+      highlightStepsCard(svc);
+    } else {
+      apiTestMsg.value = { ...apiTestMsg.value, [kind]: "✗ 测试失败：" + e };
+      apiTestRaw.value = { ...apiTestRaw.value, [kind]: "" };
+    }
+  } finally { apiTestBusy.value = ""; }
+}
 const asrSecretId = ref("");
+const asrPasteText = ref("");
+const asrPasteMsg = ref("");
 const asrSecretKey = ref("");
 const asrRegion = ref("ap-guangzhou");
 const asrHasKey = ref(false);
+/** 识别/翻译/文字转写共用同一对腾讯云密钥：已保存或已填入即算已填 */
+const hasTencentKey = computed(() => !!asrSecretId.value.trim() && (asrHasKey.value || !!asrSecretKey.value.trim()));
 const asrEngineType = ref("16k_zh");
 const mediaPath = ref("");
 const mediaBusy = ref(false);
 const mediaResult = ref<MediaTranscript | null>(null);
 const mediaMsg = ref("");
+
+const openaiPasteText = ref<Record<string, string>>({ ocr: "", translate: "", asr: "" });
+const openaiPasteMsg = ref<Record<string, string>>({ ocr: "", translate: "", asr: "" });
+/** 通用接口整段粘贴解析：地址/Key/模型宽容识别，不自动保存、不显示密钥 */
+function parseOpenaiPaste(kind: "ocr" | "translate" | "asr") {
+  const text = openaiPasteText.value[kind] || "";
+  if (!text.trim()) { openaiPasteMsg.value = { ...openaiPasteMsg.value, [kind]: "先把接口信息整段粘进来" }; return; }
+  const labeled = (re: RegExp) => { const m = text.match(re); return m ? m[1].trim().replace(/^[\"']|[\"',;]$/g, "") : ""; };
+  let url = labeled(/(?:base[_\s-]?url|endpoint|接口地址|地址|url)\s*[:：=]\s*(https?:\/\/[^\s\"',;]+)/i) || (text.match(/https?:\/\/[^\s\"',;]+/i)?.[0] || "");
+  let key = labeled(/(?:api[_\s-]?key|apikey|密钥|key|token)\s*[:：=]\s*([^\s\"',;]+)/i) || (text.match(/\b(sk-[A-Za-z0-9_\-]{8,})\b/)?.[1] || "");
+  let model = labeled(/(?:model(?:[_\s-]?name)?|模型名?|模型)\s*[:：=]\s*([^\s\"',;]+)/i);
+  if (!model) { const m = text.match(/\b((?:gpt|whisper|qwen|deepseek|glm|kimi|llama|claude|gemini|moonshot|doubao|ernie|hunyuan|yi|mistral|phi)[A-Za-z0-9._\-]*)/i); if (m && m[1] !== key) model = m[1]; }
+  const got: string[] = [];
+  const apply = (setUrl: (v: string) => void, setKey: (v: string) => void, setModel: (v: string) => void) => {
+    if (url) { setUrl(url); got.push("接口地址"); }
+    if (key) { setKey(key); got.push("API Key"); }
+    if (model) { setModel(model); got.push("模型名"); }
+  };
+  if (kind === "ocr" && appSettings.value) apply(v => appSettings.value!.ocrOpenai.baseUrl = v, v => appSettings.value!.ocrOpenai.apiKey = v, v => appSettings.value!.ocrOpenai.model = v);
+  else if (kind === "translate" && appSettings.value) apply(v => appSettings.value!.translateOpenai.baseUrl = v, v => appSettings.value!.translateOpenai.apiKey = v, v => appSettings.value!.translateOpenai.model = v);
+  else if (kind === "asr") apply(v => asrOpenaiBaseUrl.value = v, v => asrOpenaiApiKey.value = v, v => asrOpenaiModel.value = v);
+  openaiPasteMsg.value = { ...openaiPasteMsg.value, [kind]: got.length ? `已填入 ${got.join("、")}，核对后点右下角「保存并生效」` : "没认出来：请粘贴带地址/Key/模型名的整段，或分别填下面三框" };
+  if (got.length) openaiPasteText.value = { ...openaiPasteText.value, [kind]: "" };
+}
+/** 腾讯云密钥整段粘贴解析：认 SecretId/SecretKey 标签或裸 AKID+密钥，不自动保存 */
+function parseAsrPaste() {
+  const text = asrPasteText.value;
+  if (!text.trim()) { asrPasteMsg.value = "先把控制台复制的整段粘进来"; return; }
+  const idM = text.match(/SecretId\s*[:：=]\s*(AKID[A-Za-z0-9]+)/i) || text.match(/\b(AKID[A-Za-z0-9]{16,})\b/);
+  const keyM = text.match(/SecretKey\s*[:：=]\s*([A-Za-z0-9+/=_-]{16,})/i);
+  const got: string[] = [];
+  if (idM) { asrSecretId.value = idM[1]; got.push("SecretId"); }
+  if (keyM && keyM[1] !== asrSecretId.value) { asrSecretKey.value = keyM[1]; got.push("SecretKey"); }
+  asrPasteMsg.value = got.length ? `已填入 ${got.join("、")}，核对后点右下角「保存并生效」` : "没认出密钥：请粘贴带 SecretId / SecretKey 字样的整段，或分别复制到下面两个框";
+  if (got.length) asrPasteText.value = "";
+}
 async function loadAsrConfig() {
   try {
     const c = await invoke<AsrConfig>("get_asr_config");
-    asrEngine.value = c.engine === "cloud" ? "cloud" : "local";
+    asrEngine.value = c.engine === "cloud" || c.engine === "openai" ? c.engine : "local";
+    asrOpenaiBaseUrl.value = c.openaiBaseUrl || "";
+    asrOpenaiModel.value = c.openaiModel || "";
+    asrHasOpenaiKey.value = !!c.hasOpenaiApiKey;
     asrSecretId.value = c.secretId || "";
     asrHasKey.value = !!c.hasSecretKey;
     asrRegion.value = c.region || "ap-guangzhou";
@@ -1707,13 +3070,18 @@ async function saveAsrConfig() {
       secretKey: asrSecretKey.value,
       region: asrRegion.value,
       engineType: asrEngineType.value,
+      openaiBaseUrl: asrOpenaiBaseUrl.value,
+      openaiApiKey: asrOpenaiApiKey.value,
+      openaiModel: asrOpenaiModel.value,
     });
     asrHasKey.value = !!c.hasSecretKey;
+    asrHasOpenaiKey.value = !!c.hasOpenaiApiKey;
     asrSecretKey.value = "";
-  } catch (e) { toast("保存转写引擎设置失败：" + e); }
+    asrOpenaiApiKey.value = "";
+  } catch (e) { toast("保存文字转写设置失败：" + e); }
 }
 function useLastRecordingPath() {
-  const p = recVideoResult.value?.videoPath || (sessionDir.value ? sessionDir.value + "\\video.mp4" : "");
+  const p = recVideoResult.value?.savedPath || recVideoResult.value?.videoPath || (sessionDir.value ? sessionDir.value + "\\video.mp4" : "");
   if (!p) { toast("还没有录屏：先录一段，或直接粘贴视频/音频路径"); return; }
   mediaPath.value = p;
 }
@@ -1723,7 +3091,7 @@ async function transcribeMediaNow() {
   if (!p) { toast("先填写视频/音频路径，或点「用上次录屏」"); return; }
   mediaBusy.value = true;
   mediaResult.value = null;
-  mediaMsg.value = asrEngine.value === "cloud" ? "正在上传音频片段到腾讯云识别（55 秒切段）…" : "正在本地 whisper 转写…";
+  mediaMsg.value = asrEngine.value === "cloud" ? "正在上传音频片段到腾讯云识别（55 秒切段）…" : asrEngine.value === "openai" ? "正在用通用接口转写（音频上传到你填的接口）…" : "正在本地 whisper 转写…";
   try {
     const r = await invoke<MediaTranscript>("transcribe_media", {
       path: p,
@@ -1733,10 +3101,13 @@ async function transcribeMediaNow() {
       language: "zh",
     });
     mediaResult.value = r;
+    setProbe(probeAsr, "ok");
     mediaMsg.value = r.message;
     toast("转文字完成：" + r.message);
   } catch (e) {
-    mediaMsg.value = "转写失败：" + e;
+    if (isTencentPermError(e)) { permAlert.value = { ...permAlert.value, asr: true }; setProbe(probeAsr, "bad", tencentPermProblem("asr")); }
+    else setProbe(probeAsr, "bad", "文字转写最近一次失败，检查文字转写引擎、密钥/路径和网络后保存重试");
+    mediaMsg.value = isTencentPermError(e) ? tencentPermProblem("asr") + "（设置→文字转写）" : friendlyModelError("转写失败：", e, "asr");
     toast("转写失败");
   } finally {
     mediaBusy.value = false;
@@ -1748,21 +3119,333 @@ async function copyMediaText() {
   catch (e) { toast("复制失败：" + e); }
 }
 
+// ===== 历史录音/录屏：扫描 recordings 目录，之前录的都在这里 =====
+interface RecordingItem {
+  id: string; kind: "audio" | "video"; name: string; path: string; dir: string;
+  sizeBytes: number; modifiedMs: number; durationSec: number | null;
+}
+const recordingItems = ref<RecordingItem[]>([]);
+const recordingBusy = ref(false);
+async function loadRecordings() {
+  recordingBusy.value = true;
+  try { recordingItems.value = await invoke<RecordingItem[]>("list_recordings");
+    recordingVideoCount.value = recordingItems.value.filter((it) => it.kind === "video").length; }
+  catch (e) { toast("读取历史录音失败：" + e); }
+  finally { recordingBusy.value = false; }
+}
+async function openRecordingDir() {
+  const paths = appPaths.value || await invoke<AppPaths>("get_app_paths").catch(() => null);
+  if (paths) { appPaths.value = paths; await openFolder(paths.recordingDir); }
+}
+function fmtRecTime(ms: number) {
+  const d = new Date(ms);
+  if (isNaN(d.getTime()) || !ms) return "";
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+async function playRecording(it: RecordingItem) {
+  try { toast(await invoke<string>("open_file", { path: it.path })); }
+  catch (e) { toast("播放失败：" + e); }
+}
+async function copyRecording(it: RecordingItem) {
+  try {
+    await invoke<number>("copy_files_to_clipboard", { paths: [it.path] });
+    toast("已复制，去微信/QQ/文件夹按 Ctrl+V 粘贴");
+  } catch (e) { toast("复制失败：" + e); }
+}
+async function retranscribeRecording(it: RecordingItem) {
+  mediaPath.value = it.path;
+  toast(`已选「${it.name}」，正在重新转写…`);
+  await transcribeMediaNow();
+}
+async function deleteRecordingItem(it: RecordingItem) {
+  if (!(await askConfirm(`删除「${it.name}」整条${it.kind === "audio" ? "录音" : "录屏"}（含分轨文件）？\n60 秒内可撤销，超时真删。`))) return;
+  try {
+    const r = await invoke<TrashResult>("delete_recording", { id: it.id });
+    if (!r.trashId) toast(r.message);
+    pushUndo(r.trashId, r.count);
+    await loadRecordings();
+    broadcastAssetsChanged();
+  } catch (e) { toast("删除失败：" + e); }
+}
+
+// 按标记段切重点：每段媒体+文字+重点合集，进小窗可拖出
+const cutBusyId = ref("");
+async function cutMarkSegments(it: { id: string; dir: string; path: string; kind: string }) {
+  if (cutBusyId.value) return;
+  cutBusyId.value = it.id;
+  try {
+    let r: CutResult;
+    try {
+      r = await invoke<CutResult>("cut_mark_segments", { dir: it.dir, mediaPath: it.path, confirmOpenEnd: false });
+    } catch (e) {
+      const msg = String(e);
+      if (!msg.startsWith("OPEN_SEGMENT:")) throw e;
+      if (!(await askConfirm(msg.slice("OPEN_SEGMENT:".length)))) { toast("已取消切段"); return; }
+      r = await invoke<CutResult>("cut_mark_segments", { dir: it.dir, mediaPath: it.path, confirmOpenEnd: true });
+    }
+    for (const seg of r.segments) {
+      await invoke("add_batch_item", { path: seg.mediaPath, width: 0, height: 0, kind: it.kind === "video" ? "video" : "audio" }).catch(() => { /* 入小窗失败不挡切段结果 */ });
+    }
+    await invoke("add_batch_item", { path: r.highlightPath, width: 0, height: 0, kind: it.kind === "video" ? "video" : "audio" }).catch(() => { /* ignore */ });
+    broadcastAssetsChanged();
+    sessionMsg.value = r.message;
+    toast(r.message);
+  } catch (e) { toast("切段失败：" + e); }
+  finally { cutBusyId.value = ""; }
+}
+
 // 录音转写：声音由后端 WASAPI 采集（系统声音 + 麦克风按开关），前端只负责计时/波形/转写
 let recTimer: number | null = null;
 let recStartAt = 0;
 // 声音来源开关（「录音转写」与「录屏讲解」共用；默认都打开，记在本机）
 const micOn = ref(localStorage.getItem("annot.recMic") !== "0");
 const sysOn = ref(localStorage.getItem("annot.recSys") !== "0");
+// 录制中切换走后端热静音（立即生效）；本次没在采集的那路后端会回
+// applied=false，如实提示下次生效，不假装本次已录上。
+async function applyAudioToggle(kind: "mic" | "system") {
+  if (recVideoState.value !== "recording") {
+    toast(kind === "mic"
+      ? (micOn.value ? "已打开麦克风" : "已关闭麦克风")
+      : (sysOn.value ? "已打开系统声音" : "已关闭系统声音"));
+    return;
+  }
+  try {
+    const r = await invoke<{ systemApplied: boolean; micApplied: boolean; message: string }>(
+      "set_recording_audio",
+      kind === "mic" ? { mic: micOn.value } : { system: sysOn.value },
+    );
+    const applied = kind === "mic" ? r.micApplied : r.systemApplied;
+    toast(applied
+      ? (kind === "mic"
+        ? (micOn.value ? "麦克风已恢复录制" : "麦克风已静音（本次录屏）")
+        : (sysOn.value ? "系统声音已恢复录制" : "系统声音已静音（本次录屏）"))
+      : r.message);
+  } catch (e) {
+    toast("声音开关切换失败：" + e);
+  }
+}
 function toggleMic() {
   micOn.value = !micOn.value;
   localStorage.setItem("annot.recMic", micOn.value ? "1" : "0");
-  toast(micOn.value ? "已打开麦克风" : "已关闭麦克风");
+  void applyAudioToggle("mic");
 }
 function toggleSys() {
   sysOn.value = !sysOn.value;
   localStorage.setItem("annot.recSys", sysOn.value ? "1" : "0");
-  toast(sysOn.value ? "已打开系统声音" : "已关闭系统声音");
+  void applyAudioToggle("system");
+}
+// ===== 顶部状态栏：五项真实状态点（启动自动真测，绿=通过 红=有问题 灰=检测中/未开通；不设黄点）=====
+const recordingVideoCount = ref(0);
+let lastRecCountAt = 0;
+async function refreshRecordingCount() {
+  const now = Date.now();
+  if (now - lastRecCountAt < 10000) return;
+  lastRecCountAt = now;
+  try {
+    const list = await invoke<RecordingItem[]>("list_recordings");
+    recordingItems.value = list;
+    recordingVideoCount.value = list.filter((it) => it.kind === "video").length;
+  } catch { /* 计数失败保持旧值 */ }
+}
+const micDeviceState = ref<"unknown" | "present" | "absent">("unknown");
+async function detectMicDevice() {
+  try {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    const ds = await navigator.mediaDevices.enumerateDevices();
+    micDeviceState.value = ds.some((d) => d.kind === "audioinput") ? "present" : "absent";
+  } catch { micDeviceState.value = "unknown"; }
+}
+const recordingEnv = ref<RecordingEnv | null>(null);
+type StatusState = "ok" | "off" | "bad" | "checking";
+interface StatusItem { key: string; label: string; state: StatusState; tab: SetTab; anchor: string; live: boolean }
+// ===== 启动自动真测：每次第一次打开程序后台发最小样本检测，不靠用户点击 =====
+// 绿=真测通过 红=有问题（含部分可用）灰=未开通/未配置 检测中=灰点闪烁。
+// 状态点悬停只显示名称；问题原因不在悬停里写，点红点跳到对应设置，那里感叹号横幅写明。
+interface ProbeResult { state: StatusState; problem: string }
+const probeOcr = ref<ProbeResult>({ state: "checking", problem: "" });
+const probeTr = ref<ProbeResult>({ state: "checking", problem: "" });
+const probeAsr = ref<ProbeResult>({ state: "checking", problem: "" });
+const probeAi = ref<ProbeResult>({ state: "checking", problem: "" });
+function setProbe(r: { value: ProbeResult }, state: StatusState, problem = "") {
+  r.value = { state, problem };
+}
+function ocrTestDataUrl(): string {
+  const c = document.createElement("canvas");
+  c.width = 360; c.height = 120;
+  const g = c.getContext("2d");
+  if (g) {
+    g.fillStyle = "#ffffff"; g.fillRect(0, 0, 360, 120);
+    g.fillStyle = "#000000"; g.font = "bold 52px Arial";
+    g.fillText("Hello 123", 30, 78);
+  }
+  return c.toDataURL("image/png");
+}
+async function probeOcrNow() {
+  const engine = appSettings.value?.ocr.engine || "win";
+  const hasKey = !!asrSecretId.value.trim() && asrHasKey.value;
+  try {
+    if (engine === "cloud") {
+      if (!hasKey) { setProbe(probeOcr, "bad", "选了腾讯云识别但没填密钥，去「文字转写」页填一次密钥"); return; }
+      await invoke<string>("test_api_sample", { kind: "tencent-ocr", secretId: asrSecretId.value, secretKey: "", region: asrRegion.value, whisperBin: "", whisperModel: "" });
+      setProbe(probeOcr, "ok");
+      return;
+    }
+    if (engine === "openai") {
+      if (!appSettings.value?.ocrOpenai.baseUrl.trim()) { setProbe(probeOcr, "bad", "选了通用接口识别但没填接口地址，补齐后保存"); return; }
+      await invoke<string>("test_openai_compat", { kind: "ocr", baseUrl: null, apiKey: null, model: null });
+      setProbe(probeOcr, "ok");
+      return;
+    }
+    // 本机 / 自动：真发一张测试图给本机识别
+    const r = await invoke<OcrResp>("ocr_image_base64", { dataUrl: ocrTestDataUrl(), engine: "win" });
+    const text = String(r.fullText || (r.blocks || []).map((b) => b.text).join(" ")).trim();
+    if (text) { setProbe(probeOcr, "ok"); return; }
+    if (engine === "auto" && hasKey) {
+      await invoke<string>("test_api_sample", { kind: "tencent-ocr", secretId: asrSecretId.value, secretKey: "", region: asrRegion.value, whisperBin: "", whisperModel: "" });
+      setProbe(probeOcr, "bad", "本机识别 没识别出测试图（腾讯云识别 可用），检查系统语言包或换引擎");
+      return;
+    }
+    setProbe(probeOcr, "bad", "本机识别 没识别出测试图，检查系统语言包或换引擎");
+  } catch (e) {
+    if (engine === "auto" && hasKey) {
+      try {
+        await invoke<string>("test_api_sample", { kind: "tencent-ocr", secretId: asrSecretId.value, secretKey: "", region: asrRegion.value, whisperBin: "", whisperModel: "" });
+        setProbe(probeOcr, "bad", "本机识别 不可用（腾讯云识别 可用），检查系统语言包或换引擎");
+        return;
+      } catch (e2) {
+        if (isTencentPermError(e2)) { permAlert.value = { ...permAlert.value, ocr: true }; setProbe(probeOcr, "bad", tencentPermProblem("ocr")); return; }
+        /* 云端也不通，下面统一报红 */
+      }
+    }
+    if (isTencentPermError(e)) { permAlert.value = { ...permAlert.value, ocr: true }; setProbe(probeOcr, "bad", tencentPermProblem("ocr")); return; }
+    if (isModelNameError(e)) { setProbe(probeOcr, "bad", modelNameProblem("ocr")); return; }
+    setProbe(probeOcr, "bad", "识别实测失败，检查识别引擎、密钥和网络后保存重试");
+  }
+}
+async function probeTranslateNow() {
+  // 腾讯云机器翻译已停售，默认免费翻译（MyMemory）；状态点按所选引擎真测，
+  // 默认免费时测免费通了就绿，不因腾讯未开通报红
+  const engine = appSettings.value?.translate.engine || "mymemory";
+  try {
+    if (engine === "openai") {
+      if (!appSettings.value?.translateOpenai.baseUrl.trim()) { setProbe(probeTr, "bad", "选了通用接口翻译但没填接口地址，补齐后保存"); return; }
+      await invoke<string>("test_openai_compat", { kind: "translate", baseUrl: null, apiKey: null, model: null });
+      setProbe(probeTr, "ok");
+      return;
+    }
+    // 选了腾讯云且密钥已填：直测腾讯翻译，未开通/无权限要报红指路（不能被备用接口掩盖）
+    if (engine === "tencent" && hasTencentKey.value) {
+      try {
+        await invoke<string>("test_api_sample", { kind: "tencent-translate", secretId: asrSecretId.value, secretKey: "", region: asrRegion.value, whisperBin: "", whisperModel: "" });
+        permAlert.value = { ...permAlert.value, tmt: false };
+        setProbe(probeTr, "ok");
+        return;
+      } catch (e) {
+        if (isTencentPermError(e)) { permAlert.value = { ...permAlert.value, tmt: true }; setProbe(probeTr, "bad", tencentPermProblem("tmt")); return; }
+        // 非权限类失败再走真实链路看备用是否可用
+      }
+    }
+    if (engine === "mymemory") permAlert.value = { ...permAlert.value, tmt: false };
+    const r = await invoke<{ text: string; engine: string }>("translate_text", { text: "Hello", to: "zh", from: "en" });
+    if (!r.text.trim()) { setProbe(probeTr, "bad", "翻译实测返回为空，换个引擎或稍后再试"); return; }
+    setProbe(probeTr, "ok");
+  } catch (e) {
+    setProbe(probeTr, "bad", isModelNameError(e) ? modelNameProblem("translate") : "翻译接口限流或网络不通，稍后再试");
+    console.warn("[status-probe] translate", e);
+  }
+}
+async function probeAsrNow() {
+  try {
+    if (asrEngine.value === "local") {
+      if (!whisperBin.value.trim() && !whisperModel.value.trim()) {
+        setProbe(probeAsr, "off", "本地 whisper 还没填路径，填好或切云端引擎");
+        return;
+      }
+      await invoke<string>("test_api_sample", { kind: "whisper", secretId: "", secretKey: "", region: "", whisperBin: whisperBin.value, whisperModel: whisperModel.value });
+      setProbe(probeAsr, "ok");
+      return;
+    }
+    if (asrEngine.value === "cloud") {
+      if (!asrSecretId.value.trim() || !asrHasKey.value) { setProbe(probeAsr, "bad", "选了腾讯云 ASR 但没填密钥，补齐后保存"); return; }
+      await invoke<string>("test_api_sample", { kind: "tencent-asr", secretId: asrSecretId.value, secretKey: "", region: asrRegion.value, whisperBin: "", whisperModel: "" });
+      setProbe(probeAsr, "ok");
+      return;
+    }
+    if (!asrOpenaiBaseUrl.value.trim()) { setProbe(probeAsr, "bad", "选了通用接口转写但没填接口地址，补齐后保存"); return; }
+    await invoke<string>("test_openai_compat", { kind: "asr", baseUrl: null, apiKey: null, model: null });
+    setProbe(probeAsr, "ok");
+  } catch (e) {
+    if (isTencentPermError(e)) { permAlert.value = { ...permAlert.value, asr: true }; setProbe(probeAsr, "bad", tencentPermProblem("asr")); return; }
+    if (isModelNameError(e)) { setProbe(probeAsr, "bad", modelNameProblem("asr")); return; }
+    setProbe(probeAsr, "bad", "文字转写实测失败，检查文字转写引擎、密钥/路径和网络后保存重试");
+  }
+}
+async function probeAiNow() {
+  const st = appSettings.value?.storage;
+  const fields: [string, string][] = st ? [["Endpoint", st.endpoint], ["Bucket", st.bucket], ["AccessKey", st.accessKey], ["SecretKey", st.secretKey]] : [];
+  const missing = fields.filter(([, v]) => !v.trim()).map(([k]) => k);
+  if (!st || missing.length === fields.length) {
+    setProbe(probeAi, "off", "还没配置对象存储，填好下面七项后保存");
+    return;
+  }
+  if (missing.length) {
+    setProbe(probeAi, "bad", "AI 链接包还缺 " + missing.join("、") + "，补齐后保存");
+    return;
+  }
+  const prob = storageProblem();
+  if (prob) { setProbe(probeAi, "bad", prob); return; }
+  try {
+    // 真探针：签名上传小文件 + 匿名读回验证，通了才绿
+    await invoke<string>("ai_link_test");
+    setProbe(probeAi, "ok");
+  } catch (e) {
+    setProbe(probeAi, "bad", "AI 链接包实测失败，检查 Bucket、密钥和地域后保存重试");
+  }
+}
+let startupProbesRan = false;
+function runStartupProbes(force = false) {
+  if (startupProbesRan && !force) return;
+  startupProbesRan = true;
+  // 后台并行真测，不阻塞打开；未配置的项在各自函数里直接灰/红，不发请求
+  void Promise.allSettled([probeOcrNow(), probeTranslateNow(), probeAsrNow(), probeAiNow()]);
+}
+const audioProblem = computed(() =>
+  micDeviceState.value === "absent" ? "没检测到麦克风设备，检查麦克风连接和 Windows 麦克风权限" : "");
+const screenProblem = computed(() =>
+  recordingEnv.value && !recordingEnv.value.ffmpegOk
+    ? (recordingEnv.value.message || "录屏组件缺失，录屏用不了，修复软件后再试") : "");
+const statusItems = computed<StatusItem[]>(() => {
+  // 识别/翻译任一有问题（含部分可用）整项红；都通过才绿；还没测完灰闪烁
+  const ocrTrState: StatusState =
+    probeOcr.value.state === "bad" || probeTr.value.state === "bad" ? "bad"
+    : probeOcr.value.state === "checking" || probeTr.value.state === "checking" ? "checking"
+    : "ok";
+  return [
+    { key: "audio", label: "录音", tab: "voice", anchor: "set-anchor-audio", live: recState.value === "recording",
+      state: micDeviceState.value === "present" ? "ok" : micDeviceState.value === "absent" ? "bad" : "checking" },
+    { key: "screen", label: "录屏", tab: "capture", anchor: "set-anchor-screen", live: recVideoState.value === "recording" && !recVideoPaused.value,
+      state: !recordingEnv.value ? "checking" : recordingEnv.value.ffmpegOk ? "ok" : "bad" },
+    { key: "ocrtr", label: "识别翻译", tab: "ocr", live: false, state: ocrTrState,
+      anchor: probeOcr.value.state === "bad" ? (permAlert.value.ocr ? "set-steps-ocr" : "set-anchor-ocr") : probeTr.value.state === "bad" ? (permAlert.value.tmt ? "set-steps-tmt" : "set-anchor-translate") : "set-anchor-ocr" },
+    { key: "asr", label: "文字转写", tab: "voice", anchor: permAlert.value.asr ? "set-steps-asr" : "set-anchor-asr", live: recState.value === "transcribing",
+      state: probeAsr.value.state },
+    { key: "ailink", label: "AI链接包", tab: "ailink", anchor: "set-anchor-ailink", live: false,
+      state: probeAi.value.state },
+  ];
+});
+/** 点状态点：跳到对应设置页签并滚动高亮到出问题那一项（那里有感叹号横幅写明问题） */
+async function openStatusSettings(it: StatusItem) {
+  openSettings(it.tab);
+  await nextTick();
+  const locate = (tries: number) => {
+    const el = document.getElementById(it.anchor);
+    if (!el) { if (tries > 0) window.setTimeout(() => locate(tries - 1), 200); return; }
+    el.scrollIntoView({ block: "center", behavior: "smooth" });
+    el.classList.add("set-hl");
+    window.setTimeout(() => el.classList.remove("set-hl"), 3000);
+  };
+  window.setTimeout(() => locate(3), 80);
 }
 function anySourceOn(): boolean {
   if (micOn.value || sysOn.value) return true;
@@ -1855,6 +3538,24 @@ async function stopRecording() {
       recMessage.value = "录音太短（不足 0.2 秒），未转写";
       return;
     }
+    if (asrEngine.value === "cloud" || asrEngine.value === "openai") {
+      const engineName = asrEngine.value === "cloud" ? "腾讯云 ASR" : "通用接口";
+      recMessage.value += asrEngine.value === "cloud"
+        ? "；正在用腾讯云 ASR 转写（音频片段出网）…"
+        : "；正在用通用接口转写（音频上传到你填的接口）…";
+      const r = await invoke<MediaTranscript>("transcribe_media", {
+        path: res.wavPath,
+        engine: asrEngine.value,
+        whisperBin: whisperBin.value,
+        model: whisperModel.value,
+        language: "zh",
+      });
+      segments.value = [];
+      transcript.value = r.text;
+      recMessage.value = `转写完成（${engineName}）：${r.message}`;
+      toast(engineName + "转写完成");
+      return;
+    }
     const status = await invoke<WhisperStatus>("check_whisper", { whisperBin: whisperBin.value, model: whisperModel.value });
     whisperReady.value = status.ready; whisperMsg.value = status.message;
     if (!status.ready) {
@@ -1871,23 +3572,158 @@ async function stopRecording() {
     recMessage.value = `转写完成：${res2.segments.length} 段 · 模型 ${res2.model.split(/[\\/]/).pop()}`;
     toast("本地转写完成");
   } catch (e) {
-    recMessage.value = "停止录音或转写失败：" + e;
+    recMessage.value = friendlyModelError("停止录音或转写失败：", e, "asr");
     toast("停止录音失败");
   } finally {
     recState.value = "idle";
+    void loadRecordings();
+  }
+}
+
+// ===== 文字标注语音输入：复用后端录音 + 转写链路（只录麦克风），转写文字插入输入框光标处 =====
+const textVoiceState = ref<"idle" | "recording" | "transcribing">("idle");
+const textVoiceMsg = ref("");
+const markVoiceMsg = ref("");
+const voiceTarget = ref<"text" | "mark">("text");
+const markTextareaRef = ref<HTMLTextAreaElement | null>(null);
+let markCursorPos: number | null = null;
+const textVoiceElapsed = ref(0);
+let textVoiceTimer: number | null = null;
+let textVoiceStartAt = 0;
+function stopTextVoiceTimer() {
+  if (textVoiceTimer !== null) { clearInterval(textVoiceTimer); textVoiceTimer = null; }
+}
+function insertVoiceText(t: string) {
+  const clean = t.trim();
+  if (!clean) return;
+  if (voiceTarget.value === "mark") {
+    const cur = editingMarkText.value;
+    const pos = markCursorPos !== null && markCursorPos <= cur.length ? markCursorPos : cur.length;
+    const before = cur.slice(0, pos);
+    const after = cur.slice(pos);
+    const sep = before && !/[\s，。！？、；：,.!?;:]/.test(before.slice(-1)) ? "，" : "";
+    editingMarkText.value = before + sep + clean + after;
+    markCursorPos = (before + sep + clean).length;
+    nextTick(() => {
+      const el = markTextareaRef.value;
+      if (el) { el.focus(); try { el.setSelectionRange(markCursorPos, markCursorPos); } catch { /* ignore */ } }
+    });
+    return;
+  }
+  const cur = textValue.value;
+  const pos = textCursorPos !== null && textCursorPos <= cur.length ? textCursorPos : cur.length;
+  const before = cur.slice(0, pos);
+  const after = cur.slice(pos);
+  const sep = before && !/[\s，。！？、；：,.!?;:]/.test(before.slice(-1)) ? "，" : "";
+  textValue.value = before + sep + clean + after;
+  textCursorPos = (before + sep + clean).length;
+  nextTick(() => {
+    const el = textInputRef.value;
+    if (el) { el.focus(); try { el.setSelectionRange(textCursorPos, textCursorPos); } catch { /* ignore */ } }
+  });
+}
+function setVoiceMsg(m: string) { if (voiceTarget.value === "mark") markVoiceMsg.value = m; else textVoiceMsg.value = m; }
+function voiceEngineLabel() { return asrEngine.value === "cloud" ? "腾讯云 ASR" : asrEngine.value === "openai" ? "通用接口" : "本地 whisper"; }
+async function toggleTextVoice(target: "text" | "mark" = "text") {
+  if (textVoiceState.value === "idle") voiceTarget.value = target;
+  if (textVoiceState.value === "transcribing") return;
+  if (textVoiceState.value === "recording") {
+    textVoiceState.value = "transcribing";
+    stopTextVoiceTimer();
+    setVoiceMsg("正在用" + voiceEngineLabel() + "转写…");
+    try {
+      const res = await invoke<AudioStop>("stop_audio_recording");
+      if (res.durationSec < 0.2) {
+        setVoiceMsg("录音太短（不足 0.2 秒），未转写，请再说一次");
+        return;
+      }
+      let text = "";
+      if (asrEngine.value === "cloud" || asrEngine.value === "openai") {
+        const r = await invoke<MediaTranscript>("transcribe_media", {
+          path: res.wavPath, engine: asrEngine.value,
+          whisperBin: whisperBin.value, model: whisperModel.value, language: "zh",
+        });
+        text = r.text;
+      } else {
+        const status = await invoke<WhisperStatus>("check_whisper", { whisperBin: whisperBin.value, model: whisperModel.value });
+        if (!status.ready) {
+          setVoiceMsg("未转写：" + status.message + "（可在设置「文字转写」页切腾讯云 ASR 或填 whisper 路径）");
+          toast("语音输入未转写：本地 whisper 未配置");
+          return;
+        }
+        const r2 = await invoke<TranscribeResult>("transcribe_audio", {
+          whisperBin: whisperBin.value, model: whisperModel.value, audio: res.wavPath, language: "zh",
+        });
+        text = r2.transcript;
+      }
+      if (!text.trim()) {
+        setVoiceMsg("没听清（转写为空），请靠近麦克风再说一次");
+        return;
+      }
+      insertVoiceText(text);
+      setVoiceMsg("已填入转写文字，可继续说话追加，或继续编辑");
+    } catch (e) {
+      setVoiceMsg(friendlyModelError("语音输入失败：", e, "asr"));
+      toast(friendlyModelError("语音输入失败：", e, "asr"));
+    } finally {
+      textVoiceState.value = "idle";
+      textVoiceElapsed.value = 0;
+    }
+    return;
+  }
+  if (recState.value !== "idle" || recVideoState.value !== "idle") {
+    toast("录音/录屏进行中，先停止后再用语音输入");
+    return;
+  }
+  try {
+    await loadAsrConfig();
+    const st = await invoke<AudioStart>("start_audio_recording", { mic: true, systemAudio: false });
+    textVoiceStartAt = Date.now();
+    textVoiceElapsed.value = 0;
+    textVoiceState.value = "recording";
+    setVoiceMsg(`正在录音（只录麦克风，${voiceEngineLabel()} 转写）：${st.message}，说完再点一次停止`);
+    stopTextVoiceTimer();
+    textVoiceTimer = window.setInterval(() => {
+      textVoiceElapsed.value = Math.floor((Date.now() - textVoiceStartAt) / 1000);
+    }, 500);
+  } catch (e) {
+    stopTextVoiceTimer();
+    textVoiceState.value = "idle";
+    setVoiceMsg("无法开始录音：" + e + "（检查麦克风是否被占用/权限）");
+    toast("无法开始录音：" + e);
   }
 }
 
 // ===== 录屏讲解：屏幕视频 + 系统声音 + 麦克风（都由后端采集，按开关混入 mp4）=====
-const recVideoState = ref<"idle" | "recording">("idle");
+const recVideoState = ref<"idle" | "recording" | "stopping">("idle");
+const recVideoPaused = ref(false);
 const recVideoElapsed = ref(0);
+// 左侧快捷操作默认折叠成一行「快捷键」，悬停/点击展开，移开/再点收起
+const quickOpen = ref(false);
+let quickPinned = false;
+let quickCloseTimer: ReturnType<typeof setTimeout> | null = null;
+function quickEnter() {
+  if (quickCloseTimer) { clearTimeout(quickCloseTimer); quickCloseTimer = null; }
+  quickOpen.value = true;
+}
+function quickLeave() {
+  if (quickPinned) return;
+  if (quickCloseTimer) clearTimeout(quickCloseTimer);
+  quickCloseTimer = setTimeout(() => { quickOpen.value = false; }, 350);
+}
+function quickToggle() {
+  if (quickOpen.value && !quickPinned) { quickOpen.value = false; return; }
+  quickPinned = !quickPinned;
+  quickOpen.value = quickPinned;
+  if (!quickOpen.value && quickCloseTimer) { clearTimeout(quickCloseTimer); quickCloseTimer = null; }
+}
 const recVideoMsg = ref("");
 const recVideoResult = ref<RecordingStop | null>(null);
 let recVideoSession: RecordingStart | null = null;
 let recVideoTimer: number | null = null;
 let recVideoStartAt = 0;
 
-async function startScreenRecording() {
+async function startScreenRecording(preset?: RegionPreset) {
   if (recVideoState.value === "recording") return;
   if (!anySourceOn()) return;
   recVideoResult.value = null;
@@ -1897,16 +3733,27 @@ async function startScreenRecording() {
     const win = getCurrentWindow();
     await win.hide();
     await new Promise((r) => setTimeout(r, 260));
-    const st = await invoke<RecordingStart>("start_recording", { systemAudio: sysOn.value, mic: micOn.value, fps: 12 });
+    const region = preset
+      ? { monitor: preset.monitor, x: preset.x1, y: preset.y1, width: preset.x2 - preset.x1, height: preset.y2 - preset.y1 }
+      : null;
+    const st = await invoke<RecordingStart>("start_recording", { systemAudio: sysOn.value, mic: micOn.value, fps: 12, region });
     recVideoSession = st;
     recVideoStartAt = Date.now();
     recVideoElapsed.value = 0;
+    recVideoPaused.value = false;
     recVideoState.value = "recording";
-    recVideoMsg.value = st.systemAudioMessage + "；" + st.micMessage +
+    recVideoMsg.value = (preset ? `区域录屏「${preset.name}」${preset.x2 - preset.x1}×${preset.y2 - preset.y1}；` : "") + st.systemAudioMessage + "；" + st.micMessage +
       " —— 停止：托盘右键「停止录屏」，或重新打开主窗口点「停止录屏」";
     if (recVideoTimer) clearInterval(recVideoTimer);
     recVideoTimer = window.setInterval(() => {
-      recVideoElapsed.value = Math.floor((Date.now() - recVideoStartAt) / 1000);
+      if (!recVideoPaused.value) recVideoElapsed.value = Math.floor((Date.now() - recVideoStartAt) / 1000);
+      // 顶部状态条的暂停/时长与悬浮条同源：轮询后端真实状态
+      void invoke<{ recording: boolean; paused: boolean; elapsedSec: number; stopping: boolean }>("recording_bar_status")
+        .then((st) => {
+          if (!st.recording && !st.stopping) return;
+          recVideoPaused.value = st.paused;
+          if (st.elapsedSec > 0) recVideoElapsed.value = Math.floor(st.elapsedSec);
+        }).catch(() => { /* 状态查询失败保留本地计时 */ });
     }, 500);
   } catch (e) {
     recVideoState.value = "idle";
@@ -1915,27 +3762,53 @@ async function startScreenRecording() {
     await showMainWindow();
   }
 }
-async function completeScreenRecording(res: RecordingStop) {
+const handledRecordingIds = new Set<string>();
+const lastFinishedVideoPath = ref("");
+async function completeScreenRecording(res: RecordingStop, opts?: { openMain?: boolean }) {
+  if (res.id && handledRecordingIds.has(res.id)) return;
+  if (res.id) handledRecordingIds.add(res.id);
   if (recVideoTimer) { clearInterval(recVideoTimer); recVideoTimer = null; }
   recVideoState.value = "idle";
+  recVideoPaused.value = false;
   recVideoResult.value = res;
   recVideoMsg.value = res.message;
   recVideoSession = null;
+  // 录屏成品加入批次托盘（视频类），小窗可按图片/视频筛选预览与拖出
+  const vp = res.savedPath || res.videoPath;
+  if (vp) {
+    try {
+      await invoke("add_batch_item", { path: vp, width: 0, height: 0, kind: "video" });
+      if (!opts?.openMain) await invoke("show_tray", { expand: false }).catch(() => { /* ignore */ });
+    } catch (e) { toast("录屏加入小窗失败：" + e); }
+  }
   // 进入标记/转写/导出阶段：读取本次会话已有标记
   notesExport.value = null;
   await loadSessionMarks(res.dir);
-  await showMainWindow();
+  void loadRecordings();
+  broadcastAssetsChanged();
+  if (opts?.openMain) {
+    // 悬浮条/托盘停止：自动弹出主窗并直达刚录的视频（转写页历史列表高亮该条）
+    lastFinishedVideoPath.value = vp || "";
+    mode.value = "voice";
+    modal.value = null;
+    await showMainWindow();
+    await loadRecordings();
+    window.setTimeout(() => document.querySelector(".rec-row.just-finished")?.scrollIntoView({ block: "center", behavior: "smooth" }), 120);
+  }
   toast(res.message);
 }
 async function stopScreenRecording() {
   if (recVideoState.value !== "recording") return;
-  recVideoMsg.value = "正在停止并封装视频…";
+  recVideoState.value = "stopping";
+  if (recVideoTimer) { clearInterval(recVideoTimer); recVideoTimer = null; }
+  recVideoMsg.value = "正在保存录屏…";
   try {
     const res = await invoke<RecordingStop>("stop_recording");
     await completeScreenRecording(res);
   } catch (e) {
     recVideoState.value = "idle";
     recVideoMsg.value = "停止录屏失败：" + e;
+    toast("录屏保存失败：" + e);
   }
 }
 
@@ -1952,6 +3825,8 @@ const editingMarkId = ref("");
 const editingMarkText = ref("");
 let unlistenMark: (() => void) | null = null;
 let unlistenTrayToast: (() => void) | null = null;
+let unlistenSync: (() => void)[] = [];
+let sideSyncTimer: ReturnType<typeof setInterval> | null = null;
 
 async function loadMarkThumbs(list: MarkItem[], reset = false) {
   const next: Record<string, string> = reset ? {} : { ...markThumbs.value };
@@ -1988,14 +3863,16 @@ async function transcribeSessionNotes() {
   if (!sessionDir.value) { toast("先完成一次录屏"); return; }
   if (sessionBusy.value) return;
   if (asrEngine.value === "local" && (!whisperBin.value.trim() || !whisperModel.value.trim())) {
-    toast("请先在「设置」里填写 whisper-cli.exe 与 ggml 模型路径，或把转写引擎切到腾讯云 ASR");
+    toast("请先在「设置」里填写 whisper-cli.exe 与 ggml 模型路径，或把文字转写引擎切到腾讯云 ASR / 通用接口");
     return;
   }
   sessionBusy.value = "asr";
   editingMarkId.value = "";
   sessionMsg.value = asrEngine.value === "cloud"
     ? "正在用腾讯云 ASR 按标记分段识别（音频片段出网）…"
-    : "正在本地转写并按标记切分（whisper.cpp 子进程，离线）…";
+    : asrEngine.value === "openai"
+      ? "正在用通用接口按标记分段转写（音频上传到你填的接口）…"
+      : "正在本地转写并按标记切分（whisper.cpp 子进程，离线）…";
   try {
     const res = await invoke<SessionTranscript>("transcribe_session", {
       dir: sessionDir.value,
@@ -2009,7 +3886,7 @@ async function transcribeSessionNotes() {
     await loadSessionMarks(sessionDir.value);
     toast("分段转写完成：" + res.message);
   } catch (e) {
-    sessionMsg.value = "分段转写失败：" + e;
+    sessionMsg.value = friendlyModelError("分段转写失败：", e, "asr");
     toast("分段转写失败");
   } finally {
     sessionBusy.value = "";
@@ -2038,8 +3915,15 @@ async function exportNotesNow() {
 function startEditMark(m: MarkItem) {
   editingMarkId.value = m.id;
   editingMarkText.value = m.text;
+  markVoiceMsg.value = "";
+  markCursorPos = null;
+}
+function cancelEditMark() {
+  if (textVoiceState.value !== "idle" && voiceTarget.value === "mark") { toast("语音输入进行中：先点「停止并转写」再取消"); return; }
+  editingMarkId.value = "";
 }
 async function saveEditMark(id: string) {
+  if (textVoiceState.value !== "idle" && voiceTarget.value === "mark") { toast("语音输入进行中：先点「停止并转写」再保存"); return; }
   try {
     sessionMarks.value = await invoke<MarkItem[]>("update_mark_text", {
       dir: sessionDir.value, id, text: editingMarkText.value,
@@ -2072,6 +3956,27 @@ async function copyMarkdown() {
   catch (e) { toast("复制失败：" + e); }
 }
 
+// ===== 画布拖入图片：把图片文件拖到画布区直接载入编辑 =====
+const canvasDragOver = ref(false);
+async function onCanvasDrop(e: DragEvent) {
+  canvasDragOver.value = false;
+  const file = Array.from(e.dataTransfer?.files || []).find((f) => f.type.startsWith("image/"));
+  if (!file) { toast("拖进来的不是图片：请拖 PNG / JPG 等图片文件"); return; }
+  try {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result || ""));
+      r.onerror = () => reject("读取图片失败");
+      r.readAsDataURL(file);
+    });
+    const img = await loadImage(dataUrl);
+    mode.value = "shot";
+    await putImageToCanvas(img, "");
+    dirty.value = true;
+    toast(`已载入拖入的图片（${img.naturalWidth}×${img.naturalHeight}），标注后点「保存并入库」`);
+  } catch (err) { toast("载入拖入图片失败：" + err); }
+}
+
 // ===== 延时截图 =====
 const delayOpen = ref(false);
 const delayBusy = ref(false);
@@ -2102,24 +4007,39 @@ async function pickDelay(s: number) {
   await runDelayShot(sec);
 }
 /** 截屏后落盘 + 入库 + 加入批次（source/meta 记录来源，供历史库标签显示） */
-async function completeShotFlow(img: HTMLImageElement, source: string, meta: Record<string, unknown> = {}): Promise<string> {
+async function completeShotFlow(img: HTMLImageElement, source: string, meta: Record<string, unknown> = {}, original = true): Promise<string> {
   try {
     const dataUrl = canvasDataUrl();
     const path = await invoke<string>("save_canvas_png", { dataUrl });
     lastSavedPath.value = path;
     dirty.value = false;
+    canvasBaseOriginal.value = original;
+    // 先入批次（小窗实时同步）：不依赖「保存历史」开关，历史入库失败也不能挡住入批次；
+    // 入批次失败必须报出来，不再静默吞掉（曾因此小窗一直空着还查不到原因）
+    try {
+      await invoke("add_batch_item", { path, width: img.naturalWidth, height: img.naturalHeight, kind: "image", original });
+    } catch (e) { toast("加入小窗失败：" + e); }
+    // 截屏后不弹预览：只静默唤起右侧悬浮标并更新徽标，点击悬浮标才展开
+    await invoke("show_tray", { expand: false }).catch(() => { /* ignore */ });
     const saveHistoryOn = appSettings.value ? appSettings.value.capture.saveHistory : true;
     if (saveHistoryOn) {
-      await invoke("save_asset", {
-        path, thumb: path, width: img.naturalWidth, height: img.naturalHeight,
-        source, meta: JSON.stringify(meta),
-      });
-      await invoke("add_batch_item", { path, width: img.naturalWidth, height: img.naturalHeight, kind: "image" }).catch(() => { /* ignore */ });
-      await invoke("show_tray").catch(() => { /* ignore */ });
-      await loadHistory();
+      try {
+        await invoke("save_asset", {
+          path, thumb: path, width: img.naturalWidth, height: img.naturalHeight,
+          source, meta: JSON.stringify({ ...meta, original }),
+        });
+        await loadHistory();
+      } catch (e) { toast("写入历史库失败：" + e); }
+    } else {
+      // 「保存历史」关着也要刷右侧预览/历史库计数，三处保持一致
+      await refreshSideAssets();
     }
+    broadcastAssetsChanged();
+    // 截完自动复制：入库/入小窗照常，最后把图放进系统剪贴板，用户直接去别处粘贴
+    lastShotCopyNote = await autoCopyAfterShot(dataUrl);
     return path;
   } catch (e) {
+    lastShotCopyNote = "";
     toast("保存并入库失败：" + e);
     return "";
   }
@@ -2130,12 +4050,12 @@ async function onCountdownFire(secs: number) {
     await new Promise((r) => setTimeout(r, 140));
     const dataUrl = await invoke<string>("capture_full_base64", { monitor: currentMonitorArg() });
     const img = await loadImage(dataUrl);
-    await showMainWindow();
+    // 延时截完不弹主窗，只进小窗+右侧预览
     mode.value = "shot";
     await putImageToCanvas(img, "");
     await completeShotFlow(img, "delay", { delaySec: secs });
     if (appSettings.value?.capture.flash) invoke("trigger_flash").catch(() => { /* ignore */ });
-    toast(`延时 ${secs}s 截图已进画布并入库（${img.naturalWidth}×${img.naturalHeight}）`);
+    toast(`延时 ${secs}s 截图已进画布并入库（${img.naturalWidth}×${img.naturalHeight}）${lastShotCopyNote}`);
   } catch (e) {
     toast("延时截图失败：" + e);
     await showMainWindow();
@@ -2145,7 +4065,25 @@ async function onCountdownFire(secs: number) {
 // ===== 固定区域预设快截 =====
 const regionPresets = computed<RegionPreset[]>(() => appSettings.value?.regionPresets || []);
 const regionListOpen = ref(false);
+// 固定区域悬停预览：悬停条目 120ms 后桌面显示框线，移开/关菜单/点击执行立即隐藏
+let regionPreviewTimer: ReturnType<typeof setTimeout> | null = null;
+function showRegionPreview(p: RegionPreset) {
+  if (regionPreviewTimer) clearTimeout(regionPreviewTimer);
+  regionPreviewTimer = setTimeout(() => {
+    void invoke("show_region_preview", {
+      name: p.name || "固定区域", monitor: p.monitor || 0,
+      x1: p.x1 || 0, y1: p.y1 || 0, x2: p.x2 || 0, y2: p.y2 || 0,
+    }).catch((e) => { toast("区域预览框显示失败：" + e); });
+  }, 120);
+}
+function hideRegionPreview() {
+  if (regionPreviewTimer) { clearTimeout(regionPreviewTimer); regionPreviewTimer = null; }
+  void invoke("hide_region_preview").catch(() => { /* ignore */ });
+}
+// 菜单/设置弹窗关闭时预览立即消失，不残留
+watch([regionListOpen, modal], () => { hideRegionPreview(); });
 async function grabRegionPreset(p: RegionPreset) {
+  hideRegionPreview();
   if (regionBusy.value) return;
   regionBusy.value = true;
   regionListOpen.value = false;
@@ -2159,6 +4097,15 @@ async function grabRegionPreset(p: RegionPreset) {
     await showMainWindow();
   } finally { regionBusy.value = false; }
 }
+/** 固定区域区域录屏：只录框内，音频/标记/停止保存/入批次与整屏录屏一致 */
+async function startRegionRecording(p: RegionPreset) {
+  hideRegionPreview();
+  regionListOpen.value = false;
+  if (recVideoState.value !== "idle") { toast("已有录屏正在进行，请先停止"); return; }
+  if (p.x2 - p.x1 < 16 || p.y2 - p.y1 < 16) { toast(`固定区域「${p.name}」太小，请在设置里用鼠标重新画大一点`); return; }
+  mode.value = "voice";
+  await startScreenRecording(p);
+}
 let regionHandling = false;
 async function onRegionCaptured(r: RegionCaptured) {
   // 防重入：同一时刻只处理一个 region-captured，避免重复保存/入库
@@ -2166,13 +4113,13 @@ async function onRegionCaptured(r: RegionCaptured) {
   regionHandling = true;
   try {
     const img = await loadImage(r.dataUrl);
-    await showMainWindow();
+    // 固定区域截完不弹主窗，只进小窗+右侧预览
     mode.value = "shot";
     await putImageToCanvas(img, "");
     await completeShotFlow(img, "region", { preset: r.name });
     if (appSettings.value?.capture.flash) invoke("trigger_flash").catch(() => { /* ignore */ });
     delayBusy.value = false;
-    toast(`固定区域「${r.name}」已截取 ${r.width}×${r.height} 并入库`);
+    toast(`固定区域「${r.name}」已截取 ${r.width}×${r.height} 并入库${lastShotCopyNote}`);
   } catch (e) {
     delayBusy.value = false;
     toast("接收固定区域截图失败：" + e);
@@ -2195,17 +4142,25 @@ async function openOverlayOcr() {
     await showMainWindow();
   } finally { regionBusy.value = false; }
 }
-interface OcrResp { fullText?: string; blocks?: { text?: string }[]; engine?: string; note?: string }
+interface OcrResp { fullText?: string; blocks?: TextBlock[]; width?: number; height?: number; engine?: string; note?: string }
 const ocrResultSource = ref<{ dataUrl: string; width: number; height: number } | null>(null);
 const ocrResultLines = ref<string[]>([]);
 const ocrResultEngine = ref("");
 const ocrResultNote = ref("");
 const ocrResultBusy = ref(false);
-const ocrResultSaving = ref(false);
+const ocrResultBlocks = ref<TextBlock[]>([]);
+const ocrSelectedText = ref("");
+// 画布图上文字层：识别/翻译直接贴在画布图上，不弹窗、不逐行框；右键/Esc 取消
+const canvasTextMode = ref<"select" | "translate" | null>(null);
+const canvasTextLayerRef = ref<InstanceType<typeof ImageTextOverlay> | null>(null);
+function closeCanvasText() { canvasTextMode.value = null; ocrSelectedText.value = ""; }
+const trResultBlocks = ref<string[]>([]);
+const barcodeHits = ref<{ text: string; format: string; isUrl: boolean }[]>([]);
+const barcodeError = ref("");
 function ocrResultText(): string {
   return ocrResultLines.value.map((s) => s.trim()).filter(Boolean).join("\n");
 }
-async function runOcrOnCrop() {
+async function runOcrOnCrop(forTranslate = false) {
   const src = ocrResultSource.value;
   if (!src || ocrResultBusy.value) return;
   ocrResultBusy.value = true;
@@ -2217,13 +4172,24 @@ async function runOcrOnCrop() {
     const raw = r.blocks && r.blocks.length ? r.blocks.map((b) => String(b?.text || "")) : String(r.fullText || "").split(/\r?\n/);
     const lines = raw.map((s) => s.trim()).filter(Boolean);
     ocrResultLines.value = lines.length ? lines : [""];
+    ocrResultBlocks.value = (r.blocks || []).filter((b) => (b.text || "").trim() && b.w > 0 && b.h > 0);
+    ocrSelectedText.value = "";
     ocrResultEngine.value = r.engine || "windows-ocr";
     ocrResultNote.value = r.note || "";
-    if (!lines.length) toast("未识别到文字：可重试或到设置里切换 OCR 引擎");
+    if (lines.length) setProbe(probeOcr, "ok");
+    if (!lines.length) toast("未识别到文字：可重试或到设置里切换识别引擎");
+    else if (ocrResultNote.value && /效果差|没有中文|不可用/.test(ocrResultNote.value)) toast(ocrResultNote.value);
+    else if (!ocrResultBlocks.value.length && !forTranslate) {
+      // 该引擎不返回文字坐标，没法贴到图上：直接复制全文并说明，不弹窗
+      copyText(ocrResultText(), "该识别引擎不返回文字位置，识别文字已复制到剪贴板（换本机/腾讯云引擎可在图上滑选）");
+      closeCanvasText();
+    }
   } catch (e) {
+    if (isTencentPermError(e)) { permAlert.value = { ...permAlert.value, ocr: true }; setProbe(probeOcr, "bad", tencentPermProblem("ocr")); }
+    else setProbe(probeOcr, "bad", "识别最近一次失败，检查识别引擎、密钥和网络后保存重试");
     ocrResultLines.value = [""];
-    ocrResultNote.value = "识别失败：" + e;
-    toast("OCR 识别失败：" + e);
+    ocrResultNote.value = isTencentPermError(e) ? tencentPermProblem("ocr") + "（设置→识别与翻译）" : friendlyModelError("识别失败：", e, "ocr");
+    toast(ocrResultNote.value);
   } finally { ocrResultBusy.value = false; }
 }
 async function onOverlayOcrCrop(p: { dataUrl: string; width: number; height: number }) {
@@ -2236,119 +4202,188 @@ async function onOverlayOcrCrop(p: { dataUrl: string; width: number; height: num
     ocrResultLines.value = [];
     ocrResultEngine.value = "";
     ocrResultNote.value = "";
-    modal.value = "ocrResult";
+    ocrResultBlocks.value = [];
+    canvasTextMode.value = "select";
     await runOcrOnCrop();
+    void nextTick(() => canvasTextLayerRef.value?.focusLayer());
   } catch (e) { toast("接收取字选区失败：" + e); }
 }
-function copyOcrResult() { copyText(ocrResultText(), "识别文字已复制到剪贴板"); }
-function applyOcrToCanvasText() {
-  const t = ocrResultText();
-  if (!t) { toast("没有可送入画布的文字"); return; }
-  if (!baseCanvas) { toast("画布为空，请先取字"); return; }
-  const st: TextStyle = { ...textStyle.value };
-  const before = clone(objects.value);
-  const m = measureText(t, st);
-  const obj: EditorObj = {
-    id: newObjId(), kind: "text", text: t, style: { ...st }, color: st.color, width: Number(lineWidth.value),
-    x: Math.max(8, Math.round((baseCanvas.width - m.w) / 2)), y: 16, w: m.w, h: m.h,
-  };
-  objects.value.push(obj);
-  selectedId.value = obj.id;
-  commitObjects(before);
-  addNote(`取字：${t.split("\n")[0].slice(0, 24)}`);
-  closeModal();
-  tool.value = "cursor"; toolName.value = "选择";
-  redraw();
-  toast("识别文字已作为文字对象送入画布（可拖动/改样式）");
-}
-async function saveOcrCropToHistory() {
-  const src = ocrResultSource.value;
-  if (!src || ocrResultSaving.value) return;
-  ocrResultSaving.value = true;
+async function pinCanvas() {
+  if (!hasShot.value || !baseCanvas) { toast("画布还没有图，先截屏或载入一张图再贴图"); return; }
+  toast("正在贴图置顶…");
   try {
-    const img = await loadImage(src.dataUrl);
-    const path = await completeShotFlow(img, "ocr", { engine: ocrResultEngine.value || "local", chars: ocrResultText().length });
-    if (path) toast("取字截图已保存并入库：" + path);
-  } catch (e) { toast("保存失败：" + e); }
-  finally { ocrResultSaving.value = false; }
+    await invoke("pin_image", { dataUrl: canvasDataUrl(), width: baseCanvas.width, height: baseCanvas.height });
+    toast("已贴图置顶（拖动移动，滚轮缩放，双击关闭）");
+  } catch (e) { toast("贴图失败：" + e); }
 }
-
-// ===== GIF 截图 =====
-const gifEnv = ref<GifEnv | null>(null);
-const gifEnvBusy = ref(false);
-const gifParams = ref<{ durationSec: number; fps: number; width: number; scope: "full" | "region"; presetId: string }>({
-  durationSec: 5, fps: 10, width: 720, scope: "full", presetId: "",
-});
-const gifBusy = ref(false);
-const gifResult = ref<GifResult | null>(null);
-const gifError = ref("");
-async function checkGifEnv() {
-  if (gifEnvBusy.value) return;
-  gifEnvBusy.value = true;
+async function pinClipboard() {
+  toast("正在贴图置顶…");
   try {
-    gifEnv.value = await invoke<GifEnv>("check_gif_env");
+    await invoke("pin_clipboard_image");
+    toast("剪贴板图片已贴图置顶");
+  } catch (e) { toast(String(e)); }
+}
+async function barcodeCanvas() {
+  if (!hasShot.value || !baseCanvas) { toast("画布还没有图，先截屏或载入一张图再识别码"); return; }
+  if (canvasToolBusy.value) return;
+  canvasToolBusy.value = true;
+  barcodeHits.value = []; barcodeError.value = "";
+  modal.value = "barcodeResult";
+  try {
+    barcodeHits.value = await invoke<{ text: string; format: string; isUrl: boolean }[]>(
+      "decode_barcode_image_base64", { dataUrl: canvasDataUrl() });
+    if (!barcodeHits.value.length) barcodeError.value = "没识别到二维码/条形码：换一张码更清楚、更完整的图试试";
   } catch (e) {
-    gifEnv.value = { ffmpegOk: false, ffmpegPath: "", message: "检测 ffmpeg 失败：" + e };
-  } finally { gifEnvBusy.value = false; }
+    barcodeError.value = "识别失败：" + e;
+  } finally { canvasToolBusy.value = false; }
 }
-function gifWidthOptions() { return [{ v: 0, label: "原始宽度" }, { v: 720, label: "720 px" }, { v: 540, label: "540 px" }, { v: 480, label: "480 px" }]; }
-async function startGifRecord() {
-  if (gifBusy.value) return;
-  const g = gifParams.value;
-  const dur = Math.max(1, Math.min(15, Math.round(Number(g.durationSec) || 5)));
-  const fps = Math.max(5, Math.min(20, Math.round(Number(g.fps) || 10)));
-  const width = g.width === 0 ? 0 : Math.max(160, Math.min(3840, Math.round(Number(g.width) || 720)));
-  if (g.width !== 0 && width !== g.width) { gifError.value = "GIF 宽度需为 0（原始）或 160–3840"; toast(gifError.value); return; }
-  let region: number[] | null = null;
-  if (g.scope === "region") {
-    const p = regionPresets.value.find((x) => x.id === g.presetId) || regionPresets.value[0];
-    if (!p) { gifError.value = "没有固定区域预设：请先到设置里添加，或改为全屏录制"; toast(gifError.value); return; }
-    if (p.monitor !== 0) { gifError.value = "GIF 固定区域目前仅支持主屏（显示器 0）的预设"; toast(gifError.value); return; }
-    region = [p.x1, p.y1, p.x2 - p.x1, p.y2 - p.y1];
+function openBarcodeUrl(url: string) {
+  void invoke("open_url", { url }).catch((e) => toast("打开链接失败：" + e));
+}
+// ===== 画布工具栏：文字提取（OCR）/ 文字翻译（作用于当前画布图，复用上面的识别逻辑与结果窗） =====
+const canvasToolBusy = ref(false);
+const trResultText = ref("");
+const trResultEngine = ref("");
+const trResultNote = ref("");
+const trTarget = ref("en");
+async function ocrCanvas() {
+  if (!hasShot.value || !baseCanvas) { toast("画布还没有图：先截屏或从历史库载入一张图，再点「文字提取」"); return; }
+  if (canvasToolBusy.value || ocrResultBusy.value) return;
+  canvasToolBusy.value = true;
+  try {
+    const flatCv = flattenCanvas(); ocrResultSource.value = { dataUrl: flatCv.toDataURL("image/png"), width: flatCv.width, height: flatCv.height };
+    ocrResultLines.value = [];
+    ocrResultEngine.value = "";
+    ocrResultNote.value = "";
+    ocrResultBlocks.value = [];
+    canvasTextMode.value = "select";
+    await runOcrOnCrop();
+    void nextTick(() => canvasTextLayerRef.value?.focusLayer());
+  } finally { canvasToolBusy.value = false; }
+}
+interface TrBatchItem { text: string; error: string }
+async function runTranslateText() {
+  const text = ocrResultText();
+  if (!text) { trResultNote.value = "没有可翻译的文字：先确认画布图里有文字，或点「识别文字」看看识别结果"; return; }
+  trResultText.value = "";
+  trResultEngine.value = "";
+  trResultNote.value = "";
+  try {
+    if (ocrResultBlocks.value.length) {
+      // 去重后一次合并调用：后端把多块并成一次请求并串行重试，防免费接口限流
+      const blocks = ocrResultBlocks.value;
+      const uniq = [...new Set(blocks.map((b) => b.text.trim()).filter(Boolean))];
+      const map = new Map<string, TrBatchItem>();
+      try {
+        const out = await invoke<TrBatchItem[]>("translate_texts",
+          { texts: uniq, to: trTarget.value || "zh", from: null });
+        uniq.forEach((t, i) => map.set(t, out[i] || { text: "", error: "翻译暂时不可用，稍后再试" }));
+      } catch (e) {
+        uniq.forEach((t) => map.set(t, { text: "", error: String(e) }));
+      }
+      let ok = 0;
+      let same = 0;
+      let firstError = "";
+      const out = blocks.map((b) => {
+        const src = b.text.trim();
+        const r = map.get(src);
+        const t = (r?.text || "").trim();
+        if (t && t !== src) { ok++; return t; }
+        if (t === src) { same++; return ""; }
+        if (r?.error && !firstError) firstError = r.error;
+        return "";
+      });
+      trResultBlocks.value = out;
+      trResultText.value = out.filter(Boolean).join("\n");
+      const failed = blocks.length - ok - same;
+      if (ok && !failed) setProbe(probeTr, "ok");
+      else if (ok && failed) setProbe(probeTr, "bad", `翻译有 ${failed} 块没译出来，接口限流或网络问题，稍后再试`);
+      else if (!ok && failed) setProbe(probeTr, "bad", "翻译接口限流或网络不通，稍后再试");
+      if (firstError && isTencentPermError(firstError)) { permAlert.value = { ...permAlert.value, tmt: true }; setProbe(probeTr, "bad", tencentPermProblem("tmt")); }
+      if (!ok) {
+        trResultNote.value = firstError
+          ? (isTencentPermError(firstError) ? tencentPermProblem("tmt") + "（设置→识别与翻译）" : friendlyModelError("翻译失败：", firstError, "translate"))
+          : "译文与原文相同，无需翻译（或换个目标语言）";
+      } else if (failed > 0) {
+        trResultNote.value = `有 ${failed} 块没译出来（${firstError || "接口无返回"}），其余已贴图上`;
+        toast(trResultNote.value);
+      }
+    } else {
+      // 无坐标引擎：整段翻译后复制（没法贴图上）
+      trResultBlocks.value = [];
+      const r = await invoke<{ text: string; engine: string; to: string; note?: string }>(
+        "translate_text", { text, to: trTarget.value || "en", from: null });
+      trResultText.value = r.text || "";
+      trResultEngine.value = r.engine || "";
+      trResultNote.value = r.note || "";
+      if (trResultText.value.trim()) {
+        copyText(trResultText.value, "该识别引擎不返回文字位置，译文已复制到剪贴板");
+      }
+    }
+    if (!trResultText.value && !trResultNote.value) trResultNote.value = "翻译结果为空，可换个目标语言重试";
+  } catch (e) {
+    if (isTencentPermError(e)) { permAlert.value = { ...permAlert.value, tmt: true }; setProbe(probeTr, "bad", tencentPermProblem("tmt")); }
+    else setProbe(probeTr, "bad", "翻译接口限流或网络不通，稍后再试");
+    trResultNote.value = isTencentPermError(e) ? tencentPermProblem("tmt") + "（设置→识别与翻译）" : friendlyModelError("翻译失败：", e, "translate");
+    toast(trResultNote.value);
   }
-  gifBusy.value = true; gifResult.value = null; gifError.value = "";
-  try {
-    await getCurrentWindow().hide().catch(() => { /* ignore */ });
-    await invoke("hide_tray").catch(() => { /* ignore */ });
-    await new Promise((r) => setTimeout(r, 200));
-    const res = await invoke<GifResult>("start_gif_recording", {
-      params: { durationSec: dur, fps, width, region },
-    });
-    gifResult.value = res;
-    await showMainWindow();
-    toast(`GIF 录制完成：${res.width}×${res.height} · ${(res.bytes / 1024).toFixed(1)} KB · ${res.fps}fps ${res.durationSec}s`);
-  } catch (e) {
-    gifError.value = String(e);
-    toast("GIF 录制失败：" + e);
-    await showMainWindow();
-  } finally { gifBusy.value = false; }
 }
-async function saveGifToHistory() {
-  const r = gifResult.value;
-  if (!r) return;
+async function translateCanvas() {
+  if (!hasShot.value || !baseCanvas) { toast("画布还没有图：先截屏或从历史库载入一张图，再点「文字翻译」"); return; }
+  if (canvasToolBusy.value || ocrResultBusy.value) return;
+  canvasToolBusy.value = true;
+  trResultText.value = "";
+  trResultEngine.value = "";
+  trResultNote.value = "";
+  trResultBlocks.value = [];
   try {
-    await invoke("save_asset", {
-      path: r.path, thumb: r.path, width: r.width, height: r.height,
-      source: "gif", meta: JSON.stringify({ fps: r.fps, durationSec: r.durationSec, bytes: r.bytes }),
-    });
-    await invoke("add_batch_item", { path: r.path, width: r.width, height: r.height, kind: "image" }).catch(() => { /* ignore */ });
-    await loadHistory();
-    toast("GIF 已入库并加入批次托盘");
-  } catch (e) { toast("GIF 入库失败：" + e); }
+    // 先对当前画布图做 OCR，再逐块翻译，译文贴在原文正下方对照（不盖原文），不弹窗
+    const flatCv = flattenCanvas(); ocrResultSource.value = { dataUrl: flatCv.toDataURL("image/png"), width: flatCv.width, height: flatCv.height };
+    ocrResultLines.value = [];
+    ocrResultEngine.value = "";
+    ocrResultNote.value = "";
+    ocrResultBlocks.value = [];
+    canvasTextMode.value = "translate";
+    await runOcrOnCrop(true);
+    if (!ocrResultText()) { toast("未识别到文字，无法翻译：可换一张图，或到设置里切换识别引擎"); closeCanvasText(); return; }
+    // 无坐标走整段翻译复制兜底（runTranslateText 内处理），不直接放弃
+    const src = ocrResultText();
+    const cjk = (src.match(/[\u4e00-\u9fff]/g) || []).length;
+    // 外文默认译成中文贴图上；原文以中文为主时按设置里的目标语言
+    trTarget.value = cjk / Math.max(1, src.length) > 0.5
+      ? (appSettings.value?.translate.target || "en")
+      : "zh";
+    await runTranslateText();
+    if (!ocrResultBlocks.value.length) { closeCanvasText(); return; }
+    if (!trResultBlocks.value.some(Boolean)) { toast(trResultNote.value || "没能翻译出文字，图上不贴译文"); closeCanvasText(); return; }
+    void nextTick(() => canvasTextLayerRef.value?.focusLayer());
+  } finally { canvasToolBusy.value = false; }
 }
-
 // ===== 界面辅助（贴纸选择 / 颜色输入 / 长图快捷） =====
 const SET_TABS: { id: SetTab; name: string }[] = [
   { id: "general", name: "常规" },
   { id: "capture", name: "截屏" },
   { id: "annot", name: "标注与贴纸" },
-  { id: "ocr", name: "OCR 与翻译" },
-  { id: "voice", name: "转写" },
+  { id: "ocr", name: "识别与翻译" },
+  { id: "voice", name: "文字转写" },
   { id: "region", name: "固定区域" },
-  { id: "gif", name: "GIF" },
+  { id: "ailink", name: "AI 链接包" },
+  { id: "log", name: "日志" },
 ];
 function onPickSticker(s: StickerChoice) { currentSticker.value = s; }
 const selectedIsText = computed(() => !!selectedId.value && objects.value.some((o) => o.id === selectedId.value && o.kind === "text"));
+const selectedObj = computed(() => objects.value.find((o) => o.id === selectedId.value) || null);
+/** 选中标注旁的「× 删除」按钮位置：贴在选中框右上角外侧，随画布缩放走，钳在画布内不被裁掉 */
+const selDeleteStyle = computed(() => {
+  const o = selectedObj.value;
+  if (!o) return {};
+  const b = bboxOf(o);
+  const sc = shotScale.value || 1;
+  const dispW = (shotNW.value || 0) * sc, dispH = (shotNH.value || 0) * sc;
+  const left = Math.max(4, Math.min((b.x - viewMinX + b.w) * sc + 8, Math.max(4, dispW - 72)));
+  const top = Math.max(4, Math.min((b.y - viewMinY) * sc - 14, Math.max(4, dispH - 34)));
+  return { left: left + "px", top: top + "px" };
+});
 function hexColor(c: string): string {
   if (/^#[0-9a-fA-F]{6}$/.test(c)) return c;
   if (/^#[0-9a-fA-F]{3}$/.test(c)) return "#" + c[1] + c[1] + c[2] + c[2] + c[3] + c[3];
@@ -2360,15 +4395,120 @@ function setShadowColor(e: Event) { textStyle.value.shadowColor = (e.target as H
 // ===== 设置中心 =====
 const appPaths = ref<AppPaths | null>(null);
 const autostartOn = ref(false);
-type SetTab = "general" | "capture" | "annot" | "ocr" | "voice" | "region" | "gif";
+type SetTab = "general" | "capture" | "annot" | "ocr" | "voice" | "region" | "ailink" | "log";
+// 版本与构建时间：构建时间由 vite.config.ts 在构建时注入，分清新旧版
+const APP_VERSION = "0.6.1";
+const BUILD_TIME = (import.meta.env.VITE_BUILD_TIME as string | undefined) || "未知";
 const setTab = ref<SetTab>("general");
+// 运行日志：后端落盘（图片目录 logs），这里查看/复制/打开文件夹/清空；不记密钥
+const appLogText = ref("");
+const appLogBusy = ref(false);
+async function loadAppLog() {
+  appLogBusy.value = true;
+  try { appLogText.value = await invoke<string>("read_app_log"); }
+  catch (e) { appLogText.value = "读取日志失败：" + e; }
+  finally { appLogBusy.value = false; }
+}
+async function copyAppLog() {
+  if (!appLogText.value) { toast("还没有日志"); return; }
+  try { await navigator.clipboard.writeText(appLogText.value); toast("日志已复制，可粘贴发给排查的人"); }
+  catch (e) { toast("复制失败：" + e); }
+}
+async function openAppLogDir() {
+  try { toast(await invoke<string>("open_app_log_dir")); }
+  catch (e) { toast("打开日志文件夹失败：" + e); }
+}
+async function clearAppLog() {
+  if (!(await askConfirm("清空运行日志？"))) return;
+  try { toast(await invoke<string>("clear_app_log")); await loadAppLog(); }
+  catch (e) { toast("清空日志失败：" + e); }
+}
+// 外观主题：浅色/深色/跟随系统（存 localStorage，切换即时生效并同步其它窗口，见 theme.ts）
+const themeMode = ref<ThemeMode>(getThemeMode());
+function pickThemeMode(m: ThemeMode) { themeMode.value = m; setThemeMode(m); }
+// ===== 设置搜索：关键词 → 页签 + 高亮行（简单映射 + 行文本匹配）=====
+const setSearch = ref("");
+interface SetSearchEntry { tab: SetTab; title: string; keys: string; match: string; prep?: () => void }
+const SET_SEARCH_INDEX: SetSearchEntry[] = [
+  { tab: "general", title: "外观主题（浅色 / 深色 / 跟随系统）", keys: "主题 外观 深色 浅色 夜间 黑暗 dark light 跟随系统 护眼", match: "外观主题" },
+  { tab: "general", title: "快捷键 / 全局热键", keys: "快捷键 热键 hotkey 框选键 录屏键 长截图键 贴图键", match: "全局热键" },
+  { tab: "general", title: "保存目录 / 导出目录", keys: "保存目录 目录 文件夹 路径 导出 历史库目录 录音目录 贴纸目录", match: "保存目录" },
+  { tab: "general", title: "开机自动启动", keys: "开机 自启 启动", match: "开机自动启动" },
+  { tab: "capture", title: "延时秒数", keys: "延时 秒数 倒计时", match: "延时秒数" },
+  { tab: "capture", title: "抓屏显示器", keys: "显示器 屏幕 主屏 抓屏", match: "抓屏显示器" },
+  { tab: "capture", title: "截图写入历史库", keys: "历史库 保存历史 入库 小窗", match: "截图写入历史库" },
+  { tab: "capture", title: "白闪 / 暗化", keys: "白闪 闪光 暗化 遮罩", match: "暗化" },
+  { tab: "annot", title: "贴纸大小 / 质量", keys: "贴纸 大小 缩放 质量", match: "贴纸" },
+  { tab: "annot", title: "文字样式（字号/描边/阴影/颜色）", keys: "文字 字号 描边 阴影 颜色 样式", match: "默认文字样式" },
+  { tab: "voice", title: "腾讯云密钥 SecretId/SecretKey", keys: "密钥 secret secretid secretkey 腾讯云 asr 转写密钥 文字转写", match: "SecretId", prep: () => { asrEngine.value = "cloud"; } },
+  { tab: "ocr", title: "识别引擎（识别本图/框选取字）", keys: "ocr 识别文字 取字 腾讯云 本机识别 识别本图 框选取字", match: "识别引擎" },
+  { tab: "ocr", title: "翻译引擎 / 目标语言", keys: "翻译 语言 英文 中文 日语 韩语", match: "翻译引擎" },
+  { tab: "ocr", title: "识别/翻译接口与 Key", keys: "ocr 密钥 key apikey 接口 模型 base_url openai 通用接口", match: "识别引擎" },
+  { tab: "voice", title: "文字转写引擎 / whisper 路径", keys: "转写 文字转写 录音 whisper 模型路径 引擎 语音", match: "文字转写引擎" },
+  { tab: "region", title: "固定区域预设", keys: "固定区域 预设 区域录屏 画区域", match: "固定区域" },
+  { tab: "ailink", title: "对象存储 COS / 存储桶", keys: "存储 cos 桶 bucket 对象存储 ai链接 链接包 域名 过期 生命周期 endpoint region", match: "存储桶" },
+  { tab: "ailink", title: "存储密钥 AccessKey/SecretKey", keys: "密钥 accesskey secretkey 存储密钥", match: "AccessKey" },
+  { tab: "log", title: "日志 / 出问题查看", keys: "日志 log bug 报错 错误 记录 问题 排查", match: "运行日志" },
+];
+const setSearchMatches = computed<SetSearchEntry[]>(() => {
+  const q = setSearch.value.trim().toLowerCase();
+  if (!q) return [];
+  return SET_SEARCH_INDEX.filter((e) =>
+    e.title.toLowerCase().includes(q) || e.keys.toLowerCase().includes(q) ||
+    SET_TABS.find((t) => t.id === e.tab)?.name.toLowerCase().includes(q));
+});
+function setTabName(id: SetTab) { return SET_TABS.find((t) => t.id === id)?.name || id; }
+function clearSetSearchHl() {
+  document.querySelectorAll(".set-modal .set-hl").forEach((el) => el.classList.remove("set-hl"));
+}
+async function highlightSetRows(entry: SetSearchEntry) {
+  await nextTick();
+  window.setTimeout(() => {
+    clearSetSearchHl();
+    const body = document.querySelector(".set-modal .modal-b");
+    if (!body) return;
+    const rows = Array.from(body.querySelectorAll(".field,.switch-row,.hk-row,.field-label,.seg,.rp-card,.path-row,.row-btns,.field-note"));
+    const q = setSearch.value.trim().toLowerCase();
+    let hits = rows.filter((el) => (el.textContent || "").toLowerCase().includes(q));
+    if (!hits.length) hits = rows.filter((el) => (el.textContent || "").includes(entry.match));
+    // 只高亮最具体的行：去掉包含其它命中行的外层容器，避免整页发光
+    hits = hits.filter((el) => !hits.some((o) => o !== el && el.contains(o)));
+    hits.slice(0, 8).forEach((el) => el.classList.add("set-hl"));
+    hits[0]?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, 60);
+}
+function jumpSetSearch(entry: SetSearchEntry) {
+  setTab.value = entry.tab;
+  entry.prep?.();
+  void highlightSetRows(entry);
+}
+function onSetSearchInput() {
+  if (!setSearch.value.trim()) { clearSetSearchHl(); return; }
+  const first = setSearchMatches.value[0];
+  if (first) jumpSetSearch(first);
+  else clearSetSearchHl();
+}
+function clearSetSearch() { setSearch.value = ""; clearSetSearchHl(); }
 const actionHotkeys = ref<ActionHotkeyInfo[]>([]);
 const hotkeyTarget = ref("overlay");
-async function showTrayPanel() {
+const hotkeyHighlight = ref("");
+// 预览小窗开关：状态以后端真实可见性为准（tray-visibility 事件同步，含托盘菜单/小窗×关闭）
+const trayVisible = ref(false);
+async function refreshTrayVisible() {
+  try { trayVisible.value = await invoke<boolean>("tray_visible"); } catch { /* ignore */ }
+}
+async function toggleTrayPanel() {
   try {
-    const msg = await invoke<string>("show_tray");
-    toast(msg);
-  } catch (e) { toast("打开托盘失败：" + e); }
+    if (trayVisible.value) {
+      await invoke("close_tray");
+      trayVisible.value = false;
+      toast("预览小窗已关闭（素材保留，再点这里打开）");
+    } else {
+      const msg = await invoke<string>("show_tray", { expand: true });
+      trayVisible.value = true;
+      toast(msg);
+    }
+  } catch (e) { toast("预览小窗切换失败：" + e); void refreshTrayVisible(); }
 }
 async function loadHotkeyInfo() {
   try {
@@ -2380,20 +4520,55 @@ async function loadHotkeyInfo() {
 async function loadSettings() {
   try {
     const s = await invoke<AppSettings>("get_settings");
+    if (s.shortcuts && s.shortcuts.recordMark == null) s.shortcuts.recordMark = "Alt+M";
+    // 整屏/录屏/长截图旧配置没有这三个键：默认空 = 未设置，不预置虚幻快捷键
+    if (s.shortcuts) {
+      if (s.shortcuts.fullShot == null) s.shortcuts.fullShot = "";
+      if (s.shortcuts.recordToggle == null) s.shortcuts.recordToggle = "";
+      if (s.shortcuts.longShot == null) s.shortcuts.longShot = "";
+      if (s.shortcuts.pinClipboard == null) s.shortcuts.pinClipboard = "F3";
+    }
+    // 截完自动复制：旧配置没有这个字段时默认开
+    if (s.capture && s.capture.autoCopy == null) s.capture.autoCopy = true;
+    // 防截屏保护：旧配置没有这个字段时默认开
+    if (s.capture && s.capture.contentProtection == null) s.capture.contentProtection = true;
+    if (!s.storage) s.storage = { endpoint: "", region: "", bucket: "", accessKey: "", secretKey: "", publicBaseUrl: "", expireDays: 7 };
+    // 引擎值兜底：旧配置/异常值时保证必有一个按钮是选中态，不出现三个都不亮
+    if (!s.ocr) s.ocr = { engine: "win", lang: "zh-Hans" };
+    if (!["win", "cloud", "auto", "openai"].includes(s.ocr.engine)) s.ocr.engine = "win";
+    if (!s.translate) s.translate = { engine: "mymemory", target: "en" };
+    if (!["tencent", "mymemory", "openai"].includes(s.translate.engine)) s.translate.engine = "mymemory";
+    for (const k of ["ocrOpenai", "translateOpenai", "asrOpenai"] as const) {
+      if (!s[k]) s[k] = { baseUrl: "", apiKey: "", model: "" };
+    }
     appSettings.value = s;
     if (s.textStyle) textStyle.value = { ...DEFAULT_TEXT_STYLE, ...s.textStyle };
-    if (s.gif) gifParams.value = { ...gifParams.value, durationSec: s.gif.durationSec, fps: s.gif.fps, width: s.gif.width };
-    if (s.regionPresets && s.regionPresets.length && !gifParams.value.presetId) gifParams.value.presetId = s.regionPresets[0].id;
   } catch (e) { toast("读取设置失败：" + e); }
 }
+let lastHotkeyWarn = "";
 async function refreshActionStatus() {
   try { actionHotkeys.value = await invoke<ActionHotkeyInfo[]>("get_action_hotkeys"); } catch { /* ignore */ }
   await loadHotkeyInfo();
+  const bad = actionHotkeys.value.filter((a) => a.hotkey && !a.registered);
+  const warn = bad.map((a) => `${actionHotkeyLabel(a.action)} ${a.hotkey}`).join("、");
+  if (warn && warn !== lastHotkeyWarn) {
+    toast(`全局热键未注册（可能被其他程序占用）：${warn}。请在设置→常规→全局热键里改绑`);
+  }
+  lastHotkeyWarn = warn;
+}
+function actionHotkeyBad(action: string): boolean {
+  const a = actionHotkeyInfo(action);
+  return !!a && !!a.hotkey && !a.registered;
 }
 function actionHotkeyLabel(action: string): string {
   if (action === "overlay") return "框选截屏";
   if (action === "delayShot") return "延时截图";
-  if (action === "directOcr") return "直接取字";
+  if (action === "directOcr") return "框选取字";
+  if (action === "recordMark") return "打标记";
+  if (action === "fullShot") return "截取整屏";
+  if (action === "recordToggle") return "开始/停止录屏";
+  if (action === "longShot") return "长截图";
+  if (action === "pinClipboard") return "贴图置顶";
   if (action.startsWith("region:")) {
     const p = regionPresets.value.find((x) => x.id === action.slice("region:".length));
     return "固定区域·" + (p?.name || action);
@@ -2403,19 +4578,28 @@ function actionHotkeyLabel(action: string): string {
 function actionHotkeyInfo(action: string): ActionHotkeyInfo | null {
   return actionHotkeys.value.find((x) => x.action === action) || null;
 }
+function actionHotkeyBound(action: string): boolean {
+  const t = actionHotkeyText(action);
+  return !!t && t !== "未设置";
+}
 function actionHotkeyText(action: string): string {
   const a = actionHotkeyInfo(action);
   if (a) return a.hotkey || "未设置";
   if (action === "overlay") return hotkeyInfo.value.hotkey || "Alt+A";
   if (action === "delayShot") return appSettings.value?.shortcuts.delayShot || "未设置";
   if (action === "directOcr") return appSettings.value?.shortcuts.directOcr || "未设置";
+  if (action === "recordMark") return appSettings.value?.shortcuts.recordMark || "未设置";
+  if (action === "fullShot") return appSettings.value?.shortcuts.fullShot || "未设置";
+  if (action === "recordToggle") return appSettings.value?.shortcuts.recordToggle || "未设置";
+  if (action === "longShot") return appSettings.value?.shortcuts.longShot || "未设置";
+  if (action === "pinClipboard") return appSettings.value?.shortcuts.pinClipboard || "未设置";
   if (action.startsWith("region:")) return regionPresets.value.find((x) => x.id === action.slice("region:".length))?.hotkey || "未设置";
   return "未设置";
 }
 function startHotkeyRecord(action = "overlay") {
   hotkeyTarget.value = action;
   hotkeyRecording.value = true;
-  toast(`请为「${actionHotkeyLabel(action)}」按下新组合键（需带 Ctrl/Alt/Shift/Win，Esc 取消）`);
+  toast(`请为「${actionHotkeyLabel(action)}」按下新键（F1–F12 可单按，其余需带 Ctrl/Alt/Shift/Win，Esc 取消）`);
 }
 async function applyHotkey(combo: string) {
   const action = hotkeyTarget.value || "overlay";
@@ -2438,15 +4622,107 @@ async function applyHotkey(combo: string) {
     await loadSettings();
   }
 }
+async function clearActionHotkey(action: string) {
+  try {
+    actionHotkeys.value = await invoke<ActionHotkeyInfo[]>("set_action_hotkey", { action, hotkey: "" });
+    await loadSettings();
+    await loadHotkeyInfo();
+    toast(`已清除「${actionHotkeyLabel(action)}」热键`);
+  } catch (e) { toast(String(e)); }
+}
+// 一键设置：自动分配不冲突的默认组合键并真实注册；被其它程序占用就自动换下一个候选，
+// 全部失败明确提示改用「修改」自己按。候选避开已有 Alt+A/D/Q/M 与系统常用键。
+const HOTKEY_CANDIDATES: Record<string, string[]> = {
+  overlay: ["Alt+A", "Ctrl+Alt+A", "Alt+Shift+A"],
+  fullShot: ["Alt+S", "Ctrl+Alt+S", "Alt+Shift+S"],
+  delayShot: ["Alt+D", "Ctrl+Alt+D", "Alt+Shift+D"],
+  directOcr: ["Alt+Q", "Ctrl+Alt+Q", "Alt+Shift+Q"],
+  recordToggle: ["Alt+R", "Ctrl+Alt+R", "Alt+Shift+R"],
+  recordMark: ["Alt+M", "Ctrl+Alt+M", "Alt+Shift+M"],
+  longShot: ["Alt+L", "Ctrl+Alt+L", "Alt+Shift+L"],
+  pinClipboard: ["F3", "Ctrl+Alt+P", "Alt+P"],
+};
+function hotkeyCandidates(action: string): string[] {
+  if (action.startsWith("region:")) {
+    const nums = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
+    return [...nums.map((n) => "Ctrl+Alt+" + n), ...nums.map((n) => "Alt+" + n), ...nums.map((n) => "Ctrl+Shift+" + n)];
+  }
+  return HOTKEY_CANDIDATES[action] || [];
+}
+const oneClickBusy = ref("");
+async function oneClickHotkey(action: string) {
+  if (oneClickBusy.value) return;
+  oneClickBusy.value = action;
+  try {
+    if (action.startsWith("region:")) {
+      const ok = await saveAppSettings(true);
+      if (!ok) return;
+    }
+    const current = actionHotkeyText(action);
+    const used = new Set<string>();
+    for (const a of actionHotkeys.value) if (a.hotkey && a.action !== action) used.add(a.hotkey.toLowerCase());
+    const sc = appSettings.value?.shortcuts;
+    if (sc) for (const v of Object.values(sc)) if (v) used.add(String(v).toLowerCase());
+    for (const p of regionPresets.value) if (p.hotkey && "region:" + p.id !== action) used.add(p.hotkey.toLowerCase());
+    const tried: string[] = [];
+    for (const cand of hotkeyCandidates(action)) {
+      if (cand.toLowerCase() === current.toLowerCase()) continue; // 当前键已被占用，换一个
+      if (used.has(cand.toLowerCase())) continue; // 与本工具其它动作冲突，跳过
+      tried.push(cand);
+      try {
+        const list = await invoke<ActionHotkeyInfo[]>("set_action_hotkey", { action, hotkey: cand });
+        const a = list.find((x) => x.action === action);
+        if (a && a.registered) {
+          actionHotkeys.value = list;
+          await loadSettings();
+          await loadHotkeyInfo();
+          toast(`已一键设置：${actionHotkeyLabel(action)} = ${a.hotkey}（已真实注册，现在就能按）`);
+          return;
+        }
+      } catch { /* 被占用已回滚，试下一个候选 */ }
+    }
+    await refreshActionStatus();
+    await loadSettings();
+    toast(`一键设置失败：候选键 ${tried.join("、") || "无"} 都被占用或冲突，请点「修改」自己按一个组合键`);
+  } finally { oneClickBusy.value = ""; }
+}
+/** 点引擎按钮后，下方对应配置面板滚动到眼前并高亮一圈，让人一眼看出下方内容已跟着切换 */
+function revealEnginePanel(id: string) {
+  void nextTick(() => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    el.classList.add("set-hl");
+    window.setTimeout(() => el.classList.remove("set-hl"), 1800);
+  });
+}
+/** 选 OCR/翻译引擎：换新对象赋值保证选中态立即刷新，下方切到对应引擎面板并滚动高亮（保存后才写 config 生效） */
+function pickOcrEngine(v: string) {
+  if (!appSettings.value) return;
+  appSettings.value = { ...appSettings.value, ocr: { ...appSettings.value.ocr, engine: v } };
+  revealEnginePanel("set-engine-ocr-" + v);
+  toast(`已选识别引擎：${v === "cloud" ? "腾讯云识别" : v === "auto" ? "自动（云端优先）" : v === "openai" ? "通用接口（OpenAI 兼容）" : "本机识别"}，下方已切到它的配置，点右下角「保存并生效」后生效`);
+}
+function pickTranslateEngine(v: string) {
+  if (!appSettings.value) return;
+  appSettings.value = { ...appSettings.value, translate: { ...appSettings.value.translate, engine: v } };
+  revealEnginePanel("set-engine-tr-" + v);
+  toast(`已选翻译引擎：${v === "mymemory" ? "免费翻译（MyMemory）" : v === "openai" ? "通用接口（OpenAI 兼容）" : "腾讯云 TMT（已停售）"}，下方已切到它的配置，点右下角「保存并生效」后生效`);
+}
 async function saveAppSettings(silent = false): Promise<boolean> {
   if (!appSettings.value) return false;
+  correctEndpointIfLogin();
+  // AI 链接包配置强校验：填错拦截保存并精确提示，避免生成 AI 打不开的假链接
+  const sp = storageProblem();
+  if (sp) { toast("AI 链接包配置有误，未保存：" + sp); return false; }
+  if (appSettings.value.storage?.publicBaseUrl.trim()) toast("提醒：公开访问域名非空，请确认已绑定 COS 且桶公有读，点「测试连接」会匿名实测");
   const patch = { ...appSettings.value, textStyle: { ...textStyle.value } };
   try {
     const s = await invoke<AppSettings>("set_settings", { patch });
     appSettings.value = s;
     textStyle.value = { ...DEFAULT_TEXT_STYLE, ...s.textStyle };
-    gifParams.value = { ...gifParams.value, durationSec: s.gif.durationSec, fps: s.gif.fps, width: s.gif.width };
     await refreshActionStatus();
+    runStartupProbes(true);
     if (!silent) toast("设置已保存并生效");
     return true;
   } catch (e) {
@@ -2454,6 +4730,69 @@ async function saveAppSettings(silent = false): Promise<boolean> {
     await loadSettings();
     return false;
   }
+}
+// ===== 固定区域鼠标画：覆盖层 preset 模式回填坐标 =====
+let presetDrawId = "";
+let presetFromTray = false; // 微调来自小窗：完成后恢复小窗展开
+let presetDrawIsNew = false;
+let presetAdjust = false;
+// 固定区域右键菜单（主窗下拉/设置卡片共用）：微调 / 删除
+const presetMenu = ref<{ x: number; y: number; preset: RegionPreset } | null>(null);
+function openPresetMenu(e: MouseEvent, preset: RegionPreset) {
+  e.preventDefault(); e.stopPropagation();
+  hideRegionPreview();
+  presetMenu.value = { x: Math.min(e.clientX, window.innerWidth - 170), y: Math.min(e.clientY, window.innerHeight - 110), preset };
+}
+async function presetMenuAdjust() {
+  const m = presetMenu.value; presetMenu.value = null;
+  if (m) await drawPreset(m.preset, true);
+}
+async function presetMenuDelete() {
+  const m = presetMenu.value; presetMenu.value = null;
+  if (!m || !appSettings.value) return;
+  if (!(await askConfirm(`删除固定区域「${m.preset.name || "未命名"}」？`))) return;
+  appSettings.value.regionPresets = appSettings.value.regionPresets.filter((x) => x.id !== m.preset.id);
+  const ok = await saveAppSettings(true);
+  toast(ok ? `已删除固定区域「${m.preset.name}」` : "删除后保存失败，请到设置里保存");
+}
+async function drawPreset(p?: RegionPreset, adjust = false) {
+  if (!appSettings.value || regionBusy.value) return;
+  let target = p;
+  presetDrawIsNew = false;
+  if (!target) {
+    newPreset();
+    target = appSettings.value.regionPresets[appSettings.value.regionPresets.length - 1];
+    presetDrawIsNew = true;
+  }
+  if (!target) return;
+  presetDrawId = target.id;
+  presetAdjust = adjust && !!p;
+  regionBusy.value = true;
+  try {
+    await getCurrentWindow().hide().catch(() => { /* ignore */ });
+    await invoke("hide_tray").catch(() => { /* ignore */ });
+    await new Promise((r) => setTimeout(r, 180));
+    await invoke("open_overlay", { mode: "preset" });
+    if (presetAdjust) {
+      // 微调：把原区域框传给覆盖层，直接在画面上显示拖边调整
+      await tauriEmit("overlay-preset-adjust", {
+        x: target.x1, y: target.y1,
+        w: Math.max(16, target.x2 - target.x1), h: Math.max(16, target.y2 - target.y1),
+        name: target.name || "固定区域",
+      }).catch(() => { /* ignore */ });
+    }
+  } catch (e) {
+    toast("打开画区域失败：" + e);
+    presetDrawId = ""; presetAdjust = false;
+    await showMainWindow();
+    modal.value = "set"; setTab.value = "region";
+  } finally { regionBusy.value = false; }
+}
+function backToRegionSettings(msg: string) {
+  // 回设置页但不重载配置，避免冲掉未保存的预设编辑/刚回填的坐标
+  modal.value = "set";
+  setTab.value = "region";
+  toast(msg);
 }
 function newPreset() {
   if (!appSettings.value) return;
@@ -2468,10 +4807,10 @@ function newPreset() {
   });
   toast("已添加固定区域预设（可改名称/坐标/热键，保存后生效）");
 }
-function removePreset(i: number) {
+async function removePreset(i: number) {
   if (!appSettings.value) return;
   const p = appSettings.value.regionPresets[i];
-  if (!window.confirm(`删除固定区域「${p.name || "未命名"}」？`)) return;
+  if (!(await askConfirm(`删除固定区域「${p.name || "未命名"}」？`))) return;
   appSettings.value.regionPresets.splice(i, 1);
   toast("已移除预设（保存设置后生效）");
 }
@@ -2492,21 +4831,46 @@ async function testPreset(p: RegionPreset) {
   const saved = regionPresets.value.find((x) => x.id === p.id) || p;
   await grabRegionPreset(saved);
 }
-function openSettings() {
+/** 工作台点快捷键小字 /「设快捷键」直达：打开设置→常规→全局热键，并定位高亮对应行 */
+async function openHotkeySettings(action = "") {
+  openSettings("general");
+  hotkeyHighlight.value = action;
+  await nextTick();
+  window.setTimeout(() => {
+    const el = action ? document.getElementById("hk-row-" + action) : null;
+    if (el) el.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, 80);
+  window.setTimeout(() => { if (hotkeyHighlight.value === action) hotkeyHighlight.value = ""; }, 3000);
+}
+function openSettings(tab: SetTab = "general") {
+  clearSetSearch();
   modal.value = "set";
-  setTab.value = "general";
+  setTab.value = tab;
   void loadSettings();
   void refreshActionStatus();
   void loadAsrConfig();
   invoke<boolean>("get_autostart").then((v) => (autostartOn.value = v)).catch(() => { /* ignore */ });
   checkWhisper(true);
-  void checkGifEnv();
 }
 async function saveSettings() {
   saveWhisperPaths();
   void saveAsrConfig();
   const ok = await saveAppSettings(true);
   if (ok) { toast("设置已保存并生效"); closeModal(); }
+}
+// 防截屏保护开关：点一下立刻生效（不用点保存），后端先套到现有贴图/悬浮条再存；
+// 失败则开关拨回原样并弹人话，显示与实际一致
+async function toggleContentProtection() {
+  if (!appSettings.value) return;
+  const want = !appSettings.value.capture.contentProtection;
+  try {
+    const got = await invoke<boolean>("set_content_protection", { enabled: want });
+    appSettings.value.capture.contentProtection = got;
+    toast(got ? "防截屏保护已打开：贴图和悬浮条截不进画面（远程桌面会看不见）" : "防截屏保护已关闭：远程桌面能看见贴图和悬浮条了（会被截进画面）");
+  } catch (err) {
+    toast(String(err));
+    await loadSettings();
+  }
 }
 async function setAutostart(want: boolean) {
   try {
@@ -2545,6 +4909,27 @@ function onKeydown(e: KeyboardEvent) {
     if (e.key === "Escape") closeModal();
     return;
   }
+  if (longBusy.value && (e.key === " " || e.code === "Space")) {
+    e.preventDefault();
+    if (longPaused.value) resumeLongCapture(); else pauseLongCapture();
+    return;
+  }
+  if (longBusy.value && e.key === "Escape") {
+    e.preventDefault();
+    cancelLongCapture();
+    return;
+  }
+  if (canvasTextMode.value && mode.value === "shot") {
+    if (e.key === "Escape") { e.preventDefault(); closeCanvasText(); return; }
+    const kk = e.key.toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && canvasTextMode.value === "select" && kk === "a") {
+      e.preventDefault(); canvasTextLayerRef.value?.selectAll(); return;
+    }
+    if ((e.ctrlKey || e.metaKey) && canvasTextMode.value === "select" && kk === "c") {
+      e.preventDefault(); void canvasTextLayerRef.value?.copySelected(); return;
+    }
+  }
+  if (collageOpen.value && e.key === "Escape") { closeCollage(); return; }
   if (delayOpen.value && e.key === "Escape") { delayOpen.value = false; return; }
   if (modal.value) {
     if (e.key === "Escape") closeModal();
@@ -2555,7 +4940,7 @@ function onKeydown(e: KeyboardEvent) {
       if (e.key === "Escape") { e.preventDefault(); cancelLongCrop(); }
       return;
     }
-    const vertical = longDir.value === "vertical";
+    const vertical = (longSeamInfo.value?.axis || longDir.value) === "vertical";
     if ((vertical && e.key === "ArrowUp") || (!vertical && e.key === "ArrowLeft")) { e.preventDefault(); nudgeSeam(e.shiftKey ? 10 : 1); return; }
     if ((vertical && e.key === "ArrowDown") || (!vertical && e.key === "ArrowRight")) { e.preventDefault(); nudgeSeam(e.shiftKey ? -10 : -1); return; }
     if (e.key === "[") { e.preventDefault(); selectSeam(-1); return; }
@@ -2571,9 +4956,11 @@ function onKeydown(e: KeyboardEvent) {
     if (e.key === "0") { e.preventDefault(); shotZoomFit(); return; }
     if (e.key === "1") { e.preventDefault(); shotZoomSet(1); return; }
   }
-  // 主画布：选中对象后 Delete 删除 / 方向键微移（Shift 10px）
-  if (mode.value === "shot" && hasShot.value && selectedId.value && tool.value === "cursor") {
+  // 主画布：选择工具点中标注后 Delete 删除（删除标志也只在选择工具下出现）/ 方向键微移（Shift 10px）
+  if (mode.value === "shot" && hasShot.value && selectedId.value) {
     if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); deleteSelectedObj(); return; }
+    if (tool.value !== "cursor") { /* 非选择工具只认 Delete，方向键不抢 */ }
+    else {
     const step = e.shiftKey ? 10 : 1;
     let dx = 0, dy = 0;
     if (e.key === "ArrowLeft") dx = -step;
@@ -2592,6 +4979,7 @@ function onKeydown(e: KeyboardEvent) {
       }
       return;
     }
+    }
   }
   const ctrl = e.ctrlKey || e.metaKey;
   const k = e.key.toLowerCase();
@@ -2599,9 +4987,9 @@ function onKeydown(e: KeyboardEvent) {
   else if (ctrl && k === "y") { e.preventDefault(); redo(); }
   else if (ctrl && k === "c") { if (hasShot.value && mode.value === "shot") { e.preventDefault(); copyShot(); } }
   else if (ctrl && k === "s") { e.preventDefault(); saveShot(); }
-  else if (e.altKey && k === "a") { e.preventDefault(); if (mode.value === "shot") takeShot(); }
   else if (e.key === "Escape") {
-    if (mode.value === "shot" && selectedId.value && tool.value === "cursor") { selectedId.value = null; redraw(); }
+    if (canvasFull.value) { void toggleCanvasFull(); }
+    else if (mode.value === "shot" && selectedId.value) { selectedId.value = null; redraw(); }
     else if (mode.value === "shot") pickTool("cursor", "选择");
   }
 }
@@ -2610,6 +4998,7 @@ onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
   window.addEventListener("mouseup", onWinUp);
   window.addEventListener("mousemove", onShotPanMove);
+  window.addEventListener("mousemove", onWinMove);
   window.addEventListener("resize", onWinResize);
   if (typeof ResizeObserver !== "undefined" && shotViewRef.value) {
     shotRO = new ResizeObserver(() => { shotViewW.value = shotViewRef.value?.clientWidth || 0; });
@@ -2625,8 +5014,11 @@ onMounted(async () => {
   try { appPaths.value = await invoke<AppPaths>("get_app_paths"); } catch { /* ignore */ }
   try { await invoke("clean_orphans"); } catch { /* ignore */ }
   await loadSettings();
-  void checkGifEnv();
   await loadHistory();
+  await loadAsrConfig();
+  void detectMicDevice();
+  runStartupProbes(); // 每次第一次打开程序自动真测五项状态，不等用户点击
+  navigator.mediaDevices?.addEventListener?.("devicechange", detectMicDevice);
   checkWhisper(true);
   invoke<boolean>("get_autostart").then((v) => (autostartOn.value = v)).catch(() => { /* ignore */ });
   // 全局热键：触发后直接打开冻结画面选区层（main 已由后端隐藏）
@@ -2637,13 +5029,14 @@ onMounted(async () => {
   } catch { /* ignore */ }
   // 覆盖层确认选区后回传裁剪结果 → 进入画布
   try {
-    unlistenCrop = await listen<{ dataUrl: string; width: number; height: number }>("overlay-cropped", async (ev) => {
+    unlistenCrop = await listen<{ dataUrl: string; width: number; height: number; annotated?: boolean }>("overlay-cropped", async (ev) => {
       try {
         const img = await loadImage(ev.payload.dataUrl);
-        await showMainWindow();
+        // 框选截完不弹主窗：后台进画布+小窗，用户点小窗「主窗编辑」才回来
         mode.value = "shot";
         await putImageToCanvas(img, "");
-        toast(`已截取选区 ${ev.payload.width}×${ev.payload.height}，可继续标注，Ctrl+S 保存并入库`);
+        await completeShotFlow(img, "overlay", {}, !ev.payload.annotated);
+        toast(`已截取选区 ${ev.payload.width}×${ev.payload.height} 并加入小窗${lastShotCopyNote}`);
       } catch (e) { toast("接收选区失败：" + e); }
     });
   } catch { /* ignore */ }
@@ -2664,10 +5057,17 @@ onMounted(async () => {
   // 快捷工具条「保存」：已写入历史与批次，主窗回来刷新列表
   try {
     unlistenOverlaySaved = await listen<{ path: string; width: number; height: number }>("overlay-saved", async (ev) => {
-      await showMainWindow();
+      // 快捷工具条保存后不弹主窗，只同步三处预览
       lastSavedPath.value = ev.payload.path;
       await loadHistory();
-      toast(`已保存并入库（${ev.payload.width}×${ev.payload.height}）：${ev.payload.path}`);
+      broadcastAssetsChanged();
+      // 覆盖层工具条「保存」也是截屏完成：同样自动复制到剪贴板
+      let copyNote = "";
+      try {
+        const dataUrl = await invoke<string>("read_image_base64", { path: ev.payload.path });
+        copyNote = await autoCopyAfterShot(dataUrl);
+      } catch (e) { copyNote = `，自动复制失败（${e}），截图已保存，可在小窗或画布手动复制`; }
+      toast(`已保存并入库（${ev.payload.width}×${ev.payload.height}）${copyNote}`);
     });
   } catch { /* ignore */ }
   // 托盘菜单停止录屏 / 停止失败
@@ -2675,8 +5075,156 @@ onMounted(async () => {
     unlistenRecStop = await listen<RecordingStop>("recording-stopped", async (ev) => {
       if (recVideoState.value === "recording") await completeScreenRecording(ev.payload);
     });
+    // 悬浮条/托盘停止：后端已弹主窗，前端直达刚录视频；与 recording-stopped 按 id 去重
+    await listen<RecordingStop>("recording-finished", async (ev) => {
+      await completeScreenRecording(ev.payload, { openMain: true });
+    });
     unlistenRecErr = await listen<string>("recording-stop-error", (ev) => {
+      if (recVideoTimer) { clearInterval(recVideoTimer); recVideoTimer = null; }
+      recVideoState.value = "idle";
       recVideoMsg.value = "停止录屏失败：" + ev.payload;
+      toast("录屏保存失败：" + ev.payload);
+    });
+    // 任一入口点停止：主窗同步显示正在保存，计时冻结在最后时长不归零
+    await listen<{ recording: boolean; paused?: boolean; stopping: boolean; elapsedSec: number }>("recording-bar-state", (ev) => {
+      if (typeof ev.payload.paused === "boolean") recVideoPaused.value = ev.payload.paused;
+      if (!ev.payload.stopping) {
+        if (ev.payload.recording && ev.payload.elapsedSec > 0) recVideoElapsed.value = Math.floor(ev.payload.elapsedSec);
+        return;
+      }
+      if (recVideoTimer) { clearInterval(recVideoTimer); recVideoTimer = null; }
+      if (ev.payload.elapsedSec > 0) recVideoElapsed.value = Math.floor(ev.payload.elapsedSec);
+      recVideoState.value = "stopping";
+      recVideoMsg.value = "正在保存录屏…";
+    });
+    // 悬浮条上切换声音开关：偏好同步回主窗并记住，下次录屏按新开关
+    await listen<{ system: boolean | null; mic: boolean | null }>("recording-audio-pref", (ev) => {
+      if (typeof ev.payload.system === "boolean") {
+        sysOn.value = ev.payload.system;
+        localStorage.setItem("annot.recSys", sysOn.value ? "1" : "0");
+      }
+      if (typeof ev.payload.mic === "boolean") {
+        micOn.value = ev.payload.mic;
+        localStorage.setItem("annot.recMic", micOn.value ? "1" : "0");
+      }
+    });
+    // 托盘菜单「开始录屏」→ 走前端原有启动流程（音频开关/隐藏主窗/计时同步）
+    unlistenTrayStartRec = await listen("tray-start-recording", async () => {
+      if (recVideoState.value === "idle") await startScreenRecording();
+    });
+    await listen<string>("tray-start-region-recording", async (ev) => {
+      const preset = regionPresets.value.find((x) => x.id === ev.payload);
+      if (preset) await startRegionRecording(preset);
+      else { await showMainWindow(); toast("固定区域预设不存在，请在设置里重新添加"); }
+    });
+    // 固定区域鼠标画：选区回传 → 回填预设坐标并回设置页（保存并生效照常）
+    await listen<{ x: number; y: number; width: number; height: number; monitorX: number; monitorY: number }>("overlay-preset-region", async (ev) => {
+      const r = ev.payload;
+      const p = appSettings.value?.regionPresets.find((x) => x.id === presetDrawId);
+      presetDrawId = "";
+      await showMainWindow();
+      if (presetFromTray) { presetFromTray = false; await invoke("show_tray", { expand: true }).catch(() => {}); }
+      if (!p) { backToRegionSettings("画区域的预设已不存在，未回填"); return; }
+      const mi = monitors.value.findIndex((m) => m.x === r.monitorX && m.y === r.monitorY);
+      if (mi >= 0) p.monitor = mi;
+      p.x1 = Math.round(r.x); p.y1 = Math.round(r.y);
+      p.x2 = Math.round(r.x + r.width); p.y2 = Math.round(r.y + r.height);
+      if (presetAdjust) {
+        presetAdjust = false;
+        const ok = await saveAppSettings(true);
+        backToRegionSettings(ok ? `已微调并保存「${p.name}」${r.width}×${r.height}` : "微调坐标已回填，保存失败请点「保存并生效」");
+      } else {
+        backToRegionSettings(`已画好「${p.name}」${r.width}×${r.height}，点「保存并生效」后可用`);
+      }
+    });
+    await listen("overlay-preset-cancelled", async () => {
+      if (presetDrawIsNew && appSettings.value) {
+        appSettings.value.regionPresets = appSettings.value.regionPresets.filter((x) => x.id !== presetDrawId);
+      }
+      presetDrawId = ""; presetDrawIsNew = false; presetAdjust = false;
+      await showMainWindow();
+      if (presetFromTray) { presetFromTray = false; await invoke("show_tray", { expand: true }).catch(() => {}); }
+      backToRegionSettings("已取消，原坐标未改");
+    });
+    // 批次小窗快捷操作：框选 / 截取整屏 / 固定区域 / 录屏开关 / 区域长截图，全部复用主窗现有流程
+    await listen<{ action: string; direction?: string; presetId?: string }>("tray-quick-action", async (ev) => {
+      const a = ev.payload.action;
+      if (a === "overlay") await startOverlayShot();
+      else if (a === "full") {
+        // 小窗「截取整屏」：截当前画面原样，小窗不隐藏（会出现在截图里），
+        // 截完主窗带到前面进画布
+        await takeShot();
+      }
+      else if (a === "record") {
+        if (recVideoState.value === "idle") await startScreenRecording();
+        else if (recVideoState.value === "recording") await stopScreenRecording();
+      } else if (a === "long") {
+        await startLongRegionShot();
+      } else if (a === "delay") {
+        // 小窗「更多 → 延时截图」：按设置里的默认延时秒数倒计时抓屏（0 秒即立即整屏）
+        await pickDelay(appSettings.value?.capture.delaySec ?? 3);
+      } else if (a === "fixed") {
+        const preset = regionPresets.value.find((x) => x.id === ev.payload.presetId);
+        if (preset) await grabRegionPreset(preset);
+        else { await showMainWindow(); toast("固定区域预设不存在，请在设置里重新添加"); }
+      } else if (a === "fixed-rec") {
+        const preset = regionPresets.value.find((x) => x.id === ev.payload.presetId);
+        if (preset) await startRegionRecording(preset);
+        else { await showMainWindow(); toast("固定区域预设不存在，请在设置里重新添加"); }
+      } else if (a === "fixed-adjust") {
+        const preset = regionPresets.value.find((x) => x.id === ev.payload.presetId);
+        presetFromTray = true;
+        if (preset) await drawPreset(preset, true);
+        else { await showMainWindow(); toast("固定区域预设不存在，请在设置里重新添加"); }
+      } else if (a === "fixed-delete") {
+        const preset = regionPresets.value.find((x) => x.id === ev.payload.presetId);
+        await showMainWindow();
+        try {
+          if (!preset || !appSettings.value) { toast("固定区域预设不存在"); return; }
+          if (!(await askConfirm(`删除固定区域「${preset.name || "未命名"}」？`))) return;
+          appSettings.value.regionPresets = appSettings.value.regionPresets.filter((x) => x.id !== preset.id);
+          const ok = await saveAppSettings(true);
+          toast(ok ? `已删除固定区域「${preset.name}」` : "删除后保存失败，请到设置里保存");
+        } finally {
+          // 删区域不关小窗：确认/取消后都恢复小窗展开，左侧状态随 tray-visibility 同步
+          await invoke("show_tray", { expand: true }).catch(() => {});
+        }
+      } else if (a === "fixed-manage") {
+        // 需主窗界面：先直达设置→固定区域，再弹主窗（小窗侧另有 show_main_window 兜底）
+        openSettings("region");
+        await showMainWindow();
+      }
+    });
+    // 长截图悬浮条：暂停/继续/换向/停止拼接/取消
+    await listen<{ action: string; direction?: string }>("long-bar-control", (ev) => {
+      handleLongBarControl(ev.payload.action, ev.payload.direction);
+    });
+    // 覆盖层区域长截图选区回传 → 切长截图页并开始区域滚动采集
+    await listen<LongRegion & { direction: string }>("overlay-long-region", async (ev) => {
+      const r = ev.payload;
+      const scroll: LongScrollDir =
+        r.direction === "up" || r.direction === "left" || r.direction === "right" ? r.direction
+        : r.direction === "horizontal" ? "right" : "down";
+      mode.value = "long";
+      await startLongCapture(r, scroll);
+    });
+    // 批次小窗点开图片 → 主窗载入画布编辑
+    await listen<{ path: string; kind: string }>("tray-open-item", async (ev) => {
+      try {
+        const dataUrl = await invoke<string>("read_image_base64", { path: ev.payload.path });
+        const img = await loadImage(dataUrl);
+        await showMainWindow();
+        mode.value = "shot";
+        await putImageToCanvas(img, ev.payload.path);
+        toast("已从小窗打开，可继续标注（Ctrl+Z 回退，双击文字改内容）");
+      } catch (e) { toast("打开失败：" + e); }
+    });
+  } catch { /* ignore */ }
+  // 小窗多选「拼接」→ 主窗打开自由拼接画布
+  try {
+    await listen<{ paths: string[] }>("tray-collage", async (ev) => {
+      await showMainWindow();
+      await openCollage(ev.payload.paths || []);
     });
   } catch { /* ignore */ }
   // 托盘菜单「打标记（录制中）」→ 后端广播 mark-added / tray-toast
@@ -2684,14 +5232,16 @@ onMounted(async () => {
     unlistenMark = await listen<MarkItem>("mark-added", async (ev) => {
       const m = ev.payload;
       const d = recVideoResult.value?.dir || recVideoSession?.dir || sessionDir.value;
-      recVideoMsg.value = `已打标记 #${m.index}（${m.timeSec.toFixed(1)}s）`;
+      recVideoMsg.value = m.segment
+        ? (m.endSec != null ? `已标完一段（${fmtMarkTime(m.timeSec)} – ${fmtMarkTime(m.endSec)}）` : `正在标记一段（${fmtMarkTime(m.timeSec)} 起，再按一次标结尾）`)
+        : `已打标记 #${m.index}（${m.timeSec.toFixed(1)}s）`;
       if (d) await loadSessionMarks(d);
-      toast(`已打标记 #${m.index}（${m.timeSec.toFixed(1)}s）`);
     });
     unlistenTrayToast = await listen<string>("tray-toast", (ev) => { toast(ev.payload); });
   } catch { /* ignore */ }
   try {
     const env = await invoke<RecordingEnv>("check_recording_env", { ffmpegPath: null });
+    recordingEnv.value = env;
     if (!recVideoMsg.value) recVideoMsg.value = env.message;
   } catch { /* ignore */ }
   // 延时截图：倒计时结束 → 抓屏进画布并入库
@@ -2722,14 +5272,36 @@ onMounted(async () => {
       const p = ev.payload;
       if (p.action === "delayShot") void runDelayShot(Math.max(1, appSettings.value?.capture.delaySec ?? 3));
       else if (p.action === "directOcr") void openOverlayOcr();
+      else if (p.action === "fullShot") void takeShot();
+      else if (p.action === "recordToggle") {
+        if (recVideoState.value === "idle") void startScreenRecording();
+        else if (recVideoState.value === "recording") void stopScreenRecording();
+      } else if (p.action === "longShot") void startLongRegionShot();
+      else if (p.action === "pinClipboard") void pinClipboard();
     });
   } catch { /* ignore */ }
   await refreshActionStatus();
+  // 三处同步：小窗/历史库的删除、撤销、截屏入批次后，右侧预览与历史库同时刷新
+  try {
+    const onSync = () => { void refreshSideAssets(); if (historyPaneRef.value) void historyPaneRef.value.reload(true); };
+    void refreshTrayVisible();
+    unlistenSync.push(await listen<boolean>("tray-visibility", (ev) => { trayVisible.value = !!ev.payload; }));
+    unlistenSync.push(await listen("batch-changed", onSync));
+    unlistenSync.push(await listen("assets-changed", onSync));
+  } catch { /* ignore */ }
+  // 兜底轮询（同小窗 3 秒）：事件漏收时右侧预览也能跟上；只在条数/首项变化时刷历史库
+  sideSyncTimer = setInterval(async () => {
+    const before = sideAssets.value.length + ":" + (sideAssets.value[0]?.id || "");
+    await refreshSideAssets();
+    const after = sideAssets.value.length + ":" + (sideAssets.value[0]?.id || "");
+    if (before !== after && historyPaneRef.value) void historyPaneRef.value.reload(true);
+  }, 3000);
 });
 onUnmounted(() => {
   window.removeEventListener("keydown", onKeydown);
   window.removeEventListener("mouseup", onWinUp);
   window.removeEventListener("mousemove", onShotPanMove);
+  window.removeEventListener("mousemove", onWinMove);
   window.removeEventListener("resize", onWinResize);
   if (shotRO) { shotRO.disconnect(); shotRO = null; }
   if (unlistenHotkey) { try { unlistenHotkey(); } catch { /* ignore */ } }
@@ -2738,6 +5310,7 @@ onUnmounted(() => {
   if (unlistenOverlaySaved) { try { unlistenOverlaySaved(); } catch { /* ignore */ } }
   if (unlistenRecStop) { try { unlistenRecStop(); } catch { /* ignore */ } }
   if (unlistenRecErr) { try { unlistenRecErr(); } catch { /* ignore */ } }
+  if (unlistenTrayStartRec) { try { unlistenTrayStartRec(); } catch { /* ignore */ } }
   if (unlistenMark) { try { unlistenMark(); } catch { /* ignore */ } }
   if (unlistenTrayToast) { try { unlistenTrayToast(); } catch { /* ignore */ } }
   if (unlistenCountdownFire) { try { unlistenCountdownFire(); } catch { /* ignore */ } }
@@ -2745,21 +5318,24 @@ onUnmounted(() => {
   if (unlistenRegionCaptured) { try { unlistenRegionCaptured(); } catch { /* ignore */ } }
   if (unlistenOverlayOcr) { try { unlistenOverlayOcr(); } catch { /* ignore */ } }
   if (unlistenHotkeyAction) { try { unlistenHotkeyAction(); } catch { /* ignore */ } }
+  unlistenSync.forEach((u) => { try { u(); } catch { /* ignore */ } });
+  if (sideSyncTimer) clearInterval(sideSyncTimer);
   if (longNudgeTimer) { clearTimeout(longNudgeTimer); longNudgeTimer = null; }
   window.removeEventListener("mousemove", onLongPanMove);
   window.removeEventListener("mouseup", onLongPanUp);
   window.removeEventListener("mousemove", onLongCropMove);
   window.removeEventListener("mouseup", onLongCropUp);
   cleanupAudio();
+  navigator.mediaDevices?.removeEventListener?.("devicechange", detectMicDevice);
 });
 
-const engineLabel = computed(() => (asrEngine.value === "cloud" ? "腾讯云 ASR · 音频片段出网" : "本地 whisper.cpp · 离线"));
+const engineLabel = computed(() => (asrEngine.value === "cloud" ? "腾讯云 ASR · 音频片段出网" : asrEngine.value === "openai" ? "通用接口 · 音频上传到你填的接口" : "本地 whisper.cpp · 离线"));
 const transcriptItems = computed(() => {
   const out: { label: string; meta: string; text: string }[] = [];
   if (mediaResult.value?.text) {
     out.push({
       label: "视频 / 音频",
-      meta: `${mediaResult.value.engine === "cloud" ? "腾讯云 ASR" : "本地 whisper"} · ${mediaResult.value.durationSec.toFixed(1)}s · ${mediaResult.value.chunks} 段`,
+      meta: `${mediaResult.value.engine === "cloud" ? "腾讯云 ASR" : mediaResult.value.engine === "openai" ? "通用接口" : "本地 whisper"} · ${mediaResult.value.durationSec.toFixed(1)}s · ${mediaResult.value.chunks} 段`,
       text: mediaResult.value.text,
     });
   }
@@ -2776,14 +5352,14 @@ function copyAllTranscripts() {
 </script>
 
 <template>
-  <div class="app">
+  <div class="app" :class="{ 'canvas-full': canvasFull }">
     <!-- ================= 侧边栏（毛玻璃） ================= -->
     <aside class="side">
       <div class="brand">
         <span class="brand-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13 L10 18 L19 6"/></svg>
         </span>
-        <span class="brand-name">截屏标注</span>
+        <span class="brand-name">截屏助手</span>
       </div>
 
       <nav class="nav" aria-label="主导航">
@@ -2797,26 +5373,72 @@ function copyAllTranscripts() {
         </button>
         <button class="nav-item" :class="{ on: mode === 'voice' }" :aria-current="mode === 'voice' ? 'page' : undefined" @click="setMode('voice')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg>
-          <span>录音转写</span>
+          <span>录音/录像转文字</span>
         </button>
         <button class="nav-item" :class="{ on: mode === 'history' }" :aria-current="mode === 'history' ? 'page' : undefined" @click="setMode('history')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4H9l1.5 2H18a2 2 0 0 1 2 2v9.5a2 2 0 0 1-2 2H6.5A2.5 2.5 0 0 1 4 17z"/></svg>
           <span>历史库</span>
         </button>
-        <button class="nav-item" :class="{ on: mode === 'gif' }" :aria-current="mode === 'gif' ? 'page' : undefined" @click="setMode('gif')">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5.5" width="17" height="13" rx="2.5"/><path d="M8 10h3M8 14h2M13.5 10h3v4h-3z"/></svg>
-          <span>GIF 截图</span>
-        </button>
       </nav>
 
       <div class="nav-sep"></div>
-      <button class="nav-item sub" title="显示 / 聚焦浮动批次托盘" @click="showTrayPanel">
+      <button class="nav-item sub" :class="{ on: trayVisible }" :aria-pressed="trayVisible" :title="trayVisible ? '预览小窗已打开，点击关闭（截屏素材都在小窗里预览、拖出）' : '预览小窗已关闭，点击打开（截屏素材都在小窗里预览、拖出）'" @click="toggleTrayPanel">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v11H4zM8 19h8M9 9h6M9 12h4"/></svg>
-        <span>批次托盘</span>
+        <span>预览小窗</span><span class="nav-kbd" :class="{ 'tray-on': trayVisible }">{{ trayVisible ? '已打开' : '已关闭' }}</span>
       </button>
+
+      <div class="nav-sep"></div>
+      <div class="side-quick" @mouseenter="quickEnter" @mouseleave="quickLeave" @focusin="quickEnter">
+        <button class="nav-item sub quick-toggle" :aria-expanded="quickOpen" title="快捷操作：悬停或点击展开全部" @click="quickToggle">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h10"/></svg>
+          <span>快捷键</span>
+          <svg class="quick-chevron" :class="{ open: quickOpen }" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+        </button>
+      <nav v-show="quickOpen" class="nav quick-list" aria-label="快捷操作">
+        <button class="nav-item sub" :disabled="regionBusy" title="冻结全屏后拖框选区" @click="startRegionShot">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16"/></svg>
+          <span>框选截屏</span><span v-if="actionHotkeyBound('overlay')" class="nav-kbd hk-link" :class="{ bad: actionHotkeyBad('overlay') }" :title="actionHotkeyBad('overlay') ? '这个快捷键被其它程序占用，点这里换一个' : '点这里修改快捷键'" @click.stop="openHotkeySettings('overlay')">{{ actionHotkeyBad('overlay') ? actionHotkeyText('overlay') + ' 被占用' : actionHotkeyText('overlay') }}</span><span v-else class="nav-kbd hk-link set-hk" title="可选：点这里给它设一个快捷键，不设也能直接点击使用" @click.stop="openHotkeySettings('overlay')">设快捷键</span>
+        </button>
+        <button class="nav-item sub" title="截取当前画面原样，直接进画布标注" @click="setMode('shot'); takeShot()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="12" rx="2"/><path d="M8 20h8"/></svg>
+          <span>截取整屏</span><span v-if="actionHotkeyBound('fullShot')" class="nav-kbd hk-link" :class="{ bad: actionHotkeyBad('fullShot') }" :title="actionHotkeyBad('fullShot') ? '这个快捷键被其它程序占用，点这里换一个' : '点这里修改快捷键'" @click.stop="openHotkeySettings('fullShot')">{{ actionHotkeyBad('fullShot') ? actionHotkeyText('fullShot') + ' 被占用' : actionHotkeyText('fullShot') }}</span><span v-else class="nav-kbd hk-link set-hk" title="未设置，去设置一键设置；不设也能直接点击使用" @click.stop="openHotkeySettings('fullShot')">设快捷键</span>
+        </button>
+        <button class="nav-item sub" :disabled="delayBusy" title="按设置里的默认延时倒计时后抓屏" @click="pickDelay(appSettings?.capture.delaySec ?? 3)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13" r="7.5"/><path d="M12 9.5V13l2.5 1.5M9.5 2.5h5"/></svg>
+          <span>延时截图</span><span v-if="actionHotkeyBound('delayShot')" class="nav-kbd hk-link" :class="{ bad: actionHotkeyBad('delayShot') }" :title="actionHotkeyBad('delayShot') ? '这个快捷键被其它程序占用，点这里换一个' : '点这里修改快捷键'" @click.stop="openHotkeySettings('delayShot')">{{ actionHotkeyBad('delayShot') ? actionHotkeyText('delayShot') + ' 被占用' : actionHotkeyText('delayShot') }}</span><span v-else class="nav-kbd hk-link set-hk" title="可选：点这里给它设一个快捷键，不设也能直接点击使用" @click.stop="openHotkeySettings('delayShot')">设快捷键</span>
+        </button>
+        <button class="nav-item sub" :disabled="regionBusy" title="框选取字：框选屏幕区域，直接识别那块区域的文字（Alt+Q）" @click="openOverlayOcr">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16"/><path d="M8 9l2 6M16 9l-2 6M9.2 13.2h5.6"/></svg>
+          <span>框选取字</span><span v-if="actionHotkeyBound('directOcr')" class="nav-kbd hk-link" :class="{ bad: actionHotkeyBad('directOcr') }" :title="actionHotkeyBad('directOcr') ? '这个快捷键被其它程序占用，点这里换一个' : '点这里修改快捷键'" @click.stop="openHotkeySettings('directOcr')">{{ actionHotkeyBad('directOcr') ? actionHotkeyText('directOcr') + ' 被占用' : actionHotkeyText('directOcr') }}</span><span v-else class="nav-kbd hk-link set-hk" title="可选：点这里给它设一个快捷键，不设也能直接点击使用" @click.stop="openHotkeySettings('directOcr')">设快捷键</span>
+        </button>
+        <button class="nav-item sub" title="开始或停止录屏（与小窗/托盘同一流程）" @click="recVideoState === 'recording' ? stopScreenRecording() : startScreenRecording()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="6" fill="currentColor" stroke="none"/></svg>
+          <span>{{ recVideoState === 'recording' ? '停止录屏' : '开始录屏' }}</span><span v-if="actionHotkeyBound('recordToggle')" class="nav-kbd hk-link" :class="{ bad: actionHotkeyBad('recordToggle') }" :title="actionHotkeyBad('recordToggle') ? '这个快捷键被其它程序占用，点这里换一个' : '点这里修改快捷键'" @click.stop="openHotkeySettings('recordToggle')">{{ actionHotkeyBad('recordToggle') ? actionHotkeyText('recordToggle') + ' 被占用' : actionHotkeyText('recordToggle') }}</span><span v-else class="nav-kbd hk-link set-hk" title="未设置，去设置一键设置；不设也能直接点击使用" @click.stop="openHotkeySettings('recordToggle')">设快捷键</span>
+        </button>
+        <button class="nav-item sub" title="框选区域后点框边箭头定滚动方向" @click="startLongRegionShot">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M12 8v8M9 13l3 3 3-3"/></svg>
+          <span>长截图</span><span v-if="actionHotkeyBound('longShot')" class="nav-kbd hk-link" :class="{ bad: actionHotkeyBad('longShot') }" :title="actionHotkeyBad('longShot') ? '这个快捷键被其它程序占用，点这里换一个' : '点这里修改快捷键'" @click.stop="openHotkeySettings('longShot')">{{ actionHotkeyBad('longShot') ? actionHotkeyText('longShot') + ' 被占用' : actionHotkeyText('longShot') }}</span><span v-else class="nav-kbd hk-link set-hk" title="未设置，去设置一键设置；不设也能直接点击使用" @click.stop="openHotkeySettings('longShot')">设快捷键</span>
+        </button>
+        <button class="nav-item sub" title="录制中按全局热键标一段的开头，再按一次标结尾（也可用托盘右键「打标记」）" @click="toast('录制中按 ' + actionHotkeyText('recordMark') + ' 标开头，再按一次标结尾；没录制时按下会提醒先录制')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4h12v16l-6-4-6 4z"/></svg>
+          <span>打标记</span><span v-if="actionHotkeyBound('recordMark')" class="nav-kbd hk-link" :class="{ bad: actionHotkeyBad('recordMark') }" :title="actionHotkeyBad('recordMark') ? '这个快捷键被其它程序占用，点这里换一个' : '点这里修改快捷键'" @click.stop="openHotkeySettings('recordMark')">{{ actionHotkeyBad('recordMark') ? actionHotkeyText('recordMark') + ' 被占用' : actionHotkeyText('recordMark') }}</span><span v-else class="nav-kbd hk-link set-hk" title="可选：点这里给它设一个快捷键，不设也能直接点击使用" @click.stop="openHotkeySettings('recordMark')">设快捷键</span>
+        </button>
+        <button class="nav-item sub" title="把剪贴板图片贴到桌面置顶（截图/画布图也能贴）" @click="pinClipboard">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4h6l-1 7 3 3H7l3-3zM12 14v7"/></svg>
+          <span>贴图置顶</span><span v-if="actionHotkeyBound('pinClipboard')" class="nav-kbd hk-link" :class="{ bad: actionHotkeyBad('pinClipboard') }" :title="actionHotkeyBad('pinClipboard') ? '这个快捷键被其它程序占用，点这里换一个' : '点这里修改快捷键'" @click.stop="openHotkeySettings('pinClipboard')">{{ actionHotkeyBad('pinClipboard') ? actionHotkeyText('pinClipboard') + ' 被占用' : actionHotkeyText('pinClipboard') }}</span><span v-else class="nav-kbd hk-link set-hk" title="可选：点这里给它设一个快捷键，不设也能直接点击使用" @click.stop="openHotkeySettings('pinClipboard')">设快捷键</span>
+        </button>
+        <button class="nav-item sub" title="打开设置，查看/修改快捷键（可选，不设也能用）" @click="openHotkeySettings()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.1l1.9-1.4-1.9-3.3-2.2.9a7 7 0 0 0-1.9-1.1L14.4 3h-3.8l-.4 2a7 7 0 0 0-1.9 1.1l-2.2-.9-1.9 3.3 1.9 1.4a7 7 0 0 0 0 2.2L4.2 13.5l1.9 3.3 2.2-.9a7 7 0 0 0 1.9 1.1l.4 2h3.8l.4-2a7 7 0 0 0 1.9-1.1l2.2.9 1.9-3.3-1.9-1.4c.1-.3.1-.7.1-1.1z"/></svg>
+          <span>快捷键设置</span>
+        </button>
+      </nav>
+      </div>
 
       <div class="side-foot">
         <div class="side-stat"><span class="side-dot"></span>本机保存 {{ historyCount }} 张</div>
+        <button class="icon-btn side-gear" aria-label="设置" aria-haspopup="dialog" title="设置" @click="openSettings()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.1l1.9-1.4-1.9-3.3-2.2.9a7 7 0 0 0-1.9-1.1L14.4 3h-3.8l-.4 2a7 7 0 0 0-1.9 1.1l-2.2-.9-1.9 3.3 1.9 1.4a7 7 0 0 0 0 2.2L4.2 13.5l1.9 3.3 2.2-.9a7 7 0 0 0 1.9 1.1l.4 2h3.8l.4-2a7 7 0 0 0 1.9-1.1l2.2.9 1.9-3.3-1.9-1.4c.1-.3.1-.7.1-1.1z"/></svg>
+        </button>
       </div>
     </aside>
 
@@ -2825,30 +5447,26 @@ function copyAllTranscripts() {
       <div class="scroll">
         <!-- 顶栏：液态玻璃 -->
         <header class="topbar">
-          <div class="top-note">
-            <span class="top-dot" :class="{ cloud: asrEngine === 'cloud' }" aria-hidden="true"></span>
-            <span>{{ asrEngine === 'cloud' ? '腾讯云 ASR 引擎' : '本地离线' }}</span>
+          <div class="top-note" role="status" aria-label="重要状态">
+            <span class="top-dot" :class="{ live: recVideoState === 'recording' && !recVideoPaused || recState === 'recording', warn: recVideoState === 'stopping' || recVideoPaused }" aria-hidden="true"></span>
+            <span class="top-muted" title="历史库里的截图总数">截图 {{ historyCount }} 张</span>
             <span class="top-sep" aria-hidden="true"></span>
-            <span class="top-muted wide">{{ monitorText }}</span>
-            <span class="top-sep wide" aria-hidden="true"></span>
-            <span class="top-muted">已保存 {{ historyCount }} 张</span>
+            <span class="top-muted" title="历史录屏总数">录屏 {{ recordingVideoCount }} 条</span>
+            <span class="top-sep" aria-hidden="true"></span>
+            <span class="top-state" :class="{ live: recVideoState === 'recording' && !recVideoPaused || recState === 'recording', warn: recVideoState === 'stopping' || recVideoPaused }">{{ recVideoState === 'stopping' ? '正在保存… ' + fmtElapsed(recVideoElapsed) : recVideoState === 'recording' ? (recVideoPaused ? '录屏已暂停 ' : '录屏中 ') + fmtElapsed(recVideoElapsed) : recState === 'recording' ? '录音中 ' + fmtElapsed(recElapsed) : recState === 'transcribing' ? '转写中…' : '待机' }}</span>
+            <span class="top-sep" aria-hidden="true"></span>
+            <button class="top-audio" :class="{ on: micOn }" :aria-pressed="micOn" :title="micOn ? '麦克风开，点击关闭' : '麦克风关，点击打开'" @click="toggleMic">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/><path v-if="!micOn" d="m4 4 16 16"/></svg>
+              麦克风{{ micOn ? '开' : '关' }}
+            </button>
+            <button class="top-audio" :class="{ on: sysOn }" :aria-pressed="sysOn" :title="sysOn ? '系统声音开，点击关闭' : '系统声音关，点击打开'" @click="toggleSys">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10v4h3l5 4V6l-5 4z"/><path v-if="sysOn" d="M15.5 9.5a4 4 0 0 1 0 5M18 7a7.5 7.5 0 0 1 0 10"/><path v-else d="m16 9 6 6M22 9l-6 6"/></svg>
+              系统声音{{ sysOn ? '开' : '关' }}
+            </button>
           </div>
-          <div class="top-right">
-            <span class="hotkey" :title="hotkeyInfo.registered ? '全局热键已注册' : '全局热键未注册（窗口内仍可用）'">
-              <span class="kbd">{{ hotkeyInfo.hotkey }}</span>框选截屏
-            </span>
-            <button class="icon-btn" aria-label="设置" aria-haspopup="dialog" title="设置" @click="openSettings">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.1l1.9-1.4-1.9-3.3-2.2.9a7 7 0 0 0-1.9-1.1L14.4 3h-3.8l-.4 2a7 7 0 0 0-1.9 1.1l-2.2-.9-1.9 3.3 1.9 1.4a7 7 0 0 0 0 2.2L4.2 13.5l1.9 3.3 2.2-.9a7 7 0 0 0 1.9 1.1l.4 2h3.8l.4-2a7 7 0 0 0 1.9-1.1l2.2.9 1.9-3.3-1.9-1.4c.1-.3.1-.7.1-1.1z"/></svg>
-            </button>
-            <span class="top-sep" aria-hidden="true"></span>
-            <button class="icon-btn win-btn" aria-label="最小化" title="最小化" @click="minimizeWindow">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 12h12"/></svg>
-            </button>
-            <button class="icon-btn win-btn" aria-label="最大化" title="最大化 / 还原" @click="toggleMaximize">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>
-            </button>
-            <button class="icon-btn win-btn close" aria-label="隐藏到托盘" title="隐藏到托盘" @click="closeWindow">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M7 7l10 10M17 7L7 17"/></svg>
+          <div class="top-status" role="group" aria-label="功能状态">
+            <button v-for="it in statusItems" :key="it.key" type="button" class="status-item" :title="it.label" :aria-label="it.label" @click="openStatusSettings(it)">
+              <span class="status-dot" :class="[it.state, { live: it.live }]" aria-hidden="true"></span>{{ it.label }}
             </button>
           </div>
         </header>
@@ -2858,15 +5476,15 @@ function copyAllTranscripts() {
           <div class="page-head">
             <div>
               <h1>截屏批注</h1>
-              <p class="page-sub">框选后可在选区下方用快捷工具直接标注（形状/文字/马赛克/识别/翻译），点「完成」或按 Enter 进画布继续编辑。</p>
+              <p class="page-sub">框选后直接标注，点「完成」进画布编辑。</p>
             </div>
             <div class="head-actions">
-              <button class="btn" title="截取当前主屏直接进画布" @click="takeShot">
+              <button class="btn btn-quiet" title="截取当前画面原样，直接进画布标注" @click="takeShot">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="12" rx="2"/><path d="M8 20h8"/></svg>
                 截取整屏
               </button>
               <div class="dropdown">
-                <button class="btn" :disabled="delayBusy" title="延时截图：倒计时结束后自动抓屏并入库" @click="delayOpen = !delayOpen">{{ delayBusy ? '延时截屏中…' : '延时截图 ▾' }}</button>
+                <button class="btn btn-quiet" :disabled="delayBusy" title="延时截图：倒计时结束后自动抓屏并入库" @click="delayOpen = !delayOpen">{{ delayBusy ? '延时截屏中…' : '延时截图 ▾' }}</button>
                 <div v-if="delayOpen" class="dropdown-menu">
                   <button
                     v-for="s in [0, 3, 5, 10]"
@@ -2882,33 +5500,40 @@ function copyAllTranscripts() {
                 </div>
               </div>
               <div class="dropdown">
-                <button class="btn" :disabled="regionBusy || !regionPresets.length" :title="regionPresets.length ? '一键截取固定区域（全局热键也可触发）' : '先在设置 → 固定区域里添加预设'" @click="regionListOpen = !regionListOpen">固定区域 ▾</button>
-                <div v-if="regionListOpen" class="dropdown-menu">
-                  <button v-for="(p, i) in regionPresets" :key="p.id" class="dropdown-item col" @click="grabRegionPreset(p)">
-                    <b>{{ p.name || ('区域 ' + (i + 1)) }}</b>
-                    <em>{{ p.x1 }},{{ p.y1 }} → {{ p.x2 }},{{ p.y2 }} · 显示器 {{ p.monitor + 1 }}{{ p.hotkey ? ' · ' + p.hotkey : '' }}</em>
-                  </button>
-                  <div class="dropdown-custom"><button class="btn sm" @click="regionListOpen = false; openSettings()">管理固定区域…</button></div>
+                <button class="btn btn-quiet" :disabled="regionBusy || !regionPresets.length" :title="regionPresets.length ? '一键截取固定区域（全局热键也可触发）' : '先在设置 → 固定区域里添加预设'" @click="regionListOpen = !regionListOpen; if (!regionListOpen) hideRegionPreview()">固定区域 ▾</button>
+                <div v-if="regionListOpen" class="dropdown-menu" @mouseleave="hideRegionPreview">
+                  <template v-for="(p, i) in regionPresets" :key="p.id">
+                    <button class="dropdown-item col" title="左键截取 · 右键微调/删除" @mouseenter="showRegionPreview(p)" @mouseleave="hideRegionPreview" @click="grabRegionPreset(p)" @contextmenu="openPresetMenu($event, p)">
+                      <b>截取：{{ p.name || ('区域 ' + (i + 1)) }}</b>
+                      <em>{{ p.x1 }},{{ p.y1 }} → {{ p.x2 }},{{ p.y2 }} · 显示器 {{ p.monitor + 1 }}{{ p.hotkey ? ' · ' + p.hotkey : '' }}</em>
+                    </button>
+                    <button class="dropdown-item col" :disabled="recVideoState !== 'idle'" title="左键区域录屏 · 右键微调/删除" @mouseenter="showRegionPreview(p)" @mouseleave="hideRegionPreview" @click="startRegionRecording(p)" @contextmenu="openPresetMenu($event, p)">
+                      <b>● 区域录屏：{{ p.name || ('区域 ' + (i + 1)) }}</b>
+                      <em>{{ Math.max(0, p.x2 - p.x1) }}×{{ Math.max(0, p.y2 - p.y1) }} · 显示器 {{ p.monitor + 1 }}</em>
+                    </button>
+                  </template>
+                  <div class="dropdown-custom"><button class="btn sm" @click="regionListOpen = false; hideRegionPreview(); openSettings('region')">管理固定区域…</button></div>
                 </div>
               </div>
-              <button class="btn" :disabled="regionBusy" title="框选取字：框选后直接识别文字，可复制或送入画布" @click="openOverlayOcr">
+              <button class="btn btn-quiet" :disabled="regionBusy" title="框选取字：框选屏幕区域，直接识别那块区域的文字，可复制或送入画布（Alt+Q）" @click="openOverlayOcr">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16"/><path d="M8 9l2 6M16 9l-2 6M9.2 13.2h5.6"/></svg>
-                取字识别
+                框选取字
               </button>
-              <button class="liquid" :disabled="regionBusy" :title="'打开冻结画面拖动框选区域（全局热键 ' + hotkeyInfo.hotkey + '）'" @click="startRegionShot">
+              <button class="liquid main-shot" :disabled="regionBusy" :title="'打开冻结画面拖动框选区域（全局热键 ' + hotkeyInfo.hotkey + '）'" @click="startRegionShot">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16"/></svg>
                 框选截屏
               </button>
             </div>
           </div>
 
-          <div class="grid">
+          <div class="grid" :class="{ 'side-collapsed': sideHistCollapsed }">
             <!-- 画布卡 -->
             <section class="card">
               <div class="card-head">
                 <h2>画布</h2>
                 <span class="card-meta">{{ hasShot ? (canvasRef?.width || 0) + ' × ' + (canvasRef?.height || 0) + ' · PNG' : '等待截屏' }}</span>
                 <span class="spacer"></span>
+                <button class="btn sm" :class="{ on: canvasFull }" :title="canvasFull ? '还原画布布局（Esc）' : '画布放大占满窗口，收起左右栏'" @click="toggleCanvasFull">{{ canvasFull ? '还原画布' : '画布放大' }}</button>
                 <button class="icon-btn" title="撤销 Ctrl+Z" aria-label="撤销" :disabled="undoCount === 0" @click="undo">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"/></svg>
                 </button>
@@ -2918,8 +5543,9 @@ function copyAllTranscripts() {
               </div>
 
               <!-- 工具栏：卡片内保持安静平板（无玻璃） -->
-              <div class="toolbar" role="toolbar" aria-label="标注工具">
-                <div class="tool-group">
+              <div class="toolbar" role="toolbar" aria-label="画布工具">
+                <div class="tool-group" role="group" aria-label="标注工具">
+                  <span class="tool-group-label" aria-hidden="true">标注</span>
                   <button
                     v-for="t in TOOLS"
                     :key="t.id"
@@ -2934,25 +5560,69 @@ function copyAllTranscripts() {
                   </button>
                 </div>
 
-                <span class="spacer"></span>
+                <span class="tool-sep" aria-hidden="true"></span>
+                <div class="tool-group" role="group" aria-label="智能工具">
+                  <span class="tool-group-label" aria-hidden="true">智能</span>
+                  <button type="button" class="btn sm" :disabled="canvasToolBusy" title="识别本图：识别当前画布这张图里的文字，直接在图上拖选、松手即复制（右键退出）" @click="ocrCanvas">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16"/><path d="M7 9h10M7 12.5h7M7 16h5"/></svg>
+                    识别本图
+                  </button>
+                  <button type="button" class="btn sm" :disabled="canvasToolBusy" title="识别画布图文字并翻译，译文贴在原文下方对照（翻译需联网，右键关闭）" @click="translateCanvas">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h9M8.5 3v2c0 3.5-2 6.8-4.5 8.5M6 8.5c1.2 2.3 3.4 4.4 6 5.5"/><path d="M13 21l4-9 4 9M14.6 17.5h4.8"/></svg>
+                    翻译
+                  </button>
+                  <button type="button" class="btn sm" :disabled="canvasToolBusy" title="识别当前画布图里的二维码/条形码，解出内容可复制、链接可打开" @click="barcodeCanvas">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h3v3h-3zM20 14v.01M14 20v.01M20 20v.01"/></svg>
+                    识别码
+                  </button>
+                  <button type="button" class="btn sm" title="把当前画布图贴到桌面置顶，边看边对照" @click="pinCanvas">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4h6l-1 7 3 3H7l3-3zM12 14v7"/></svg>
+                    贴图
+                  </button>
+                </div>
 
-                <div class="swatches" role="group" aria-label="颜色">
-                  <button
-                    v-for="(c, i) in COLORS"
-                    :key="c"
-                    class="swatch"
-                    :class="{ on: colorIdx === i }"
-                    :style="{ background: c }"
-                    :title="'颜色：' + COLOR_NAMES[i]"
-                    :aria-label="'颜色：' + COLOR_NAMES[i]"
-                    @click="pickColor(i)"
-                  ></button>
+                <span class="spacer"></span>
+                <span class="tool-sep" aria-hidden="true"></span>
+
+                <div class="tool-group" role="group" aria-label="颜色与线宽">
+                  <span class="tool-group-label" aria-hidden="true">颜色·线宽</span>
+                <div class="color-picker">
+                  <button type="button" class="color-btn" title="选择颜色" aria-label="选择颜色" :aria-expanded="colorPopOpen" @click="colorPopOpen = !colorPopOpen">
+                    <span class="color-dot" :style="{ background: curColor() }"></span>
+                    颜色
+                    <span class="color-caret" aria-hidden="true">▾</span>
+                  </button>
+                  <template v-if="colorPopOpen">
+                    <div class="color-pop-backdrop" @click="colorPopOpen = false"></div>
+                    <div class="color-pop" role="dialog" aria-label="颜色选择">
+                      <div class="color-pop-title">常用颜色</div>
+                      <div class="color-grid">
+                        <button
+                          v-for="(c, i) in COLORS"
+                          :key="c"
+                          type="button"
+                          class="swatch lg"
+                          :class="{ on: colorIdx === i && !customColor }"
+                          :style="{ background: c }"
+                          :title="'颜色：' + COLOR_NAMES[i]"
+                          :aria-label="'颜色：' + COLOR_NAMES[i]"
+                          @click="pickColor(i)"
+                        ></button>
+                      </div>
+                      <label class="color-custom">
+                        <span>自定义取色</span>
+                        <input type="color" class="sb-color" :value="curColor()" aria-label="自定义颜色" @input="pickCustomColor" @change="colorPopOpen = false" />
+                        <b>{{ curColor().toUpperCase() }}</b>
+                      </label>
+                    </div>
+                  </template>
                 </div>
 
                 <div class="width-ctl">
                   线宽
                   <input class="range" type="range" min="1" max="12" v-model.number="lineWidth" aria-label="线宽" />
                   <b>{{ lineWidth }}</b> px
+                </div>
                 </div>
               </div>
 
@@ -2981,7 +5651,7 @@ function copyAllTranscripts() {
               <!-- 贴纸面板：选择「贴纸」工具后展开；内置分类 + 自定义导入 -->
               <StickerPanel v-if="tool === 'sticker'" :selected="currentSticker" @pick="onPickSticker" @toast="toast" />
 
-              <!-- 画布展示区（滚轮缩放 / 中键拖动平移 / 右上角缩放条） -->
+              <!-- 画布展示区（滚轮缩放 / 左键或中键拖动平移 / 右上角缩放条） -->
               <div ref="shotViewRef" class="canvas-view">
                 <div v-if="hasShot" class="canvas-zoom" role="group" aria-label="画布缩放">
                   <button class="cz-btn" :disabled="shotAtMin" title="缩小（快捷键 -）" aria-label="缩小画布" @click="shotZoomStep(-1)">−</button>
@@ -2989,62 +5659,112 @@ function copyAllTranscripts() {
                   <button class="cz-btn" :disabled="shotAtMax" title="放大（快捷键 +）" aria-label="放大画布" @click="shotZoomStep(1)">+</button>
                   <button class="cz-fit" :class="{ on: shotZoom === 0 }" title="适应窗口（快捷键 0）" @click="shotZoomFit()">适应</button>
                 </div>
-                <div v-if="hasShot" ref="shotScrollRef" class="canvas-scroll" @wheel="onShotWheel" @mousedown="onShotPanStart">
-                  <div class="canvas-wrap">
-                    <canvas ref="canvasRef" :style="shotCanvasStyle" @mousedown="onDown" @mousemove="onMove" @mouseup="onUp" @mouseleave="onLeave"></canvas>
+                <div v-if="hasShot" ref="shotScrollRef" class="canvas-scroll" :title="canvasTextMode ? '右键取消图上文字层' : '右键撤销上一步'" @wheel="onShotWheel" @mousedown="onShotPanStart" @contextmenu="onCanvasContextMenu">
+                  <div class="canvas-wrap" style="position:relative">
+                    <canvas ref="canvasRef" :style="shotCanvasStyle" @mousedown="onDown" @mousemove="onMove" @mouseup="onUp" @mouseleave="onLeave" @dblclick="onDblClick"></canvas>
+                    <button
+                      v-if="selectedObj && tool === 'cursor' && !canvasTextMode"
+                      type="button"
+                      class="obj-delete-btn"
+                      :style="selDeleteStyle"
+                      title="只删选中的这个标注，其余保留（也可按 Delete；删错了 Ctrl+Z 回退）"
+                      @mousedown.stop
+                      @click.stop="deleteSelectedObj"
+                    >× 删除</button>
+                    <div
+                      v-if="canvasTextMode && ocrResultSource"
+                      class="canvas-text-layer"
+                      :style="shotCanvasStyle"
+                      @mousedown.stop
+                      @contextmenu.stop.prevent="closeCanvasText"
+                    >
+                      <ImageTextOverlay
+                        ref="canvasTextLayerRef"
+                        :img-width="ocrResultSource.width"
+                        :img-height="ocrResultSource.height"
+                        :blocks="ocrResultBlocks"
+                        :mode="canvasTextMode"
+                        :translations="trResultBlocks"
+                        :show-image="false"
+                        @selection="ocrSelectedText = $event"
+                        @copied="toast('已复制')"
+                        @copy-failed="toast('复制失败，请重新滑选后再试')"
+                        @close="closeCanvasText"
+                      />
+                      <div v-if="canvasToolBusy || ocrResultBusy" class="canvas-text-busy">
+                        {{ canvasTextMode === 'translate' ? '正在识别并翻译，译文会直接贴到图上…' : '正在识别图上文字…' }}
+                      </div>
+                    </div>
                   </div>
                 </div>
-                <div v-else class="canvas-empty">
+                <div v-else class="canvas-empty" :class="{ dragover: canvasDragOver }" @contextmenu="onCanvasContextMenu" @dragover.prevent="canvasDragOver = true" @dragleave="canvasDragOver = false" @drop.prevent="onCanvasDrop">
                   <span class="ce-icon" aria-hidden="true">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/></svg>
                   </span>
-                  <h3>把屏幕抓到画布</h3>
-                  <p>点右上「截取整屏」或「框选截屏」（全局热键 {{ hotkeyInfo.hotkey }}）。框选后先出现选区下方快捷工具条，可直接画形状/写字/识别/翻译；点「完成」进入画布继续用 10 种工具编辑。</p>
+                  <h3>画布还是空的</h3>
+                  <p>{{ actionHotkeyBound('overlay') ? '按 ' + actionHotkeyText('overlay') + ' 框选截屏' : '点「框选截屏」' }}，或把图片拖进来。</p>
+                  <span class="ce-actions">
+                    <button class="btn sm p" :disabled="regionBusy" @click="startRegionShot">框选截屏</button>
+                    <button class="btn sm" @click="takeShot">截取整屏</button>
+                  </span>
                   <span class="ce-keys"><span class="kbd">Ctrl + S</span>保存并入库<span class="kbd">Ctrl + C</span>复制</span>
                 </div>
               </div>
 
               <div class="canvas-foot">
-                <span>当前工具：{{ toolName }}<span class="dot-sep"></span>Ctrl + S 保存<span class="dot-sep"></span>Ctrl + C 复制<span class="dot-sep"></span>滚轮缩放 · 放大后中键拖动平移</span>
+                <span>当前工具：{{ toolName }}<span class="dot-sep"></span>切选择工具点中标注后可删除<span class="dot-sep"></span>Ctrl + S 保存<span class="dot-sep"></span>Ctrl + C 复制<span class="dot-sep"></span>滚轮缩放 · 右键撤销</span>
                 <span class="canvas-foot-ops">
                   <span class="save-state">{{ dirty ? '有未保存修改' : lastSavedPath ? '已保存：' + lastSavedPath : '尚未保存' }}</span>
+                  <button v-if="lastSavedPath" class="btn sm" title="在资源管理器中定位已保存的截图" @click="openFolder(lastSavedPath)">打开所在目录</button>
+                  <button v-if="packBusy && packProgress" class="btn sm danger" title="取消正在进行的上传" @click="cancelAiLink">取消上传</button>
+                  <button v-if="lastPackDir" class="btn sm" title="打开刚打包的文件夹" @click="openFolder(lastPackDir)">打开打包目录</button>
                   <button class="btn sm" :disabled="!hasShot" title="复制 PNG 到剪贴板（Ctrl+C）" @click="copyShot">复制 PNG</button>
                   <button class="btn sm p" :disabled="!hasShot" title="保存并写入历史库（Ctrl+S）" @click="saveShot()">保存并入库</button>
                 </span>
               </div>
             </section>
 
-            <!-- 清单卡 -->
-            <aside class="card notes-card">
+            <!-- 截图历史预览卡（替代原标记·讲解清单）：缩略图排列，点图载入画布编辑，勾选后复制/打包 -->
+            <aside v-show="!sideHistCollapsed" class="card notes-card">
               <div class="card-head">
-                <h2>标记 · 讲解清单</h2>
-                <span class="count">{{ notes.length }} 条</span>
+                <h2>截图历史预览</h2>
+                <span class="count">{{ sideAssets.length }} 张</span>
+                <span v-if="sideCheckedCount" class="side-checked-badge">已勾选 {{ sideCheckedCount }} 张</span>
                 <span class="spacer"></span>
-                <span class="card-meta">按编号导出</span>
+                <button v-if="sideCheckedCount" class="btn sm" title="一键取消全部勾选" @click="clearSideChecked">取消勾选({{ sideCheckedCount }})</button>
+                <button class="btn sm" title="刷新历史截图列表" @click="refreshSideAssets">刷新</button>
+                <button class="btn sm" title="收起右侧历史，画布变宽" aria-label="收起截图历史预览" @click="toggleSideHist">收起 »</button>
               </div>
-              <div class="notes">
-                <div v-if="notes.length === 0" class="empty-state">还没有讲解条目。选「文字」工具点画布输入，或画任意标注自动添加。</div>
-                <article v-for="(n, i) in notes" :key="n.id" class="note">
-                  <div class="note-meta">
-                    <span class="note-idx">{{ String(i + 1).padStart(2, '0') }}</span>
-                    <span class="note-time">{{ n.time }}</span>
-                    <span class="note-ops">
-                      <button @click="editNote(i)">编辑</button>
-                      <button @click="mergeNote(i)">合并</button>
-                      <button class="danger" @click="delNote(i)">删除</button>
-                    </span>
-                  </div>
-                  <p class="note-text">{{ n.text }}</p>
-                </article>
+              <div ref="sideHistEl" class="side-hist">
+                <div v-if="sideAssets.length === 0" class="empty-state">还没有截图。截一张就会出现在这里，点图载入画布编辑。</div>
+                <div v-for="(a, i) in sideAssets" :key="a.id" class="side-thumb" :class="{ on: a.id === currentAssetId, checked: sideChecked.includes(a.id) }" :title="'点击载入画布编辑 · 按住拖出文件（勾选多张时拖出全部勾选）：' + assetFileName(a.path)" :data-side-id="a.id" @pointerdown="onSideThumbPointerDown($event, a)">
+                  <img v-if="sideThumbs[a.id]" :src="sideThumbs[a.id]" :alt="assetFileName(a.path)" draggable="false" @click="onSideThumbClick(a)" />
+                  <div v-else class="side-thumb-empty" @click="onSideThumbClick(a)">{{ String(i + 1).padStart(2, '0') }}</div>
+                  <span class="side-thumb-idx">{{ String(i + 1).padStart(2, '0') }}</span>
+                  <span v-if="isOriginalAsset(a)" class="orig-badge" title="原图：第一次截屏、未编辑">原</span>
+                  <label class="side-thumb-check" title="勾选后点下方拼接/复制/打包/删除直接生效；按住下拉扫过可一键多选" @pointerdown="onSideCheckPointerDown($event, a.id)" @click.stop.prevent>
+                    <input type="checkbox" :checked="sideChecked.includes(a.id)" @change="toggleSideCheck(a.id)" />
+                  </label>
+                </div>
               </div>
               <div class="notes-foot">
-                <button class="liquid full" @click="doExport">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 20h14"/></svg>
-                  导出《录屏说明》
-                </button>
-                <p class="foot-note">按编号引用截图 · 相对路径不裂图 · 写入导出目录</p>
+                <p class="foot-note" title="点图载入编辑 · 按住拖出文件（勾选多张拖出全部）· 勾选框按住下拉扫选，拖到边缘自动滚动">已勾选 {{ sideCheckedCount }} 张 · 点图编辑 · 按住拖出</p>
+                <div class="side-hist-ops">
+                  <button class="btn" title="勾选右侧全部截图" @click="checkAllSide">全选</button>
+                  <button v-if="sideCheckedCount" class="btn" title="一键取消全部勾选" @click="clearSideChecked">取消勾选({{ sideCheckedCount }})</button>
+                </div>
+                <div class="side-hist-ops side-hist-ops-grid">
+                  <button class="liquid" :disabled="sideCheckedCount < 2 || collageBusy" title="勾选至少 2 张后点这里，打开画布自由拖动拼接" @click="openCollage(sideCheckedAssets().map((a) => a.path))">拼接{{ sideCheckedCount ? `(${sideCheckedCount})` : '' }}</button>
+                  <button class="btn" :disabled="sideBusy" title="勾选后点这里，把勾选截图文件复制到剪贴板，去微信/QQ/文件夹 Ctrl+V 粘贴" @click="copySelectedSide">{{ sideBusy ? '复制中…' : '复制' + (sideCheckedCount ? `(${sideCheckedCount})` : '') }}</button>
+                  <button class="liquid" :disabled="packBusy" title="勾选后点这里，把勾选截图打成一个 AI 链接包上传，复制提示文本" @click="batchPackForAi">{{ packBusy ? (packProgress ? `上传中 ${packProgress.percent}%` : '打包中…') : '打包' + (sideCheckedCount ? `(${sideCheckedCount})` : '') }}</button>
+                  <button class="btn danger" :disabled="sideBusy" title="勾选后点这里，删除勾选截图的原文件（60 秒内可撤销）" @click="batchDeleteSide">删除{{ sideCheckedCount ? `(${sideCheckedCount})` : '' }}</button>
+                </div>
+                <button v-if="packBusy && packProgress" class="btn sm danger" title="取消正在进行的上传" @click="cancelAiLink">取消上传</button>
               </div>
             </aside>
+            <button v-show="sideHistCollapsed" class="side-rail" title="展开截图历史预览" aria-label="展开截图历史预览" @click="toggleSideHist">
+              <span aria-hidden="true">«</span><span class="side-rail-text">截图历史</span><span class="side-rail-count">{{ sideAssets.length }}</span>
+            </button>
           </div>
         </section>
 
@@ -3053,13 +5773,22 @@ function copyAllTranscripts() {
           <div class="page-head">
             <div>
               <h1>长截图</h1>
-              <p class="page-sub">连续抓屏 + 重叠检测 + 自动拼接，拼缝与缺口可逐处微调。</p>
+              <p class="page-sub">自动滚动抓屏并拼接，可微调拼缝。</p>
             </div>
             <div class="head-actions">
-              <button class="btn" :disabled="longBusy" @click="resetLong">清空</button>
+              <button class="btn danger" :disabled="longBusy" @click="resetLong">清空</button>
               <button class="btn" :disabled="longBusy" @click="captureOneManual">手动抓一屏</button>
-              <button class="liquid" :disabled="longBusy || longRestitchBusy" @click="startLongCapture">
-                {{ longBusy ? (longRemain > 0 ? `自动采集中… 还剩 ${longRemain} 屏` : '处理中…') : '开始自动滚动截屏' }}
+              <template v-if="longBusy">
+                <button class="btn" :title="longPaused ? '继续自动滚动采集' : '暂停：停止滚动和抓帧'" @click="longPaused ? resumeLongCapture() : pauseLongCapture()">
+                  {{ longPaused ? "继续采集" : "暂停采集" }}
+                </button>
+                <button class="liquid danger" title="停止采集，已抓的屏会直接拼接" @click="stopLongCapture">
+                  停止拼接（已抓 {{ longShots.length }} 屏）
+                </button>
+                <button class="btn" title="取消长截图，不拼接" @click="cancelLongCapture">取消</button>
+              </template>
+              <button v-else class="liquid" :disabled="longRestitchBusy" title="点开始立即最小化到后台自动滚动抓屏，不读秒" @click="startLongCapture()">
+                开始自动滚动截屏
               </button>
             </div>
           </div>
@@ -3068,22 +5797,27 @@ function copyAllTranscripts() {
             <section class="card">
               <div class="card-head">
                 <h2>采集与拼接</h2>
-                <span class="card-meta">已抓 {{ longShots.length }} 屏</span>
+                <span class="card-meta">{{ longBusy ? `${longPaused ? "已暂停" : "抓屏中"}：已抓 ${longShots.length}/${LONG_FRAMES} 屏 ${longDirArrow(longScrollDir)}` : `已抓 ${longShots.length} 屏` }}</span>
                 <span class="spacer"></span>
                 <div class="seg seg-inline" role="group" aria-label="拼接方向">
-                  <button class="seg-btn" :class="{ on: longDir === 'vertical' }" :disabled="longBusy" title="适合上下滚动的页面" @click="setLongDir('vertical')">竖向 ↓</button>
-                  <button class="seg-btn" :class="{ on: longDir === 'horizontal' }" :disabled="longBusy" title="适合左右横向滚动的页面" @click="setLongDir('horizontal')">横向 →</button>
+                  <button class="seg-btn" :class="{ on: longDir === 'vertical' }" :disabled="longBusy || longDirs.length > 0" :title="longDirs.length ? '已按逐段方向拼接，清空后可切换' : '适合上下滚动的页面'" @click="setLongDir('vertical')">竖向 ↓</button>
+                  <button class="seg-btn" :class="{ on: longDir === 'horizontal' }" :disabled="longBusy || longDirs.length > 0" :title="longDirs.length ? '已按逐段方向拼接，清空后可切换' : '适合左右横向滚动的页面'" @click="setLongDir('horizontal')">横向 →</button>
                 </div>
-                <button class="btn sm p" :disabled="longBusy || longRestitchBusy || longShots.length < 2" @click="stitchNow">拼接当前屏</button>
+                <button class="btn sm p" :disabled="longBusy || longRestitchBusy" :title="longShots.length < 2 ? '至少抓 2 屏才能拼接（先点「开始自动滚动截屏」或「手动抓一屏」）' : '把已抓的屏拼成长图'" @click="stitchNow">拼接当前屏</button>
+                <button v-if="!longResult" class="btn sm" title="拼出长图后可拖动框选裁剪" @click="toast('裁剪在拼接之后：先抓满 2 屏点「拼接当前屏」拼出长图，再点长图上方的「裁剪长图」框选')">裁剪长图</button>
               </div>
 
               <div v-if="longBusy || longRestitchBusy" class="ls-progress"><i></i></div>
               <div v-if="longShots.length" class="ls-files">
-                <span v-for="(p, i) in longShots" :key="p" class="chip">屏 {{ i + 1 }} ✓</span>
+                <button v-for="(p, i) in longShots" :key="p" type="button" class="chip long-chip" :class="{ off: longEnabled[i] === false }"
+                  :disabled="longBusy || longRestitchBusy"
+                  :title="longEnabled[i] === false ? `屏 ${i + 1} 不在长图里，点一下加入拼接` : `屏 ${i + 1} 在长图里，点一下移出（如评论区不要）`"
+                  @click="toggleLongShot(i)">屏 {{ i + 1 }} {{ longEnabled[i] === false ? "✕ 不展示" : "✓" }}</button>
+                <span class="card-meta">点屏标签选/不选，自动重新拼接（已选 {{ longEnabledIdx.length }}/{{ longShots.length }} 屏）</span>
               </div>
               <details class="ls-tip">
-                <summary>使用说明（自动滚动原理 · 微调快捷键）</summary>
-                <div>点「开始自动滚动截屏」后窗口会在 1 秒内最小化，请立刻切到目标页面并保持前台：程序会向该窗口发送滚轮（每次 3 档、间隔约 0.5 秒）并自动抓帧去重，最多 12 屏；画面连续 3 次不变或到底会自动提前结束。若目标窗口不响应滚轮，可改用「手动抓一屏」分次抓取。</div>
+                <summary>详情：使用说明</summary>
+                <div>先切到目标页面再回来点「开始自动滚动截屏」：不读秒，窗口立刻最小化到后台抓屏（目标页面保持前台）：程序会向该窗口发送滚轮（每次 3 档、间隔约 0.5 秒）并自动抓帧去重，最多 12 屏；采集时屏幕底部有悬浮条，可随时暂停（空格）、停止拼接、取消（Esc）；暂停后可点 ↑↓←→ 换方向再继续，如向下接完再向左，成品按 L 形拼接、空白处白底；画面连续 3 次不变会自动暂停等你决定。若目标窗口不响应滚轮，可改用「手动抓一屏」分次抓取。</div>
                 <div style="margin-top:8px"><b>微调</b>：选中拼缝后按方向键（↑/← 加大重叠、↓/→ 减小重叠）每次 <b>1px</b>，按住 Shift 一次 10px，[ / ] 切换拼缝；高亮带 / 斜纹框即缺口或疑似漏滚位置；+ / − 缩放、0 适应宽度、拖动画面平移。</div>
               </details>
             </section>
@@ -3091,11 +5825,11 @@ function copyAllTranscripts() {
             <section v-if="longResult" class="card">
               <div class="card-head">
                 <h2>长图结果</h2>
-                <span class="card-meta">{{ longResult.screens }} 屏 → {{ longResult.width }} × {{ longResult.height }} px（{{ longResult.direction === 'horizontal' ? '横向 →' : '竖向 ↓' }}）</span>
+                <span class="card-meta">{{ longResult.screens }} 屏 → {{ longResult.width }} × {{ longResult.height }} px（{{ longResult.direction === 'mixed' ? '多方向' : longResult.direction === 'horizontal' ? '横向 →' : '竖向 ↓' }}）</span>
               </div>
 
               <div class="ls-meta">相邻重叠 {{ longResult.overlaps.join(' / ') }} px · {{ longGapText }}</div>
-              <div class="ls-meta" :class="{ warn: !longResult.savedPath }">{{ longResult.savedPath ? '已保存 ' + longResult.savedPath : '当前为微调预览，尚未落盘（点「保存长图」或「送入画布」会自动保存）' }}</div>
+              <div class="ls-meta" :class="{ warn: !longResult.savedPath }">{{ longResult.savedPath ? '已保存 ' + longResult.savedPath : '预览中，尚未保存' }}</div>
 
               <div v-if="longResult.seams.length" class="ls-editorbar">
                 <div class="ls-row">
@@ -3151,18 +5885,12 @@ function copyAllTranscripts() {
               </div>
             </section>
 
-            <div v-else class="ls-empty">还没有拼接结果。抓取 ≥2 屏后点「拼接当前屏」，或直接点「开始自动滚动截屏」。</div>
+            <div v-else class="ls-empty">还没有长图。先切到要截的页面，点右上「开始自动滚动截屏」；或手动抓满 2 屏，再点「拼接当前屏」。</div>
           </div>
 
           <!-- 长截图底部固定工具条：长图出来后直接带工具进画布 -->
           <div v-if="showLongDock" class="long-dock" role="toolbar" aria-label="长图快捷操作">
             <button class="liquid sm" title="把长图保存并送入画布继续标注" @click="sendLongToCanvas()">送入画布继续标注</button>
-            <span class="ld-sep"></span>
-            <span class="ld-lbl">带工具进画布</span>
-            <button class="btn sm" title="带入「画笔」工具并进入画布" @click="sendLongToCanvas('pen', '画笔')">画笔</button>
-            <button class="btn sm" title="带入「矩形」工具并进入画布" @click="sendLongToCanvas('rect', '矩形')">矩形</button>
-            <button class="btn sm" title="带入「文字」工具并进入画布" @click="sendLongToCanvas('text', '文字')">文字</button>
-            <button class="btn sm" title="带入「箭头」工具并进入画布" @click="sendLongToCanvas('arrow', '箭头')">箭头</button>
             <span class="ld-sep"></span>
             <button class="btn sm" :disabled="longRestitchBusy" @click="saveLongNow()">保存长图</button>
             <button class="btn sm" @click="copyLong">复制长图</button>
@@ -3170,25 +5898,29 @@ function copyAllTranscripts() {
           </div>
         </section>
 
-        <!-- ========== 视图 3：录音转写 ========== -->
-        <section v-show="mode === 'voice'" class="view" :class="{ on: mode === 'voice' }" aria-label="录音转写">
+        <!-- ========== 视图 3：录音/录像转文字 ========== -->
+        <section v-show="mode === 'voice'" class="view" :class="{ on: mode === 'voice' }" aria-label="录音/录像转文字">
           <div class="page-head">
             <div>
-              <h1>录音转写</h1>
-              <p class="page-sub">录音、录屏、视频都能转成文字，默认全程在本机完成。</p>
+              <h1>录音/录像转文字</h1>
+              <p class="page-sub">录音、录屏、本地视频转文字。</p>
             </div>
             <div class="head-actions">
-              <button class="btn" @click="openSettings">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.1l1.9-1.4-1.9-3.3-2.2.9a7 7 0 0 0-1.9-1.1L14.4 3h-3.8l-.4 2a7 7 0 0 0-1.9 1.1l-2.2-.9-1.9 3.3 1.9 1.4a7 7 0 0 0 0 2.2L4.2 13.5l1.9 3.3 2.2-.9a7 7 0 0 0 1.9 1.1l.4 2h3.8l.4-2a7 7 0 0 0 1.9-1.1l2.2.9 1.9-3.3-1.9-1.4c.1-.3.1-.7.1-1.1z"/></svg>
-                转写引擎设置
+              <button class="btn" title="打开之前录音/录屏所在的文件夹（图片\\截屏标注工具\\recordings）" @click="openRecordingDir">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4l2 2.5h9A1.5 1.5 0 0 1 21 10v7.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/></svg>
+                打开录音文件夹
               </button>
-              <button v-if="recVideoState !== 'recording'" class="liquid" @click="startScreenRecording">
+              <button class="btn" @click="openSettings('voice')">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.1l1.9-1.4-1.9-3.3-2.2.9a7 7 0 0 0-1.9-1.1L14.4 3h-3.8l-.4 2a7 7 0 0 0-1.9 1.1l-2.2-.9-1.9 3.3 1.9 1.4a7 7 0 0 0 0 2.2L4.2 13.5l1.9 3.3 2.2-.9a7 7 0 0 0 1.9 1.1l.4 2h3.8l.4-2a7 7 0 0 0 1.9-1.1l2.2.9 1.9-3.3-1.9-1.4c.1-.3.1-.7.1-1.1z"/></svg>
+                文字转写设置
+              </button>
+              <button v-if="recVideoState === 'idle'" class="liquid" @click="startScreenRecording()">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="7"/></svg>
                 开始录屏
               </button>
-              <button v-else class="liquid danger" @click="stopScreenRecording">
+              <button v-else class="liquid danger" :disabled="recVideoState === 'stopping'" @click="stopScreenRecording">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
-                停止录屏（{{ fmtElapsed(recVideoElapsed) }}）
+                {{ recVideoState === 'stopping' ? '正在保存…（' + fmtElapsed(recVideoElapsed) + '）' : '停止录屏（' + fmtElapsed(recVideoElapsed) + '）' }}
               </button>
             </div>
           </div>
@@ -3196,22 +5928,54 @@ function copyAllTranscripts() {
           <!-- 声音来源开关：录音转写与录屏讲解共用 -->
           <div class="src-bar" role="group" aria-label="声音来源开关">
             <span class="src-label">声音来源</span>
-            <button class="src-toggle" :class="{ on: micOn }" :aria-pressed="micOn" @click="toggleMic">
-              <i class="dot"></i>打开麦克风<em>{{ micOn ? '已开' : '已关' }}</em>
+            <button class="src-toggle" :class="{ on: micOn }" :aria-pressed="micOn" :title="micOn ? '麦克风开：录屏/录音会录你的声音，点击关闭' : '麦克风关，点击打开'" @click="toggleMic">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/><path v-if="!micOn" d="m4 4 16 16"/></svg>
+              麦克风<em>{{ micOn ? '已开' : '已关' }}</em>
             </button>
-            <button class="src-toggle" :class="{ on: sysOn }" :aria-pressed="sysOn" @click="toggleSys">
-              <i class="dot"></i>打开系统声音<em>{{ sysOn ? '已开' : '已关' }}</em>
+            <button class="src-toggle" :class="{ on: sysOn }" :aria-pressed="sysOn" :title="sysOn ? '系统声音开：录电脑播放的声音，点击关闭' : '系统声音关，点击打开'" @click="toggleSys">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4z" fill="currentColor" stroke="none"/><path v-if="sysOn" d="M15.5 8.5a5 5 0 0 1 0 7M18.4 5.6a9 9 0 0 1 0 12.8"/><path v-else d="m16 9 6 6M22 9l-6 6"/></svg>
+              系统声音<em>{{ sysOn ? '已开' : '已关' }}</em>
             </button>
-            <span class="src-tip">{{ micOn && sysOn ? '两路都录：系统声音 + 麦克风自动混成一条音轨' : micOn ? '只录麦克风' : sysOn ? '只录系统声音' : '至少打开一个声音来源' }}</span>
+            <span class="src-tip">{{ micOn && sysOn ? '系统声音 + 麦克风' : micOn ? '只录麦克风' : sysOn ? '只录系统声音' : '至少打开一个' }}</span>
           </div>
+
+          <!-- 历史录音/录屏：之前录的都在这里（recordings 目录扫描，最新在前） -->
+          <section class="card rec-history">
+            <div class="card-head">
+              <h2>历史录音 / 录屏</h2>
+              <span class="count">{{ recordingItems.length }} 条</span>
+              <span class="card-meta">最新在前</span>
+              <span class="spacer"></span>
+              <button class="btn sm" :disabled="recordingBusy" @click="loadRecordings">{{ recordingBusy ? '刷新中…' : '刷新' }}</button>
+              <button class="btn sm p" @click="openRecordingDir">打开录音文件夹</button>
+            </div>
+            <div v-if="recordingItems.length" class="rec-list">
+              <div v-for="it in recordingItems" :key="it.id" class="rec-row" :class="{ 'just-finished': !!lastFinishedVideoPath && (it.path === lastFinishedVideoPath || lastFinishedVideoPath.includes(it.id)) }">
+                <span class="rec-kind" :class="it.kind">{{ it.kind === 'audio' ? '录音' : '录屏' }}</span>
+                <div class="rec-main">
+                  <div class="rec-name">{{ it.name }}</div>
+                  <div class="rec-meta">{{ fmtRecTime(it.modifiedMs) }}<template v-if="it.durationSec"> · {{ fmtElapsed(Math.round(it.durationSec)) }}</template> · {{ fmtBytes(it.sizeBytes) }}</div>
+                </div>
+                <span class="rec-btns">
+                  <button class="btn sm" title="用系统默认播放器播放" @click="playRecording(it)">播放</button>
+                  <button class="btn sm" :disabled="mediaBusy" title="用当前文字转写引擎重新转成文字" @click="retranscribeRecording(it)">重新转写</button>
+                  <button class="btn sm" :disabled="!!cutBusyId" title="按录制时标好的段（开头到结尾）切出每段+文字+重点合集" @click="cutMarkSegments(it)">{{ cutBusyId === it.id ? '切段中…' : '按标记切段' }}</button>
+                  <button class="btn sm" title="复制这个文件，去别处 Ctrl+V 粘贴" @click="copyRecording(it)">复制</button>
+                  <button class="btn sm" title="在资源管理器中定位这个文件" @click="openFolder(it.path)">定位</button>
+                  <button class="btn sm danger" title="删除整条（60 秒内可撤销）" @click="deleteRecordingItem(it)">删除</button>
+                </span>
+              </div>
+            </div>
+            <div v-else class="empty-state">还没有录音 / 录屏。点右上「开始录屏」，或下方「开始录音」，录完会出现在这里。</div>
+          </section>
 
           <div class="voice-grid">
             <div class="stack">
               <!-- 呼吸环：麦克风录音转写 -->
               <section class="card">
                 <div class="card-head">
-                  <h2>录音转写</h2>
-                  <span class="card-meta">系统声音/麦克风按上方开关采集 · 固定走本地 whisper.cpp（离线）</span>
+                  <h2>录音/录像转文字</h2>
+                  <span class="card-meta">{{ asrEngine === 'cloud' ? '腾讯云 ASR' : asrEngine === 'openai' ? '通用接口' : '本地 whisper' }}</span>
                   <span class="spacer"></span>
                   <span class="chip">{{ recState === 'recording' ? '录音中 ' + fmtElapsed(recElapsed) : recState === 'transcribing' ? '转写中…' : '待机' }}</span>
                 </div>
@@ -3223,18 +5987,22 @@ function copyAllTranscripts() {
                     <span class="b-label">{{ recState === 'recording' ? fmtElapsed(recElapsed) : recState === 'transcribing' ? '转写中' : '待命中' }}</span>
                   </div>
                   <div class="voice-actions">
-                    <button class="btn" @click="openSettings">改文字 / 选引擎</button>
+                    <button class="btn" @click="openSettings('voice')">改文字 / 选引擎</button>
                     <button v-if="recState !== 'recording'" class="liquid sm" :disabled="recState !== 'idle'" @click="startRecording">{{ recState === 'transcribing' ? '转写中…' : '开始录音' }}</button>
                     <button v-else class="liquid sm danger" @click="stopRecording">停止并转写</button>
                   </div>
                   <div class="wave" :class="{ live: recState === 'recording' }" aria-hidden="true">
                     <i v-for="(h, i) in wave" :key="i" :style="{ height: h + 'px' }"></i>
                   </div>
-                  <p class="voice-meta">{{ recMessage || '点「开始录音」后按上方开关录系统声音和/或麦克风；停止时混成 16k WAV，再交给本地 whisper.cpp 转写。' }}</p>
+                  <p class="voice-meta">{{ recMessage || '点「开始录音」，停止后自动转文字。' }}</p>
                 </div>
-                <div class="env-line" :class="{ ok: whisperReady }">
+                <div v-if="asrEngine === 'cloud'" class="env-line ok">
+                  文字转写引擎：腾讯云 ASR{{ asrHasKey ? '（密钥已保存）' : '（未保存密钥）' }}
+                  <button class="link" @click="openSettings('voice')">到设置里改引擎</button>
+                </div>
+                <div v-else class="env-line" :class="{ ok: whisperReady }">
                   whisper 环境：{{ whisperMsg || '未检测' }}
-                  <button class="link" @click="openSettings">到设置里填路径</button>
+                  <button class="link" @click="openSettings('voice')">到设置里填路径</button>
                 </div>
                 <div v-if="segments.length" class="seg-list">
                   <div v-for="(s, i) in segments" :key="i" class="seg-row">
@@ -3252,51 +6020,59 @@ function copyAllTranscripts() {
               <section class="card">
                 <div class="card-head">
                   <h2>录屏讲解</h2>
-                  <span class="card-meta">全屏视频 + 系统声音 + 麦克风（按上方开关）</span>
+                  <span class="card-meta">视频 + 声音（按上方开关）</span>
                   <span class="spacer"></span>
                   <span v-if="recVideoState === 'recording'" class="chip warn">录制中 {{ fmtElapsed(recVideoElapsed) }}</span>
                 </div>
-                <p class="field-note" style="margin-bottom:0">{{ recVideoMsg || '录屏会隐藏主窗口；停止可点右上「停止录屏」或托盘右键「停止录屏」' }}</p>
-                <p v-if="recVideoState === 'recording'" class="field-note" style="margin-top:8px;margin-bottom:0">
-                  录制中打标记：系统托盘图标右键 →「打标记（录制中）」，自动截当前主屏全帧 + 320px 缩略图 + 录制时间戳。
-                </p>
+                <p v-if="!recVideoResult" class="field-note" style="margin-bottom:0">{{ recVideoMsg || '点右上「开始录屏」，停止后在这里转写/导出。' }}</p>
+                <p v-if="recVideoState === 'recording'" class="field-note" style="margin-top:8px;margin-bottom:0">标记段：按 {{ actionHotkeyText('recordMark') }} 标开头，再按一次标结尾（或托盘右键）。</p>
                 <div v-if="recVideoResult" class="rv-info">
-                  <div><b>视频</b>　{{ recVideoResult.videoPath }}（{{ fmtBytes(recVideoResult.videoBytes) }} · {{ recVideoResult.durationSec.toFixed(1) }}s）</div>
-                  <div><b>系统声轨</b>　{{ recVideoResult.systemAudioPath || '未产出' }}</div>
-                  <div><b>麦克风轨</b>　{{ recVideoResult.micPath || '未产出' }}</div>
-                  <div class="op">{{ recVideoResult.message }}</div>
+                  <div class="rv-main" :title="recVideoResult.savedPath || recVideoResult.videoPath"><b>已保存</b> · {{ recVideoResult.durationSec.toFixed(1) }}秒 · {{ fmtBytes(recVideoResult.videoBytes) }} · {{ (recVideoResult.savedPath || recVideoResult.videoPath).split(/[\\/]/).pop() }}</div>
+                  <div class="rv-btns">
+                    <button class="btn sm" @click="openFolder(recVideoResult.savedPath || recVideoResult.videoPath)">打开目录</button>
+                    <button class="btn sm" :disabled="packBusy" title="把录屏原视频+转写稿+关键帧拼图上传生成直链，复制提示文本发给 AI" @click="packRecordingForAi">{{ packBusy ? (packProgress ? `上传中 ${packProgress.percent}%` : '打包中…') : 'AI 链接包' }}</button>
+                    <button v-if="packBusy && packProgress" class="btn sm danger" @click="cancelAiLink">取消上传</button>
+                  </div>
+                  <details class="rv-details">
+                    <summary>详情</summary>
+                    <div><b>视频</b>　{{ recVideoResult.savedPath || recVideoResult.videoPath }}</div>
+                    <div><b>系统声轨</b>　{{ recVideoResult.systemAudioPath || '未产出' }}</div>
+                    <div><b>麦克风轨</b>　{{ recVideoResult.micPath || '未产出' }}</div>
+                    <div class="op">{{ recVideoResult.message }}</div>
+                  </details>
                 </div>
 
                 <div v-if="sessionDir" class="sess">
                   <div class="sess-bar">
-                    <span class="chip">标记 {{ sessionMarks.length }} 处</span>
+                    <span class="chip">标记段 {{ sessionMarks.filter(m => m.segment).length }} 段</span>
                     <button class="btn sm" :disabled="!!sessionBusy" @click="loadSessionMarks()">刷新标记</button>
-                    <button class="btn sm p" :disabled="!!sessionBusy" @click="transcribeSessionNotes">{{ sessionBusy === 'asr' ? '转写中…' : '分段转写（按标记切分）' }}</button>
+                    <button class="btn sm p" :disabled="!!sessionBusy" @click="transcribeSessionNotes">{{ sessionBusy === 'asr' ? '转写中…' : '分段转写' }}</button>
                     <label class="sess-chk"><input v-model="exportWithVideo" type="checkbox" /> 附 video.mp4</label>
-                    <button class="btn sm" :disabled="!!sessionBusy" @click="exportNotesNow">{{ sessionBusy === 'export' ? '导出中…' : '导出本次录屏说明' }}</button>
+                    <button class="btn sm" :disabled="!!sessionBusy" @click="exportNotesNow">{{ sessionBusy === 'export' ? '导出中…' : '导出说明' }}</button>
+                    <button v-if="recVideoResult" class="btn sm" :disabled="!!cutBusyId" title="按标好的段切出每段视频+文字+重点合集" @click="cutMarkSegments({ id: recVideoResult.id, dir: sessionDir, path: recVideoResult.videoPath, kind: 'video' })">{{ cutBusyId ? '切段中…' : '按标记切段' }}</button>
                   </div>
                   <div v-if="sessionMsg" class="sess-msg">{{ sessionMsg }}</div>
                   <div v-if="sessionAsr && sessionAsr.intro" class="sess-intro"><b>开场：</b>{{ sessionAsr.intro }}</div>
-                  <div v-if="sessionMarks.length === 0" class="ls-empty" style="margin-top:8px">
-                    还没有标记。录制中可通过托盘右键「打标记（录制中）」添加；不打算标记也可以直接「分段转写」，全文会作为「录屏口述」导出。
-                  </div>
+                  <div v-if="sessionMarks.length === 0" class="ls-empty" style="margin-top:8px">还没有标记段：录制中{{ actionHotkeyBound('recordMark') ? '按 ' + actionHotkeyText('recordMark') : '用托盘右键' }}标开头、再按一次标结尾；不打标记也能直接点「分段转写」。</div>
                   <div v-for="m in sessionMarks" :key="m.id" class="mk-row">
                     <img v-if="markThumbs[m.id]" :src="markThumbs[m.id]" class="mk-thumb" alt="标记缩略图" />
                     <div class="mk-main">
                       <div class="mk-head">
                         <span class="mk-no">#{{ m.index }}</span>
-                        <span class="mk-time">{{ fmtSec(m.timeSec) }}</span>
+                        <span class="mk-time">{{ m.segment ? (m.endSec != null ? fmtMarkTime(m.timeSec) + ' – ' + fmtMarkTime(m.endSec) + '（共 ' + Math.round(m.endSec - m.timeSec) + ' 秒）' : fmtMarkTime(m.timeSec) + ' 起 · 正在标记，再按一次标结尾') : fmtMarkTime(m.timeSec) }}</span>
                         <span v-if="m.region" class="mk-tag">框选 {{ m.region[2] }}×{{ m.region[3] }}</span>
                         <span class="mk-btns">
                           <button class="btn sm" :disabled="!!sessionBusy" @click="startEditMark(m)">改文字</button>
-                          <button class="btn sm" :disabled="!!sessionBusy || m.index <= 1" :title="m.index <= 1 ? '第一条没有上一条可合并' : '把本标记文字并入上一条，并删除本标记截图'" @click="mergeMark(m.id)">并入上一条</button>
-                          <button class="btn sm" :disabled="!!sessionBusy" @click="removeMark(m.id)">删除</button>
+                          <button class="btn sm danger" :disabled="!!sessionBusy || m.index <= 1" :title="m.index <= 1 ? '第一条没有上一条可合并' : '把本标记文字并入上一条，并删除本标记截图'" @click="mergeMark(m.id)">并入上一条</button>
+                          <button class="btn sm danger" :disabled="!!sessionBusy" @click="removeMark(m.id)">删除</button>
                         </span>
                       </div>
                       <div v-if="editingMarkId === m.id" class="mk-edit">
-                        <textarea v-model="editingMarkText" rows="2" placeholder="这一段的讲解文字（可留空）"></textarea>
+                        <textarea ref="markTextareaRef" v-model="editingMarkText" rows="2" placeholder="这一段的讲解文字（可留空，也可点麦克风语音转写）" @click="markCursorPos = ($event.target as HTMLTextAreaElement).selectionStart" @keyup="markCursorPos = ($event.target as HTMLTextAreaElement).selectionStart"></textarea>
+                        <button class="btn sm" :disabled="textVoiceState === 'transcribing'" :title="'语音转写插入光标处（引擎在设置「文字转写」页选：腾讯云 ASR / 本地 whisper / 通用接口）'" @click="toggleTextVoice('mark')">{{ textVoiceState === 'recording' && voiceTarget === 'mark' ? '停止并转写（' + textVoiceElapsed + 's）' : textVoiceState === 'transcribing' && voiceTarget === 'mark' ? '转写中…' : '🎙 语音转写' }}</button>
                         <button class="btn sm p" :disabled="!!sessionBusy" @click="saveEditMark(m.id)">保存</button>
-                        <button class="btn sm" @click="editingMarkId = ''">取消</button>
+                        <button class="btn sm" @click="cancelEditMark">取消</button>
+                        <div v-if="markVoiceMsg" class="mk-voice-msg">{{ markVoiceMsg }}</div>
                       </div>
                       <div v-else class="mk-text">{{ m.text || '（尚未识别到讲解文字）' }}</div>
                     </div>
@@ -3305,7 +6081,7 @@ function copyAllTranscripts() {
                     <b>口述全文：</b>{{ sessionAsr.transcript }}
                   </div>
                   <div v-if="notesExport" class="sess-export">
-                    已导出：{{ notesExport.path }}（图片 {{ notesExport.imageCount }} 张{{ notesExport.videoCopied ? '，含 video.mp4' : '' }}）<br />
+                    <span :title="notesExport.path">已导出 · 图片 {{ notesExport.imageCount }} 张{{ notesExport.videoCopied ? ' · 含 video.mp4' : '' }}</span><br />
                     <button class="btn sm" @click="openNotesFolder">打开导出文件夹</button>
                     <button class="btn sm" @click="copyMarkdown">复制 Markdown</button>
                     <details style="margin-top:4px">
@@ -3322,7 +6098,7 @@ function copyAllTranscripts() {
                   <h2>录音 / 视频转文字</h2>
                   <span class="chip">{{ engineLabel }}</span>
                 </div>
-                <p class="field-note" style="margin-bottom:0">任何本机视频 / 音频，先由 ffmpeg 抽成 16k 单声道 WAV，再交给所选引擎转写。</p>
+                <p class="field-note" style="margin-bottom:0">选本机视频/音频，转成文字。</p>
                 <div class="input-row">
                   <input v-model="mediaPath" placeholder="本机 mp4 / mov / avi / mkv / wav / mp3 / m4a 的完整路径" />
                   <button class="btn sm" @click="useLastRecordingPath">用上次录屏</button>
@@ -3354,7 +6130,7 @@ function copyAllTranscripts() {
                   <p class="note-text">{{ t.text }}</p>
                 </article>
               </div>
-              <div v-else class="empty-state">还没有转写结果。录一段音、录一次屏，或用左侧「录音 / 视频转文字」转一个本地文件。</div>
+              <div v-else class="empty-state">还没有转写文字。录一段音，或选个视频转文字，结果会出现在这里。</div>
               <div class="notes-foot">
                 <button class="liquid full" :disabled="!transcriptItems.length" @click="copyAllTranscripts">复制全文</button>
                 <p class="foot-note">文字只保存到本机</p>
@@ -3363,72 +6139,12 @@ function copyAllTranscripts() {
           </div>
         </section>
 
-        <!-- ========== 视图 5：GIF 截图 ========== -->
-        <section v-show="mode === 'gif'" class="view" :class="{ on: mode === 'gif' }" aria-label="GIF 截图">
-          <div class="page-head">
-            <div>
-              <h1>GIF 截图</h1>
-              <p class="page-sub">把一段屏幕操作录成 GIF（内置 ffmpeg，无需另装），可选全屏或固定区域；录完可入库、加入批次。</p>
-            </div>
-            <div class="head-actions">
-              <button class="btn" :disabled="gifEnvBusy" @click="checkGifEnv">{{ gifEnvBusy ? '检测中…' : '检测 ffmpeg' }}</button>
-            </div>
-          </div>
-
-          <div class="stack">
-            <section class="card">
-              <div class="card-head">
-                <h2>录制参数</h2>
-                <span class="chip" :class="{ warn: !!(gifEnv && !gifEnv.ffmpegOk) }">{{ gifEnv ? (gifEnv.ffmpegOk ? 'ffmpeg 就绪 · 可录制' : 'ffmpeg 不可用') : '检测 ffmpeg 中…' }}</span>
-              </div>
-              <div class="env-line" :class="{ ok: !!(gifEnv && gifEnv.ffmpegOk) }">{{ gifEnv?.message || '正在检测内置 ffmpeg…' }}</div>
-              <div class="gif-form">
-                <label class="field"><span>录制时长（1–15 秒）</span><input type="number" min="1" max="15" v-model.number="gifParams.durationSec" /></label>
-                <label class="field"><span>帧率 fps（5–20）</span><input type="number" min="5" max="20" v-model.number="gifParams.fps" /></label>
-                <label class="field"><span>输出宽度</span>
-                  <select v-model.number="gifParams.width">
-                    <option v-for="o in gifWidthOptions()" :key="o.v" :value="o.v">{{ o.label }}</option>
-                  </select>
-                </label>
-                <label class="field"><span>录制范围</span>
-                  <select v-model="gifParams.scope">
-                    <option value="full">全屏</option>
-                    <option value="region">固定区域（主屏预设）</option>
-                  </select>
-                </label>
-                <label v-if="gifParams.scope === 'region'" class="field"><span>固定区域预设</span>
-                  <select v-model="gifParams.presetId">
-                    <option v-for="p in regionPresets" :key="p.id" :value="p.id">{{ p.name || p.id }}（{{ p.x1 }},{{ p.y1 }} → {{ p.x2 }},{{ p.y2 }}）</option>
-                  </select>
-                </label>
-              </div>
-              <div class="ls-actions">
-                <button class="liquid sm" :disabled="gifBusy || !!(gifEnv && !gifEnv.ffmpegOk)" @click="startGifRecord">{{ gifBusy ? '正在录制并编码 GIF…' : '开始录制 GIF' }}</button>
-              </div>
-              <p v-if="gifBusy" class="field-note" style="margin-top:8px">录制中会隐藏主窗口与托盘，持续 {{ gifParams.durationSec }} 秒后自动生成 GIF；请提前切到目标窗口并不要遮挡。</p>
-              <p v-if="gifError" class="gif-err">{{ gifError }}</p>
-            </section>
-
-            <section v-if="gifResult" class="card">
-              <div class="card-head">
-                <h2>GIF 结果</h2>
-                <span class="card-meta">{{ gifResult.width }}×{{ gifResult.height }} · {{ fmtBytes(gifResult.bytes) }} · {{ gifResult.fps }} fps · {{ gifResult.durationSec }}s</span>
-              </div>
-              <div class="gif-preview"><img :src="gifResult.dataUrl" alt="GIF 录制结果预览" /></div>
-              <div class="ls-actions">
-                <button class="btn" @click="openFolder(dirOf(gifResult.path))">打开所在文件夹</button>
-                <button class="liquid sm" @click="saveGifToHistory">保存到历史库并加入批次</button>
-              </div>
-            </section>
-          </div>
-        </section>
-
         <!-- ========== 视图 4：历史库 ========== -->
         <section v-show="mode === 'history'" class="view" :class="{ on: mode === 'history' }" aria-label="历史库">
           <div class="page-head">
             <div>
               <h1>历史库</h1>
-              <p class="page-sub">截屏 / 延时 / 长图 / 固定区域 / GIF / 取字 / 本地导入统一入库：置顶、另存、批量删除；双击或「重新编辑」可载入画布继续标注。</p>
+              <p class="page-sub">全部截图统一入库，双击可继续编辑。</p>
             </div>
             <div class="head-actions">
               <button class="btn" @click="openFolder(appPaths?.root || '')">打开保存目录</button>
@@ -3441,76 +6157,119 @@ function copyAllTranscripts() {
             @edit="openAsset"
             @toast="toast"
             @changed="onHistoryChanged"
+            @undo="onHistoryUndo"
+            @collage="openCollage"
           />
         </section>
       </div>
     </div>
 
     <!-- ================= 弹窗 ================= -->
-    <div v-if="modal" class="overlay-mask on" @click.self="closeModal">
+    <div v-if="modal" class="overlay-mask on" :class="{ 'text-pop-mask': modal === 'text' }" @click.self="closeModal">
       <!-- 设置：毛玻璃单层 + 分组 tab -->
       <div v-if="modal === 'set'" class="modal set-modal" role="dialog" aria-modal="true" aria-label="设置">
         <div class="modal-h">
           <h3>设置</h3>
-          <span class="modal-sub">保存路径 / 截屏 / 标注 / OCR / 转写 / 固定区域 / GIF</span>
+          <span class="modal-sub">v{{ APP_VERSION }} · 改完点「保存并生效」</span>
           <button class="icon-btn modal-x" aria-label="关闭设置" @click="closeModal">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
           </button>
         </div>
+        <div class="set-search">
+          <input v-model="setSearch" type="search" placeholder="搜设置：如 密钥 / 快捷键 / 存储 / 主题" aria-label="搜索设置" autocomplete="off" @input="onSetSearchInput" @keydown.enter.prevent="setSearchMatches[0] && jumpSetSearch(setSearchMatches[0])" />
+          <button v-if="setSearch" class="btn sm" @click="clearSetSearch">清空</button>
+        </div>
+        <div v-if="setSearch.trim()" class="set-search-result" role="status">
+          <template v-if="setSearchMatches.length">
+            <span>找到 {{ setSearchMatches.length }} 处，点一条直达：</span>
+            <button v-for="(m, i) in setSearchMatches" :key="i" class="set-search-chip" :class="{ on: setTab === m.tab }" @click="jumpSetSearch(m)">{{ m.title }}（{{ setTabName(m.tab) }}）</button>
+          </template>
+          <span v-else>没找到「{{ setSearch.trim() }}」，换个词试试，如：密钥、快捷键、存储、贴纸。</span>
+        </div>
         <div class="set-tabs" role="tablist" aria-label="设置分组">
-          <button v-for="t in SET_TABS" :key="t.id" class="seg-btn" :class="{ on: setTab === t.id }" role="tab" :aria-selected="setTab === t.id" @click="setTab = t.id">{{ t.name }}</button>
+          <button v-for="t in SET_TABS" :key="t.id" class="seg-btn" :class="{ on: setTab === t.id }" role="tab" :aria-selected="setTab === t.id" @click="setTab = t.id; if (t.id === 'log') void loadAppLog()">{{ t.name }}</button>
         </div>
         <div class="modal-b">
           <div v-if="!appSettings" class="h-empty sm">正在读取设置…</div>
 
           <!-- 常规 -->
           <template v-else-if="setTab === 'general'">
-            <div class="field-label">保存目录（真实路径，只读）</div>
+            <div class="field-label">外观主题</div>
+            <div class="seg" role="group" aria-label="外观主题">
+              <button type="button" class="seg-btn" :class="{ on: themeMode === 'light' }" :aria-pressed="themeMode === 'light'" @click="pickThemeMode('light')">浅色</button>
+              <button type="button" class="seg-btn" :class="{ on: themeMode === 'dark' }" :aria-pressed="themeMode === 'dark'" @click="pickThemeMode('dark')">深色</button>
+              <button type="button" class="seg-btn" :class="{ on: themeMode === 'system' }" :aria-pressed="themeMode === 'system'" @click="pickThemeMode('system')">跟随系统</button>
+            </div>
+            <p class="field-note">切换立即生效并记住选择，小窗/贴图等其它窗口会一起变；不用点「保存并生效」。</p>
+            <div class="field-label">保存目录</div>
             <div class="path-row">
               <input :value="appPaths?.root || '读取中…'" readonly />
               <button class="btn sm" @click="openFolder(appPaths?.root || '')">打开保存目录</button>
               <button class="btn sm" @click="openFolder(appPaths?.exportDir || '')">打开导出目录</button>
             </div>
+            <div class="row-btns">
+              <button class="btn sm" @click="openFolder(appPaths?.captureDir || '')">打开截图目录</button>
+              <button class="btn sm" @click="openFolder(appPaths?.historyDir || '')">打开历史库目录</button>
+              <button class="btn sm" @click="openFolder(appPaths?.recordingDir || '')">打开录音/录屏目录</button>
+              <button class="btn sm" @click="openFolder(appPaths?.stickerDir || ((appPaths?.root || '') + '\\stickers'))">打开贴纸目录</button>
+            </div>
             <div class="switch-row">
-              <span>开机自动启动（写当前用户 Run 项，无需管理员）</span>
+              <span title="写当前用户 Run 项，无需管理员">开机自动启动</span>
               <button class="switch" role="switch" :aria-checked="autostartOn" aria-label="开机自动启动" @click="setAutostart(!autostartOn)"><i></i></button>
             </div>
-            <div class="field-label">全局热键（可多槽位；需带 Ctrl/Alt/Shift/Win 或 F1–F12）</div>
+            <div class="field-label">全局热键</div>
+            <p class="field-note">快捷键可选，没设置点「一键设置」。</p>
             <div
-              v-for="a in [{ action: 'overlay', label: '框选截屏', desc: '冻结全屏后拖框选区，进选区下方快捷工具条' }, { action: 'delayShot', label: '延时截图', desc: '倒计时结束后自动抓屏并入库（秒数用「截屏」分组的默认延时）' }, { action: 'directOcr', label: '直接取字', desc: '直接打开框选取字（OCR）' }]"
+              v-for="a in [{ action: 'overlay', label: '框选截屏', desc: '拖框选区截图' }, { action: 'delayShot', label: '延时截图', desc: '倒计时后抓屏入库' }, { action: 'directOcr', label: '框选取字', desc: '框选屏幕区域识别文字' }, { action: 'fullShot', label: '截取整屏', desc: '截当前画面进小窗' }, { action: 'recordToggle', label: '开始/停止录屏', desc: '按一次开始，再按停止' }, { action: 'longShot', label: '长截图', desc: '框选后自动滚动拼接' }, { action: 'recordMark', label: '打标记', desc: '录制中标一段开头/结尾' }, { action: 'pinClipboard', label: '贴图置顶', desc: '剪贴板图片贴到桌面' }]"
               :key="a.action"
+              :id="'hk-row-' + a.action"
               class="hk-row"
+              :class="{ hl: hotkeyHighlight === a.action }"
             >
               <div class="hk-main"><b>{{ a.label }}</b><em>{{ a.desc }}</em></div>
               <span class="row-end">
-                <span class="kbd">{{ actionHotkeyText(a.action) }}</span>
-                <button class="btn sm" :class="{ on: hotkeyRecording && hotkeyTarget === a.action }" @click="startHotkeyRecord(a.action)">{{ hotkeyRecording && hotkeyTarget === a.action ? '请按下组合键…（Esc 取消）' : '修改' }}</button>
+                <span class="kbd" :class="{ bad: actionHotkeyBad(a.action) }">{{ actionHotkeyText(a.action) }}{{ actionHotkeyBad(a.action) ? ' 被占用' : '' }}</span>
+                <button v-if="!actionHotkeyBound(a.action) || actionHotkeyBad(a.action)" class="btn sm p" :disabled="oneClickBusy === a.action" title="自动分配一个不冲突的组合键并真实注册；被占用自动换下一个" @click="oneClickHotkey(a.action)">{{ oneClickBusy === a.action ? '设置中…' : actionHotkeyBad(a.action) ? '一键换一个' : '一键设置' }}</button>
+                <button class="btn sm" :class="{ on: hotkeyRecording && hotkeyTarget === a.action }" @click="startHotkeyRecord(a.action)">{{ hotkeyRecording && hotkeyTarget === a.action ? '请按下组合键…（Esc 取消）' : actionHotkeyBound(a.action) ? '修改' : '自己按' }}</button>
+                <button v-if="a.action !== 'overlay' && actionHotkeyBound(a.action)" class="btn sm danger" @click="clearActionHotkey(a.action)">清除</button>
               </span>
             </div>
-            <div class="env-line" :class="{ ok: hotkeyInfo.registered }">{{ hotkeyInfo.message || (hotkeyInfo.registered ? '框选截屏热键已注册' : '框选截屏热键未注册（可能被其它程序占用，窗口内快捷键仍可用）') }}</div>
+            <div class="env-line" :class="{ ok: hotkeyInfo.registered }">{{ hotkeyInfo.message || (hotkeyInfo.registered ? '框选截屏热键已注册' : '框选截屏热键未注册（可能被占用）') }}</div>
+            <details class="help-details"><summary>详情：窗口内快捷键</summary>
             <div class="shortcut-box">
+              <span class="dim-note">显示的快捷键均已真实注册；「一键设置」自动分配（整屏 Alt+S、录屏 Alt+R、长截图 Alt+L，被占用自动换），也可点「自己按」改绑。Ctrl+A 是通用「全选」，不绑截屏。</span><br />
               <b>窗口内快捷键</b>：Ctrl+Z 撤销 · Ctrl+Y / Ctrl+Shift+Z 重做 · Ctrl+C 复制 PNG 到系统剪贴板 · Ctrl+S 保存并入库 · Delete 删除选中对象 · 方向键微移选中对象（Shift 10px）· Esc 取消选中 / 回到选择工具<br />
-              <span class="dim-note">关闭主窗口会隐藏到系统托盘，右键托盘图标选「退出」才真正退出；固定区域热键在「固定区域」分组里逐个设置。</span>
-            </div>
+              <span class="dim-note">关闭主窗口只是隐藏到托盘，右键托盘选「退出」才真正退出；固定区域热键在「固定区域」页设置。</span>
+            </div></details>
           </template>
 
           <!-- 截屏 -->
           <template v-else-if="setTab === 'capture'">
-            <label class="field"><span>延时截图默认秒数（0–60；0 表示不延时）</span><input type="number" min="0" max="60" v-model.number="appSettings.capture.delaySec" /></label>
+            <div id="set-anchor-screen"><div v-if="screenProblem" class="set-problem" role="alert"><span class="set-problem-mark" aria-hidden="true">!</span><span>{{ screenProblem }}</span></div></div>
+            <label class="field"><span>延时秒数（0–60，0=不延时）</span><input type="number" min="0" max="60" v-model.number="appSettings.capture.delaySec" /></label>
             <label class="field"><span>抓屏显示器</span>
               <select v-model="appSettings.capture.monitorMode">
-                <option value="cursor">光标所在显示器（多屏推荐）</option>
+                <option value="cursor">光标所在显示器</option>
                 <option value="primary">固定主显示器</option>
               </select>
             </label>
             <div class="switch-row">
-              <span>保存 / 延时 / 固定区域截图时写入历史库与批次托盘（关闭则只落 PNG 文件）</span>
+              <span title="关闭则只保存 PNG 文件">截图写入历史库与小窗</span>
               <button class="switch" role="switch" :aria-checked="appSettings.capture.saveHistory" aria-label="保存历史" @click="appSettings.capture.saveHistory = !appSettings.capture.saveHistory"><i></i></button>
             </div>
             <div class="switch-row">
-              <span>截图白闪提示（截屏瞬间闪一下）</span>
+              <span>截图白闪提示</span>
               <button class="switch" role="switch" :aria-checked="appSettings.capture.flash" aria-label="截图白闪" @click="appSettings.capture.flash = !appSettings.capture.flash"><i></i></button>
             </div>
+            <div class="switch-row">
+              <span title="框选、整屏、延时、固定区域、长截图完成后，图片自动放进系统剪贴板，去微信/QQ/输入框直接粘贴">截屏后自动复制到剪贴板</span>
+              <button class="switch" role="switch" :aria-checked="appSettings.capture.autoCopy" aria-label="截屏后自动复制到剪贴板" @click="appSettings.capture.autoCopy = !appSettings.capture.autoCopy"><i></i></button>
+            </div>
+            <div class="switch-row">
+              <span>防截屏保护（点一下立刻生效）</span>
+              <button class="switch" role="switch" :aria-checked="appSettings.capture.contentProtection" aria-label="防截屏保护" @click="toggleContentProtection"><i></i></button>
+            </div>
+            <p class="field-note">开：贴图、悬浮条截屏录屏截不进去，但远程桌面看不见、会是黑框。关：远程能看见，但会被截进画面。远程用时关掉，本机用时打开。</p>
             <div class="switch-row">
               <span>框选时选区外暗化</span>
               <button class="switch" role="switch" :aria-checked="appSettings.capture.maskEnabled" aria-label="框选暗化" @click="appSettings.capture.maskEnabled = !appSettings.capture.maskEnabled"><i></i></button>
@@ -3518,23 +6277,23 @@ function copyAllTranscripts() {
             <label class="field"><span>暗化强度（0–0.9）</span>
               <span class="range-row"><input class="range" type="range" min="0" max="0.9" step="0.05" v-model.number="appSettings.capture.maskOpacity" aria-label="暗化强度" /><b>{{ (appSettings.capture.maskOpacity ?? 0).toFixed(2) }}</b></span>
             </label>
-            <p class="field-note">说明：暗化开关与强度已写入本机 config.json；覆盖层本批沿用固定暗化样式，下一批（决策 5）接入覆盖层时生效。</p>
+            <details class="help-details"><summary>详情</summary><p class="field-note">暗化设置已存本机；覆盖层当前沿用固定暗化样式，接入后生效。</p></details>
           </template>
 
           <!-- 标注与贴纸 -->
           <template v-else-if="setTab === 'annot'">
             <div class="field-label">贴纸</div>
-            <label class="field"><span>放置贴纸时默认最大边占画布宽度的比例（0.05–1.00）</span>
+            <label class="field"><span>贴纸默认大小（占画布宽 0.05–1.00）</span>
               <span class="range-row"><input class="range" type="range" min="0.05" max="1" step="0.01" v-model.number="appSettings.sticker.defaultScale" aria-label="贴纸默认缩放" /><b>{{ (appSettings.sticker.defaultScale ?? 0.25).toFixed(2) }}</b></span>
             </label>
             <label class="field"><span>贴纸缩放采样质量</span>
               <select v-model="appSettings.sticker.quality">
-                <option value="high">高（平滑，观感最好）</option>
+                <option value="high">高（平滑）</option>
                 <option value="medium">中</option>
                 <option value="low">低（像素风）</option>
               </select>
             </label>
-            <div class="field-label">默认文字样式（新建文字时使用；选中文字对象后可在画布上方样式条继续调）</div>
+            <div class="field-label">默认文字样式</div>
             <label class="field"><span>字号（10–160）</span><input type="number" min="10" max="160" v-model.number="textStyle.fontSize" /></label>
             <div class="switch-row">
               <span>文字描边</span>
@@ -3550,25 +6309,90 @@ function copyAllTranscripts() {
             <label class="field"><span>阴影模糊（0–24）与颜色</span>
               <span class="range-row"><input class="range" type="range" min="0" max="24" step="1" v-model.number="textStyle.shadowBlur" aria-label="默认阴影模糊" /><input type="color" class="sb-color" :value="hexColor(textStyle.shadowColor)" aria-label="默认阴影颜色" @input="setShadowColor" /></span>
             </label>
-            <p class="field-note">自定义贴纸保存在本机图片目录的 stickers 文件夹，可在画布「贴纸」工具面板里导入 / 管理 / 删除。</p>
+            <p class="field-note" title="保存在本机图片目录的 stickers 文件夹">自定义贴纸在画布「贴纸」面板里导入/管理。</p>
           </template>
 
-          <!-- OCR 与翻译 -->
+          <!-- 识别与翻译 -->
           <template v-else-if="setTab === 'ocr'">
-            <div class="field-label">OCR 引擎（选区取字 / 覆盖层识别共用）</div>
-            <div class="seg" role="group" aria-label="OCR 引擎">
-              <button class="seg-btn" :class="{ on: appSettings.ocr.engine === 'win' }" @click="appSettings.ocr.engine = 'win'">本机 Windows OCR</button>
-              <button class="seg-btn" :class="{ on: appSettings.ocr.engine === 'cloud' }" @click="appSettings.ocr.engine = 'cloud'">腾讯云 OCR</button>
-              <button class="seg-btn" :class="{ on: appSettings.ocr.engine === 'auto' }" @click="appSettings.ocr.engine = 'auto'">自动（云端优先）</button>
+            <p class="field-note">这一页对应画布智能区的「识别本图 / 框选取字 / 翻译 / 识别码」：识别引擎管认字，翻译引擎管把认出的字译成外文；识别码在本机解码、贴图不用填这里。</p>
+            <div class="field-label" id="set-anchor-ocr">识别引擎（对应智能区「识别本图 / 框选取字」，翻译也先靠它认字）</div>
+            <div v-if="probeOcr.state === 'bad'" class="set-problem" role="alert"><span class="set-problem-mark" aria-hidden="true">!</span><span>{{ probeOcr.problem }}</span></div>
+            <div class="seg" role="group" aria-label="识别引擎">
+              <button type="button" class="seg-btn" :class="{ on: appSettings.ocr.engine === 'win' }" :aria-pressed="appSettings.ocr.engine === 'win'" @click="pickOcrEngine('win')">本机识别</button>
+              <button type="button" class="seg-btn" :class="{ on: appSettings.ocr.engine === 'cloud' }" :aria-pressed="appSettings.ocr.engine === 'cloud'" @click="pickOcrEngine('cloud')">腾讯云识别</button>
+              <button type="button" class="seg-btn" :class="{ on: appSettings.ocr.engine === 'auto' }" :aria-pressed="appSettings.ocr.engine === 'auto'" @click="pickOcrEngine('auto')">自动（云端优先）</button>
+              <button type="button" class="seg-btn" :class="{ on: appSettings.ocr.engine === 'openai' }" :aria-pressed="appSettings.ocr.engine === 'openai'" @click="pickOcrEngine('openai')">通用接口（OpenAI 兼容）</button>
             </div>
-            <p class="field-note">「本机 Windows OCR」离线、默认；「腾讯云 OCR」（GeneralBasicOCR）复用 config.json 里已有的腾讯云密钥，失败会自动回退本机 Windows OCR 并在结果里注明原因。</p>
-            <label class="field"><span>OCR 语言（本机 Windows OCR 语言标记，如 zh-Hans / en-US）</span><input v-model="appSettings.ocr.lang" placeholder="zh-Hans" /></label>
-            <div class="field-label">翻译引擎</div>
+            <div v-if="appSettings.ocr.engine === 'win'" id="set-engine-ocr-win" class="engine-panel">
+              <p class="field-note"><b>本机识别</b>：离线识别，不联网、不上传图片，也不用填任何密钥。识别语言在下方「识别语言」里选（如 zh-Hans）。识别不准时可切到「自动（云端优先）」。</p>
+            </div>
+            <div v-else-if="appSettings.ocr.engine === 'openai'" id="set-engine-ocr-openai" class="engine-panel">
+              <p class="field-note">填接口地址 + Key + 模型名。图片发到该接口识别；Key 只存本机。</p><details class="help-details"><summary>详情</summary><p class="field-note">接 OpenAI 兼容视觉模型；本机 Ollama/LM Studio 可不填 Key。失败直接报错、不回退。</p></details>
+              <label class="field"><span>一键粘贴填入（地址 / Key / 模型整段）</span><textarea class="input" v-model="openaiPasteText.ocr" rows="3" autocomplete="off" spellcheck="false" placeholder="base_url: https://api.example.com/v1&#10;API Key: sk-...&#10;模型: 模型名"></textarea></label>
+              <div class="row-btns"><button class="btn sm" @click="parseOpenaiPaste('ocr')">解析并填入</button></div>
+              <div v-if="openaiPasteMsg.ocr" class="env-line">{{ openaiPasteMsg.ocr }}</div>
+              <label class="field"><span>接口地址 base_url（如 https://api.example.com/v1）</span><input v-model="appSettings.ocrOpenai.baseUrl" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false" /></label>
+              <label class="field"><span>API Key（本机模型可留空）</span><input v-model="appSettings.ocrOpenai.apiKey" type="password" autocomplete="off" placeholder="sk-..." /></label>
+              <label class="field"><span>模型名（需支持看图）</span><input v-model="appSettings.ocrOpenai.model" placeholder="模型名" autocomplete="off" spellcheck="false" /></label>
+              <p class="field-note model-hint">推荐带 <b>vision</b> 的 flash 档；<b>必须支持看图，纯文字模型识别不了</b>。档位怎么选：名字带 flash / mini / lite 的快、便宜，日常够用；带 pro / max / plus 的更强但慢、贵，复杂内容才用。示例点一下填入（以服务商控制台模型列表为准，填后可改）：<button type="button" class="model-chip" @click="appSettings.ocrOpenai.model = 'gpt-4o-mini'">gpt-4o-mini</button><button type="button" class="model-chip" @click="appSettings.ocrOpenai.model = 'qwen-vl-flash'">qwen-vl-flash</button></p>
+              <div class="row-btns"><button class="btn sm" :disabled="openaiTestBusy === 'ocr'" @click="testOpenaiCompat('ocr')">{{ openaiTestBusy === 'ocr' ? '测试中…' : '测试连接' }}</button></div>
+              <div v-if="openaiTestMsg.ocr" class="env-line" :class="{ ok: openaiTestMsg.ocr.startsWith('✓'), bad: openaiTestMsg.ocr.startsWith('测试失败') }">{{ openaiTestMsg.ocr }}<details v-if="openaiTestRaw.ocr" class="help-details"><summary>原始报错</summary><span class="dim">{{ openaiTestRaw.ocr }}</span></details></div>
+            </div>
+            <div v-else :id="'set-engine-ocr-' + appSettings.ocr.engine" class="engine-panel">
+            <p class="field-note">{{ appSettings.ocr.engine === 'auto' ? '自动（云端优先）：先用腾讯云识别，失败自动回退本机识别并注明原因。' : '腾讯云识别失败会自动回退本机识别。' }}{{ hasTencentKey ? '密钥已填，与文字转写共用，不用再填。' : '密钥还没填：识别、翻译、文字转写共用同一对，在「文字转写」页填一次即可。' }}</p>
+            <div class="ai-steps" id="set-steps-ocr" :class="{ 'perm-alert': permAlert.ocr }">
+              <div class="ai-steps-title">腾讯云识别没开通或没权限时，照这三步开</div>
+              <ol class="ai-steps-list">
+                <li>开通文字识别：点「打开文字识别控制台」，登录后开通文字识别（通用印刷体）。 <button class="btn sm" @click="openExternal(EXT_LINKS.ocr)">打开文字识别控制台开通 ↗</button></li>
+                <li>给子账号加识别权限：点「打开访问管理」，点你的子账号 → 权限 → 关联策略 → 搜 <b>QcloudOCRFullAccess</b>（或文字识别相关策略）勾上确定；只读权限不够，要能调用识别。 <button class="btn sm" @click="openExternal(EXT_LINKS.cam)">打开访问管理 ↗</button></li>
+                <li>回来点「测试腾讯云识别」，通了再点右下角「保存并生效」。</li>
+              </ol>
+              <div class="row-btns">
+                <button v-if="!hasTencentKey" class="btn sm" @click="setTab = 'voice'; asrEngine = 'cloud'">去「文字转写」页填密钥</button>
+                <button class="btn sm" :disabled="!!apiTestBusy" title="发一张小测试图真测腾讯云识别（密钥与文字转写共用）" @click="testApiSample('tencent-ocr')">{{ apiTestBusy === 'tencent-ocr' ? '测试中…' : '测试腾讯云识别' }}</button>
+              </div>
+              <div v-if="apiTestMsg['tencent-ocr']" class="env-line" :class="{ ok: apiTestOk['tencent-ocr'], bad: apiTestOk['tencent-ocr'] === false }">{{ apiTestMsg['tencent-ocr'] }}<details v-if="apiTestRaw['tencent-ocr']" class="help-details"><summary>原始报错</summary><span class="dim">{{ apiTestRaw['tencent-ocr'] }}</span></details></div>
+            </div>
+            </div>
+            <label class="field"><span>识别语言（如 zh-Hans）</span><input v-model="appSettings.ocr.lang" placeholder="zh-Hans" /></label>
+            <div class="field-label" id="set-anchor-translate">翻译引擎</div>
+            <div v-if="probeTr.state === 'bad'" class="set-problem" role="alert"><span class="set-problem-mark" aria-hidden="true">!</span><span>{{ probeTr.problem }}</span></div>
             <div class="seg" role="group" aria-label="翻译引擎">
-              <button class="seg-btn" :class="{ on: appSettings.translate.engine === 'tencent' }" @click="appSettings.translate.engine = 'tencent'">腾讯云 TMT（推荐）</button>
-              <button class="seg-btn" :class="{ on: appSettings.translate.engine === 'mymemory' }" @click="appSettings.translate.engine = 'mymemory'">MyMemory 备用</button>
+              <button type="button" class="seg-btn" :class="{ on: appSettings.translate.engine === 'mymemory' }" :aria-pressed="appSettings.translate.engine === 'mymemory'" @click="pickTranslateEngine('mymemory')">免费翻译（默认）</button>
+              <button type="button" class="seg-btn" :class="{ on: appSettings.translate.engine === 'tencent' }" :aria-pressed="appSettings.translate.engine === 'tencent'" @click="pickTranslateEngine('tencent')">腾讯云 TMT（已停售）</button>
+              <button type="button" class="seg-btn" :class="{ on: appSettings.translate.engine === 'openai' }" :aria-pressed="appSettings.translate.engine === 'openai'" @click="pickTranslateEngine('openai')">通用接口（OpenAI 兼容）</button>
             </div>
-            <p class="field-note">腾讯云机器翻译优先，失败自动回退 MyMemory 备用接口；无网络或离线环境可切换为 MyMemory。</p>
+            <div v-if="appSettings.translate.engine === 'openai'" id="set-engine-tr-openai" class="engine-panel">
+              <p class="field-note">填接口地址 + Key + 模型名。文本发到该接口翻译；Key 只存本机。</p><details class="help-details"><summary>详情</summary><p class="field-note">接 OpenAI 兼容对话模型；本机模型可不填 Key。失败直接报错、不回退。</p></details>
+              <label class="field"><span>一键粘贴填入（地址 / Key / 模型整段）</span><textarea class="input" v-model="openaiPasteText.translate" rows="3" autocomplete="off" spellcheck="false" placeholder="base_url: https://api.example.com/v1&#10;API Key: sk-...&#10;模型: 模型名"></textarea></label>
+              <div class="row-btns"><button class="btn sm" @click="parseOpenaiPaste('translate')">解析并填入</button></div>
+              <div v-if="openaiPasteMsg.translate" class="env-line">{{ openaiPasteMsg.translate }}</div>
+              <label class="field"><span>接口地址 base_url（如 https://api.example.com/v1）</span><input v-model="appSettings.translateOpenai.baseUrl" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false" /></label>
+              <label class="field"><span>API Key（本机模型可留空）</span><input v-model="appSettings.translateOpenai.apiKey" type="password" autocomplete="off" placeholder="sk-..." /></label>
+              <label class="field"><span>模型名</span><input v-model="appSettings.translateOpenai.model" placeholder="模型名" autocomplete="off" spellcheck="false" /></label>
+              <p class="field-note model-hint">翻译推荐 flash 档，快又便宜。档位怎么选：名字带 flash / mini / lite 的快、便宜，日常够用；带 pro / max / plus 的更强但慢、贵，复杂内容才用。示例点一下填入（以服务商控制台模型列表为准，填后可改）：<button type="button" class="model-chip" @click="appSettings.translateOpenai.model = 'gpt-4o-mini'">gpt-4o-mini</button><button type="button" class="model-chip" @click="appSettings.translateOpenai.model = 'qwen-turbo'">qwen-turbo</button><button type="button" class="model-chip" @click="appSettings.translateOpenai.model = 'deepseek-chat'">deepseek-chat</button></p>
+              <div class="row-btns"><button class="btn sm" :disabled="openaiTestBusy === 'translate'" @click="testOpenaiCompat('translate')">{{ openaiTestBusy === 'translate' ? '测试中…' : '测试连接' }}</button></div>
+              <div v-if="openaiTestMsg.translate" class="env-line" :class="{ ok: openaiTestMsg.translate.startsWith('✓'), bad: openaiTestMsg.translate.startsWith('测试失败') }">{{ openaiTestMsg.translate }}<details v-if="openaiTestRaw.translate" class="help-details"><summary>原始报错</summary><span class="dim">{{ openaiTestRaw.translate }}</span></details></div>
+            </div>
+            <div v-else-if="appSettings.translate.engine === 'mymemory'" id="set-engine-tr-mymemory" class="engine-panel">
+              <p class="field-note"><b>免费翻译（MyMemory，默认）</b>：不用开通、不用填密钥，文本会发到 MyMemory 翻译。免费额度有限，连着翻容易被限流（等一会儿再试）。腾讯云机器翻译已停售，新用户不用开通。</p>
+              <div class="row-btns">
+                <button class="btn sm" :disabled="!!apiTestBusy" title="发 Hello 真测免费翻译接口" @click="testApiSample('mymemory')">{{ apiTestBusy === 'mymemory' ? '测试中…' : '测试免费翻译' }}</button>
+              </div>
+              <div v-if="apiTestMsg['mymemory']" class="env-line" :class="{ ok: apiTestOk['mymemory'], bad: apiTestOk['mymemory'] === false }">{{ apiTestMsg['mymemory'] }}</div>
+            </div>
+            <div v-else id="set-engine-tr-tencent" class="engine-panel">
+            <p class="field-note">失败自动回退 MyMemory。{{ hasTencentKey ? '密钥已填，与文字转写共用，不用再填。' : '密钥还没填：识别、翻译、文字转写共用同一对，在「文字转写」页填一次即可。' }}</p>
+            <div class="ai-steps" id="set-steps-tmt" :class="{ 'perm-alert': permAlert.tmt }">
+              <div class="ai-steps-title">腾讯云机器翻译已停售（2027-01-31 停止服务）</div>
+              <p class="field-note">新用户不用开通，也开不了了，默认用「免费翻译」即可。以前已经开通的账号在停服前仍可选用这里，失败会自动回退免费翻译；停服后请切回免费翻译或通用接口。</p>
+              <div class="row-btns">
+                <button v-if="!hasTencentKey" class="btn sm" @click="setTab = 'voice'; asrEngine = 'cloud'">去「文字转写」页填密钥</button>
+                <button class="btn sm" :disabled="!!apiTestBusy" title="发 Hello 真测腾讯云翻译（已开通用户）" @click="testApiSample('tencent-translate')">{{ apiTestBusy === 'tencent-translate' ? '测试中…' : '测试腾讯云翻译' }}</button>
+              </div>
+              <div v-if="apiTestMsg['tencent-translate']" class="env-line" :class="{ ok: apiTestOk['tencent-translate'], bad: apiTestOk['tencent-translate'] === false }">{{ apiTestMsg['tencent-translate'] }}<details v-if="apiTestRaw['tencent-translate']" class="help-details"><summary>原始报错</summary><span class="dim">{{ apiTestRaw['tencent-translate'] }}</span></details></div>
+            </div>
+            </div>
             <label class="field"><span>默认目标语言</span>
               <select v-model="appSettings.translate.target">
                 <option value="en">英文</option>
@@ -3579,38 +6403,71 @@ function copyAllTranscripts() {
             </label>
           </template>
 
-          <!-- 转写 -->
+          <!-- 文字转写 -->
           <template v-else-if="setTab === 'voice'">
-            <div class="field-label">转写引擎</div>
-            <div class="seg" role="group" aria-label="转写引擎">
+            <div id="set-anchor-audio"><div v-if="audioProblem" class="set-problem" role="alert"><span class="set-problem-mark" aria-hidden="true">!</span><span>{{ audioProblem }}</span></div></div>
+            <div class="field-label" id="set-anchor-asr">文字转写引擎（对应左侧「录音/录像转文字」，选好引擎下方直接填 API / 路径）</div>
+            <div v-if="probeAsr.state === 'bad'" class="set-problem" role="alert"><span class="set-problem-mark" aria-hidden="true">!</span><span>{{ probeAsr.problem }}</span></div>
+            <div class="seg" role="group" aria-label="文字转写引擎">
               <button class="seg-btn" :class="{ on: asrEngine === 'local' }" :aria-pressed="asrEngine === 'local'" @click="asrEngine = 'local'">本地 whisper.cpp</button>
               <button class="seg-btn" :class="{ on: asrEngine === 'cloud' }" :aria-pressed="asrEngine === 'cloud'" @click="asrEngine = 'cloud'">腾讯云 ASR</button>
+              <button type="button" class="seg-btn" :class="{ on: asrEngine === 'openai' }" :aria-pressed="asrEngine === 'openai'" @click="asrEngine = 'openai'">通用接口（OpenAI 兼容）</button>
             </div>
-            <p class="field-note">只有「转文字 / 分段转写」用到；录屏、打标记、导出《录屏说明》都不需要。</p>
+            <p class="field-note">录音/录像转成文字时用到，录屏不需要。选哪个引擎，下方就直接填哪个的 API 或路径，不用再点别处。</p>
 
             <template v-if="asrEngine === 'cloud'">
-              <div class="whisper-help">
-                <b>腾讯云 ASR（一句话识别）</b>：和转录助手同一条链路——ffmpeg 抽 16k 单声道音频，按 55 秒切段上传（单句上限 60 秒、上传大小有限），逐段识别后拼接。<br />
-                1) 打开腾讯云控制台 → 访问管理 → API 密钥管理，复制 SecretId 与 SecretKey（也可直接沿用转录助手 <code>config.json</code> 里的那一对）；<br />
-                2) 填到下面几行 → 点「保存」；<br />
-                3) 改回「本地 whisper.cpp」即全程离线。<br />
-                <span class="dim">密钥只写入本机 <code>config.json</code>，不回显完整 SecretKey，也不会随导出文件带出；云端识别会把音频片段发到腾讯云。</span>
+              <p class="field-note">只用子账号密钥，不要填主账号密钥；密钥只存本机，音频片段发腾讯云识别。</p>
+              <div class="ai-steps" id="set-steps-asr" :class="{ 'perm-alert': permAlert.asr }">
+                <div class="ai-steps-title">语音识别没开通或没权限时，照这三步开</div>
+                <ol class="ai-steps-list">
+                  <li>开通语音识别：点「打开 ASR 控制台」，登录后开通语音识别（一句话识别）。 <button class="btn sm" @click="openExternal(EXT_LINKS.asr)">打开 ASR 控制台开通 ↗</button></li>
+                  <li>给子账号加转写权限：点「打开访问管理」，点你的子账号 → 权限 → 关联策略 → 搜 <b>QcloudASRFullAccess</b>（或语音识别相关策略）勾上确定；只读权限不够，要能调用识别。 <button class="btn sm" @click="openExternal(EXT_LINKS.cam)">打开访问管理 ↗</button></li>
+                  <li>回来在下面填子账号密钥（识别、翻译共用同一对，只填一次），点「测试腾讯云 ASR」，通了再点右下角「保存并生效」。</li>
+                </ol>
+                <div class="row-btns">
+                  <button class="btn sm" @click="openExternal(EXT_LINKS.camKey)">打开 API 密钥管理 ↗</button>
+                  <button class="btn sm" @click="openExternal(EXT_LINKS.camUser)">打开子账号管理 ↗</button>
+                </div>
+                <p class="field-note">只用子账号密钥（建用户时只勾「编程访问」），别填主账号密钥；密钥只存本机，音频片段发腾讯云识别。改回「本地 whisper.cpp」即全程离线。</p>
               </div>
-              <label class="field"><span>腾讯云 SecretId</span><input v-model="asrSecretId" placeholder="AKID..." /></label>
-              <label class="field"><span>腾讯云 SecretKey（留空 = 保持已保存的密钥{{ asrHasKey ? '（已保存）' : '（未保存）' }}）</span><input v-model="asrSecretKey" type="password" placeholder="留空则不修改" /></label>
-              <label class="field"><span>地域 Region（默认 ap-guangzhou，可留空）</span><input v-model="asrRegion" placeholder="ap-guangzhou" /></label>
+              <label class="field"><span>一键粘贴填入（含 SecretId / SecretKey 的整段）</span><textarea class="input" v-model="asrPasteText" rows="3" autocomplete="off" spellcheck="false" placeholder="SecretId: AKIDxxxx&#10;SecretKey: xxxx"></textarea></label>
+              <div class="row-btns"><button class="btn sm" @click="parseAsrPaste">解析并填入</button></div>
+              <div v-if="asrPasteMsg" class="env-line">{{ asrPasteMsg }}</div>
+              <label class="field"><span>腾讯云 SecretId</span><input v-model="asrSecretId" type="password" autocomplete="off" placeholder="AKID..." /></label>
+              <label class="field"><span>腾讯云 SecretKey（留空不改{{ asrHasKey ? '，已保存' : '，未保存' }}）</span><input v-model="asrSecretKey" type="password" placeholder="留空则不修改" /></label>
+              <label class="field"><span>地域 Region（可留空）</span><input v-model="asrRegion" placeholder="ap-guangzhou" /></label>
+              <div class="row-btns"><button class="btn sm" :disabled="!!apiTestBusy" title="发 1 秒测试音频真测腾讯云 ASR（用上面填的密钥，不必先保存）" @click="testApiSample('tencent-asr')">{{ apiTestBusy === 'tencent-asr' ? '测试中…' : '测试腾讯云 ASR' }}</button></div>
+              <div v-if="apiTestMsg['tencent-asr']" class="env-line" :class="{ ok: apiTestOk['tencent-asr'], bad: apiTestOk['tencent-asr'] === false }">{{ apiTestMsg['tencent-asr'] }}<details v-if="apiTestRaw['tencent-asr']" class="help-details"><summary>原始报错</summary><span class="dim">{{ apiTestRaw['tencent-asr'] }}</span></details></div>
+            </template>
+
+            <template v-else-if="asrEngine === 'openai'">
+              <p class="field-note">填接口地址 + Key + 模型名。音频上传到该接口；Key 只存本机。</p><details class="help-details"><summary>详情</summary><p class="field-note">接 OpenAI 兼容语音转写接口（/audio/transcriptions，如 whisper-1），Key 不回显。</p></details>
+              <label class="field"><span>一键粘贴填入（地址 / Key / 模型整段）</span><textarea class="input" v-model="openaiPasteText.asr" rows="3" autocomplete="off" spellcheck="false" placeholder="base_url: https://api.example.com/v1&#10;API Key: sk-...&#10;模型: 模型名"></textarea></label>
+              <div class="row-btns"><button class="btn sm" @click="parseOpenaiPaste('asr')">解析并填入</button></div>
+              <div v-if="openaiPasteMsg.asr" class="env-line">{{ openaiPasteMsg.asr }}</div>
+              <label class="field"><span>接口地址 base_url（如 https://api.example.com/v1）</span><input v-model="asrOpenaiBaseUrl" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false" /></label>
+              <label class="field"><span>API Key（留空不改{{ asrHasOpenaiKey ? '，已保存' : '，未保存' }}）</span><input v-model="asrOpenaiApiKey" type="password" autocomplete="off" placeholder="sk-...（留空不修改）" /></label>
+              <label class="field"><span>模型名（如 whisper-1）</span><input v-model="asrOpenaiModel" placeholder="whisper-1" autocomplete="off" spellcheck="false" /></label>
+              <p class="field-note model-hint">转写要用<b>语音模型</b>（如 whisper 类），聊天模型转不了写。档位怎么选：名字带 flash / mini / lite 的快、便宜，日常够用；带 pro / max / plus 的更强但慢、贵，复杂内容才用。示例点一下填入（以服务商控制台模型列表为准，填后可改）：<button type="button" class="model-chip" @click="asrOpenaiModel = 'whisper-1'">whisper-1</button><button type="button" class="model-chip" @click="asrOpenaiModel = 'whisper-large-v3'">whisper-large-v3</button></p>
+              <div class="row-btns"><button class="btn sm" :disabled="openaiTestBusy === 'asr'" @click="testOpenaiCompat('asr')">{{ openaiTestBusy === 'asr' ? '测试中…' : '测试连接' }}</button></div>
+              <div v-if="openaiTestMsg.asr" class="env-line" :class="{ ok: openaiTestMsg.asr.startsWith('✓'), bad: openaiTestMsg.asr.startsWith('测试失败') }">{{ openaiTestMsg.asr }}<details v-if="openaiTestRaw.asr" class="help-details"><summary>原始报错</summary><span class="dim">{{ openaiTestRaw.asr }}</span></details></div>
             </template>
 
             <template v-else>
-              <div class="whisper-help">
+              <p class="field-note">本地离线转写，不联网、不上传录音；不填也能录屏。</p>
+              <details class="help-details"><summary>详情：whisper 配置步骤</summary><div class="whisper-help">
                 <b>whisper 是什么？需要装吗？（仅「本地 whisper.cpp」引擎需要）</b><br />
-                · 只有「录音转写 / 分段转写」（语音自动变文字）需要它；<b>录屏、打标记、导出《录屏说明》都不需要 whisper</b>，不填也能用。<br />
+                · 只有「录音/录像转文字 / 分段转写」（语音自动变文字）需要它；<b>录屏、打标记、导出《录屏说明》都不需要 whisper</b>，不填也能用。<br />
                 · 它是开源的本地语音识别程序（whisper.cpp），在本机离线跑，不联网、不上传录音。<br />
                 <b>3 步配置：</b><br />
-                1) 下载 Windows 版 whisper.cpp（GitHub 搜 <code>ggml-org/whisper.cpp</code> → Releases → 下载 <code>whisper-blas-bin-x64.zip</code>），解压后找到 <code>whisper-cli.exe</code>，把它的完整路径填到下面第一行；<br />
-                2) 下载中文模型 <code>ggml-base.bin</code>（约 142MB，<code>https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin</code>），把文件完整路径填到下面第二行（放哪个文件夹都行）；<br />
+                1) 点下面「打开 whisper.cpp 下载页」，下载 <code>whisper-blas-bin-x64.zip</code> 解压，找到 <code>whisper-cli.exe</code>，把它的完整路径填到下面第一行；<br />
+                2) 点「下载中文模型 ggml-base.bin」（约 142MB），把文件完整路径填到下面第二行（放哪个文件夹都行）；<br />
                 3) 点「自动查找常见位置」或「检测 whisper 环境」确认变成“已就位”。<br />
                 <span class="dim">不想手动找路径？把 <code>whisper-cli.exe</code> 和 <code>ggml-base.bin</code> 放到本软件 exe 同目录（或同目录的 <code>models</code> 子文件夹）里，点「自动查找常见位置」会自动填入。</span>
+              </div></details>
+              <div class="row-btns">
+                <button class="btn sm" @click="openExternal(EXT_LINKS.whisperReleases)">打开 whisper.cpp 下载页 ↗</button>
+                <button class="btn sm" @click="openExternal(EXT_LINKS.whisperModel)">下载中文模型 ggml-base.bin ↗</button>
               </div>
               <label class="field"><span>① whisper-cli.exe 路径（可留空）</span><input v-model="whisperBin" placeholder="例如 D:\whisper.cpp\build\bin\Release\whisper-cli.exe" /></label>
               <label class="field"><span>② ggml 模型路径（如 ggml-base.bin，可留空）</span><input v-model="whisperModel" placeholder="例如 D:\whisper.cpp\models\ggml-base.bin" /></label>
@@ -3618,22 +6475,27 @@ function copyAllTranscripts() {
               <div class="row-btns">
                 <button class="btn sm" @click="autoFindWhisper">自动查找常见位置</button>
                 <button class="btn sm" @click="checkWhisper(false)">检测 whisper 环境</button>
+                <button class="btn sm" :disabled="!!apiTestBusy" title="用 1 秒测试音频真跑一次本地转写" @click="testApiSample('whisper')">{{ apiTestBusy === 'whisper' ? '测试中…' : '测试 whisper 转写' }}</button>
               </div>
+              <div v-if="apiTestMsg['whisper']" class="env-line" :class="{ ok: apiTestOk['whisper'], bad: apiTestOk['whisper'] === false }">{{ apiTestMsg['whisper'] }}</div>
             </template>
           </template>
 
           <!-- 固定区域 -->
           <template v-else-if="setTab === 'region'">
-            <p class="field-note">固定区域用于一键截取屏幕上固定位置（如行情角标 / 聊天窗口）：主界面「固定区域 ▾」、全局热键、托盘菜单「固定区域」子菜单与 GIF 区域录制都会用到。坐标是逻辑像素，相对所选显示器左上角；修改后点「保存并生效」。</p>
-            <div v-if="!appSettings.regionPresets.length" class="ls-empty">还没有固定区域预设。点下方「＋ 添加预设」创建，填写名称、显示器、x1 / y1 / x2 / y2 与可选全局热键。</div>
-            <div v-for="(p, i) in appSettings.regionPresets" :key="p.id || i" class="rp-card">
+            <p class="field-note">点「用鼠标画区域」拖框即可，画完点「保存并生效」。</p><details class="help-details"><summary>详情</summary><p class="field-note">用于一键截取/区域录屏固定位置（如行情角标、聊天窗口），数字框可微调；主界面、小窗与托盘都会用到。</p></details>
+            <div v-if="!appSettings.regionPresets.length" class="ls-empty">还没有固定区域。点下方「添加预设（鼠标画）」拖框画一个，保存后就能一键截取。</div>
+            <div v-for="(p, i) in appSettings.regionPresets" :key="p.id || i" class="rp-card" title="右键：微调 / 删除" @mouseenter="showRegionPreview(p)" @mouseleave="hideRegionPreview" @contextmenu="openPresetMenu($event, p)">
               <div class="rp-line">
                 <input v-model="p.name" placeholder="预设名称（如：左上角行情）" aria-label="预设名称" />
                 <select v-model.number="p.monitor" aria-label="显示器">
                   <option v-for="(m, mi) in monitors" :key="mi" :value="mi">显示器 {{ mi + 1 }}{{ m.isPrimary ? '（主屏）' : '' }} · {{ m.width }}×{{ m.height }}</option>
                   <option v-if="!monitors.length" :value="0">显示器 1</option>
                 </select>
+                <button class="btn sm p" title="在屏幕上显示原区域框，拖四边/四角微调，确认自动保存" @click="drawPreset(p, true)">微调区域</button>
+                <button class="btn sm" title="隐藏主窗，在屏幕上重新拖框画出这个区域" @click="drawPreset(p)">重新画</button>
                 <button class="btn sm" @click="testPreset(p)">截取测试</button>
+                <button class="btn sm" :disabled="recVideoState !== 'idle'" title="只录这个区域框内画面（先保存并生效更稳妥）" @click="modal = null; startRegionRecording(p)">● 区域录屏</button>
                 <button class="btn sm danger" @click="removePreset(i)">删除</button>
               </div>
               <div class="rp-line coords">
@@ -3644,64 +6506,116 @@ function copyAllTranscripts() {
                 <span class="rp-size">{{ Math.max(0, (p.x2 || 0) - (p.x1 || 0)) }} × {{ Math.max(0, (p.y2 || 0) - (p.y1 || 0)) }} px</span>
               </div>
               <div class="rp-line">
-                <span class="field-note" style="margin:0">全局热键</span>
-                <span class="kbd">{{ actionHotkeyText('region:' + p.id) }}</span>
-                <button class="btn sm" :class="{ on: hotkeyRecording && hotkeyTarget === 'region:' + p.id }" @click="startHotkeyRecord('region:' + p.id)">{{ hotkeyRecording && hotkeyTarget === 'region:' + p.id ? '请按下组合键…（Esc 取消）' : '设置热键' }}</button>
-                <button v-if="p.hotkey" class="btn sm" @click="clearRegionHotkey(p)">清除热键</button>
+                <span class="field-note" style="margin:0">截取热键</span>
+                <span class="kbd" :class="{ bad: actionHotkeyBad('region:' + p.id) }">{{ actionHotkeyText('region:' + p.id) }}{{ actionHotkeyBad('region:' + p.id) ? ' 被占用' : '' }}</span>
+                <button v-if="!p.hotkey || actionHotkeyBad('region:' + p.id)" class="btn sm p" :disabled="oneClickBusy === 'region:' + p.id" title="自动分配 Ctrl+Alt+数字并真实注册；被占用自动换下一个" @click="oneClickHotkey('region:' + p.id)">{{ oneClickBusy === 'region:' + p.id ? '设置中…' : actionHotkeyBad('region:' + p.id) ? '一键换一个' : '一键设置' }}</button>
+                <button class="btn sm" :class="{ on: hotkeyRecording && hotkeyTarget === 'region:' + p.id }" @click="startHotkeyRecord('region:' + p.id)">{{ hotkeyRecording && hotkeyTarget === 'region:' + p.id ? '请按下组合键…（Esc 取消）' : p.hotkey ? '修改' : '自己按' }}</button>
+                <button v-if="p.hotkey" class="btn sm danger" @click="clearRegionHotkey(p)">清除热键</button>
                 <span v-if="actionHotkeyInfo('region:' + p.id)?.registered" class="chip">已注册</span>
               </div>
             </div>
             <div class="row-btns">
-              <button class="btn sm p" @click="newPreset">＋ 添加预设</button>
+              <button class="btn sm p" @click="drawPreset()">＋ 添加预设（鼠标画）</button>
+              <button class="btn sm" @click="newPreset">＋ 添加预设（填数字）</button>
             </div>
           </template>
 
-          <!-- GIF -->
-          <template v-else-if="setTab === 'gif'">
-            <div class="env-line" :class="{ ok: !!(gifEnv && gifEnv.ffmpegOk) }">{{ gifEnv?.message || '正在检测内置 ffmpeg…' }}</div>
-            <label class="field"><span>默认录制时长（1–15 秒）</span><input type="number" min="1" max="15" v-model.number="appSettings.gif.durationSec" /></label>
-            <label class="field"><span>默认帧率 fps（5–20）</span><input type="number" min="5" max="20" v-model.number="appSettings.gif.fps" /></label>
-            <label class="field"><span>默认输出宽度（0 = 原始宽度，或 160–3840）</span><input type="number" min="0" max="3840" v-model.number="appSettings.gif.width" /></label>
-            <p class="field-note">这里设置的是「GIF 截图」页面打开时的默认参数；每次录制仍可在页面上临时修改。安装包已内置 ffmpeg.exe，无需另装。</p>
+          <!-- AI 链接包 / 对象存储 -->
+          <template v-else-if="setTab === 'ailink'">
+            <div id="set-anchor-ailink"><div v-if="probeAi.state === 'bad'" class="set-problem" role="alert"><span class="set-problem-mark" aria-hidden="true">!</span><span>{{ probeAi.problem }}</span></div></div>
+            <p class="field-note">上传到你的对象存储生成直链发给 AI。密钥只存本机；COS 存储/流量按腾讯云计费。</p><details class="help-details"><summary>详情</summary><p class="field-note">链接包含说明、转写、关键帧拼图与原文件直链，复制提示文本粘贴给任意 AI 就能读；密钥不进链接包。未配置时「打包发 AI」仍是本地打包。</p></details>
+            <p class="field-note">只用子账号密钥，不要填主账号密钥；公开访问域名一般留空。</p>
+            <div class="ai-steps">
+              <div class="ai-steps-title">照着做，六步填好（腾讯云 COS）</div>
+              <ol class="ai-steps-list">
+                <li>点「打开 COS 存储桶列表」，复制完整桶名，就是类似 <b>your-bucket-1234567890</b> 这样、后面跟 10 位数字那串；没有桶就先新建：地域选离你近的（如广州）、权限选「公有读私有写」。</li>
+                <li>Endpoint 填 <b>https://cos.你的地域.myqcloud.com</b>（示例广州：https://cos.ap-guangzhou.myqcloud.com，按自己桶的地域改），这不是登录地址，别填子账号登录页。 <button class="btn sm" @click="fillCosEndpoint">一键填入 Endpoint</button></li>
+                <li>Region 填你桶的地域代码（示例广州是 <b>ap-guangzhou</b>，在桶列表里能看到）。</li>
+                <li>Bucket 粘刚才复制的完整桶名。</li>
+                <li>公开访问域名留空，什么都别填。</li>
+                <li>密钥只填子账号的（点「打开子账号管理」建用户、只勾编程访问，再给桶加这个子账号可读+可写），填完点右下角「保存并生效」，再点下面「测试连接」。</li>
+              </ol>
+              <div class="row-btns">
+                <button class="btn sm" @click="openExternal(EXT_LINKS.cos)">打开 COS 存储桶列表 ↗</button>
+                <button class="btn sm" @click="openExternal(EXT_LINKS.camUser)">打开子账号管理 ↗</button>
+                <button class="btn sm" @click="openExternal(EXT_LINKS.camKey)">打开 API 密钥管理 ↗</button>
+              </div>
+              <p class="field-note">嫌一格一格填麻烦：点下面「复制填写模板」，把桶名和密钥换成你的，整段粘回粘贴框点「解析并填入」。</p>
+            </div>
+            <label class="field"><span>一键粘贴填入（整段配置，解析后填好七项）</span><textarea class="input" v-model="aiLinkPasteText" rows="7" autocomplete="off" spellcheck="false" placeholder="Endpoint: https://cos.ap-guangzhou.myqcloud.com&#10;Region: ap-guangzhou&#10;Bucket: your-bucket-1234567890&#10;AccessKey: &#10;SecretKey: &#10;公开访问域名:&#10;过期天数: 7"></textarea></label>
+            <div class="row-btns">
+              <button class="btn sm" title="解析粘贴的整段文本，自动填入下面七项（不自动保存）" @click="parseAiLinkPaste">解析并填入</button>
+              <button class="btn sm" title="复制一份填写模板，改成你的值再整段粘回来" @click="copyAiLinkTemplate">复制填写模板</button>
+            </div>
+            <div v-if="aiLinkPasteMsg" class="env-line">{{ aiLinkPasteMsg }}</div>
+            <template v-if="appSettings.storage">
+              <label class="field"><span>Endpoint（存储地址，不是登录地址）</span><input v-model="appSettings.storage.endpoint" placeholder="https://cos.ap-guangzhou.myqcloud.com" autocomplete="off" @input="correctEndpointIfLogin" @change="correctEndpointIfLogin" /></label>
+              <div class="row-btns"><button class="btn sm" @click="fillCosEndpoint">一键填入 Endpoint</button></div>
+              <p class="field-note">示例：https://cos.ap-guangzhou.myqcloud.com（广州，按自己桶的地域改中间那段）。不要填 cloud.tencent.com/login 开头的登录地址。</p>
+              <div v-if="aiLinkEndpointFixMsg" class="env-line bad" role="alert">{{ aiLinkEndpointFixMsg }}</div>
+              <label class="field"><span>Region（R2 填 auto）</span><input v-model="appSettings.storage.region" placeholder="ap-guangzhou" autocomplete="off" /></label>
+              <label class="field"><span>Bucket 存储桶（完整桶名，后缀 10 位）</span><input v-model="appSettings.storage.bucket" placeholder="your-bucket-1234567890" autocomplete="off" /></label>
+              <label class="field"><span>AccessKey</span><input v-model="appSettings.storage.accessKey" type="password" autocomplete="off" placeholder="AKID..." /></label>
+              <label class="field"><span>SecretKey</span><input v-model="appSettings.storage.secretKey" type="password" autocomplete="off" placeholder="只存本机，不外传" /></label>
+              <label class="field"><span title="绑了自定义域名/CDN 再填，不要填控制台登录地址">公开访问域名（一般留空）</span><input v-model="appSettings.storage.publicBaseUrl" placeholder="留空即可" autocomplete="off" /></label>
+              <label class="field"><span>链接过期天数（1–90，默认 7）</span><input type="number" min="1" max="90" v-model.number="appSettings.storage.expireDays" /></label>
+            </template>
+            <div class="row-btns">
+              <button class="btn sm" title="先点右下角保存并生效，再测试" @click="testAiLink">测试连接</button>
+              <button class="btn sm" :disabled="packBusy" title="选任意大文件（视频等）上传生成 AI 链接包" @click="packAnyFileForAi">{{ packBusy ? (packProgress ? `上传中 ${packProgress.percent}% ${packProgress.file}` : '打包中…') : '选大文件生成链接包' }}</button>
+              <button v-if="packBusy && packProgress" class="btn sm danger" @click="cancelAiLink">取消上传</button>
+            </div>
+            <div v-if="aiLinkTestMsg" class="env-line">{{ aiLinkTestMsg }}</div>
+            <p class="field-note">过期自动删需在 COS 设一次生命周期；敏感文件不要发。</p><details class="help-details"><summary>详情：生命周期设置</summary><p class="field-note">进 COS → 你的存储桶 → 基础配置 → 生命周期 → 添加规则：前缀填 ai-pack/，过期天数与上面一致（如 7 天）后删除。程序不会自动删云端文件；链接文本会写明过期时间。存储桶需「公有读私有写」，AI 才能凭直链下载；链接带随机 ID 防猜。</p></details>
+            <div class="row-btns"><button class="btn sm" @click="openExternal(EXT_LINKS.cos)">打开 COS 设生命周期 ↗</button></div>
           </template>
+
+          <!-- 日志 -->
+          <template v-else-if="setTab === 'log'">
+            <div class="field-label">运行日志</div>
+            <p class="field-note">软件出问题时这里有记录（时间、哪一块、什么错误），不记密钥和隐私。把日志复制发出来，排查更快。</p>
+            <div class="row-btns">
+              <button class="btn sm" :disabled="appLogBusy" @click="loadAppLog">{{ appLogBusy ? '读取中…' : '刷新日志' }}</button>
+              <button class="btn sm" @click="copyAppLog">复制全部</button>
+              <button class="btn sm" @click="openAppLogDir">打开日志文件夹</button>
+              <button class="btn sm danger" @click="clearAppLog">清空</button>
+            </div>
+            <textarea class="input" readonly rows="16" :value="appLogText || '还没有日志。'" style="font-family:Consolas,monospace;font-size:12px;white-space:pre"></textarea>
+          </template>
+
         </div>
         <div class="modal-f">
+          <span class="dim" style="margin-right:auto;font-size:12px">截屏助手 v{{ APP_VERSION }} · 构建 {{ BUILD_TIME }}</span>
           <button class="btn" @click="closeModal">关闭</button>
           <button class="liquid sm" :disabled="!appSettings" @click="saveSettings">保存并生效</button>
         </div>
       </div>
 
-      <!-- OCR 取字结果 -->
-      <div v-else-if="modal === 'ocrResult'" class="modal" style="width:min(620px,100%)" role="dialog" aria-modal="true" aria-label="文字识别结果">
+      <!-- 二维码/条形码结果 -->
+      <div v-else-if="modal === 'barcodeResult'" class="modal" style="width:min(560px,100%)" role="dialog" aria-modal="true" aria-label="二维码条形码识别结果">
         <div class="modal-h">
-          <h3>文字识别结果</h3>
-          <span class="modal-sub">{{ ocrResultEngine || '本机 OCR' }}<template v-if="ocrResultSource"> · {{ ocrResultSource.width }}×{{ ocrResultSource.height }}</template></span>
+          <h3>二维码 / 条形码</h3>
+          <span class="modal-sub">{{ barcodeHits.length ? barcodeHits.length + " 个" : "本地识别" }}</span>
           <button class="icon-btn modal-x" aria-label="关闭" @click="closeModal">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
           </button>
         </div>
         <div class="modal-b">
-          <div v-if="ocrResultNote" class="env-line" :class="{ ok: !ocrResultNote.startsWith('识别失败') }">{{ ocrResultNote }}</div>
-          <div v-if="ocrResultBusy" class="ov-loading">正在识别选区文字…</div>
+          <div v-if="canvasToolBusy" class="ov-loading">正在识别画布图中的码…</div>
           <template v-else>
-            <p class="field-note">逐行可修改：可复制全部，或把识别文字作为可编辑文字对象送入画布；取字截图也可保存到历史库。</p>
-            <div class="ocr-editor">
-              <div v-for="(_, i) in ocrResultLines" :key="i" class="ocr-line-row">
-                <span>{{ i + 1 }}</span>
-                <input v-model="ocrResultLines[i]" :aria-label="'识别结果第 ' + (i + 1) + ' 行'" placeholder="未识别到文字" />
-              </div>
+            <div v-for="(hit, i) in barcodeHits" :key="i" class="barcode-row">
+              <span class="kbd">{{ hit.format }}</span>
+              <span class="barcode-text" :title="hit.text">{{ hit.text }}</span>
+              <button class="btn sm" @click="copyText(hit.text, '码内容已复制')">复制</button>
+              <button v-if="hit.isUrl" class="btn sm" @click="openBarcodeUrl(hit.text)">打开链接</button>
             </div>
-            <div class="row-btns">
-              <button class="btn sm" :disabled="ocrResultBusy" @click="runOcrOnCrop">重新识别</button>
-            </div>
+            <p v-if="barcodeError" class="field-note">{{ barcodeError }}</p>
           </template>
         </div>
         <div class="modal-f">
           <button class="btn" @click="closeModal">关闭</button>
           <span class="spacer"></span>
-          <button class="btn sm" :disabled="!ocrResultText()" @click="copyOcrResult">复制全部</button>
-          <button class="btn sm" :disabled="!ocrResultText()" @click="applyOcrToCanvasText">送入画布（文字对象）</button>
-          <button class="liquid sm" :disabled="ocrResultSaving || !ocrResultSource" @click="saveOcrCropToHistory">{{ ocrResultSaving ? '保存中…' : '保存取字截图到历史' }}</button>
+          <button class="btn sm" :disabled="canvasToolBusy" @click="barcodeCanvas">重新识别</button>
         </div>
       </div>
 
@@ -3714,10 +6628,10 @@ function copyAllTranscripts() {
           </button>
         </div>
         <div class="modal-b">
-          <div v-if="exportBusy" class="md-hint">正在导出… {{ exportStage }}（超过 20 秒会自动报错，不会一直等）</div>
+          <div v-if="exportBusy" class="md-hint">正在导出… {{ exportStage }}</div>
           <div v-else-if="exportError" class="md-err">导出失败：{{ exportError }}</div>
           <template v-else-if="exportResult">
-            <div class="md-info">已写入：{{ exportResult.path }}<br />截图 {{ exportResult.imageCount }} 张已复制到同级 shots/ 目录（相对路径引用，拖进 AI 对话框不裂图）</div>
+            <div class="md-info">已写入：{{ exportResult.path }}<br />截图 {{ exportResult.imageCount }} 张在同级 shots/ 目录</div>
             <div class="mdbox">{{ exportResult.markdown }}</div>
           </template>
         </div>
@@ -3747,7 +6661,7 @@ function copyAllTranscripts() {
           </div>
         </div>
         <div class="modal-f">
-          <span class="field-note" style="margin:0 auto 0 0">拖动框选后点「确认框选」；不选可截取整屏</span>
+          <span class="field-note" style="margin:0 auto 0 0">拖动框选，或直接截取整屏</span>
           <button class="btn" @click="cancelRegion">取消</button>
           <button class="btn" @click="confirmFullShot">截取整屏</button>
           <button class="liquid sm" @click="confirmRegion">确认框选</button>
@@ -3773,15 +6687,25 @@ function copyAllTranscripts() {
       </div>
 
       <!-- 文字标注 -->
-      <div v-else-if="modal === 'text'" class="modal" style="width:min(430px,100%)" role="dialog" aria-modal="true" aria-label="添加文字标注">
-        <div class="modal-h">
-          <h3>添加文字标注</h3>
+      <div v-else-if="modal === 'text'" ref="textPopRef" class="modal text-pop" :style="{ ...(textPopPos ? { left: textPopPos.x + 'px', top: textPopPos.y + 'px' } : {}), width: textPopSize.w + 'px', ...(textPopSize.h ? { height: textPopSize.h + 'px' } : {}) }" role="dialog" aria-modal="true" aria-label="添加文字标注">
+        <div v-for="d in ['n','s','w','e','nw','ne','sw','se']" :key="d" :class="'tp-rs tp-' + d" @pointerdown="onTextPopResizeStart($event, d)"></div>
+        <div class="modal-h text-pop-h" title="按住标题栏可拖动这个小窗" @pointerdown="onTextPopDragStart">
+          <span class="text-pop-grip" aria-hidden="true">⠿</span>
+          <h3>{{ textModalTitle }}</h3>
+          <span class="modal-sub">拖标题栏移动</span>
           <button class="icon-btn modal-x" aria-label="关闭" @click="cancelText">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
           </button>
         </div>
         <div class="modal-b">
-          <label class="field"><span>文字内容（将画在点击位置，并加入右侧清单）</span><input ref="textInputRef" v-model="textValue" @keydown.enter="onTextEnter" @compositionstart="textComposing = true" @compositionend="textComposing = false" placeholder="例如：点这里下单" /></label>
+          <label class="field"><span>文字内容（画在刚才点击的位置）</span><input ref="textInputRef" v-model="textValue" @keydown.enter="onTextEnter" @click="rememberTextCursor" @keyup="rememberTextCursor" @compositionstart="textComposing = true" @compositionend="textComposing = false" placeholder="例如：点这里下单" /></label>
+          <div class="row-btns" style="align-items:center">
+            <button class="btn sm" :class="{ danger: textVoiceState === 'recording' }" :disabled="textVoiceState === 'transcribing'" :title="textVoiceState === 'recording' ? '停止录音并转写填入' : '只录麦克风，说完再点一次，转写文字填入输入框'" @click="toggleTextVoice()">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+              {{ textVoiceState === 'recording' ? '停止并转写（' + textVoiceElapsed + 's）' : textVoiceState === 'transcribing' ? '转写中…' : '语音输入' }}
+            </button>
+            <span class="field-note" style="margin:0">{{ textVoiceMsg || '点麦克风说话，再点一次停止填入' }}</span>
+          </div>
         </div>
         <div class="modal-f">
           <button class="btn" @click="cancelText">取消</button>
@@ -3790,6 +6714,94 @@ function copyAllTranscripts() {
       </div>
     </div>
 
-    <div class="toast" :class="{ on: toastMsg }" role="status" aria-live="polite">{{ toastMsg }}</div>
+    <div class="feedback-stack">
+      <div v-for="u in undoList" :key="u.trashId" class="feedback-toast undo" :class="{ urgent: u.left <= 10 }" role="alert">
+        <span class="feedback-icon" aria-hidden="true">↩</span>
+        <span class="feedback-text">已删除 {{ u.count }} 项 · <b class="undo-count">{{ u.left }}</b> 秒后真删</span>
+        <button class="undo-btn" @click="doUndo(u)">撤销</button>
+        <button class="feedback-close" title="关闭提示（文件仍保留到倒计时结束）" @click="dismissUndo(u)">×</button>
+        <span class="undo-progress" :style="{ width: (u.left / 60 * 100) + '%' }"></span>
+      </div>
+      <div v-if="toastMsg" class="feedback-toast" :class="toastKind" :role="toastKind === 'err' ? 'alert' : 'status'" aria-live="polite">
+        <span class="feedback-icon" aria-hidden="true">{{ feedbackIcon(toastKind) }}</span>
+        <span class="feedback-text">{{ toastMsg }}</span>
+        <button class="feedback-close" title="关闭提示" @click="dismissToast">×</button>
+      </div>
+    </div>
+    <!-- 自由拼接画布：多选图片自由拖动/缩放/层级，导出一张拼图入库同步小窗 -->
+    <div v-if="collageOpen" class="overlay-mask on" @click.self="closeCollage">
+      <div class="modal collage-modal" role="dialog" aria-modal="true" aria-label="自由拼接">
+        <div class="modal-h">
+          <h3>自由拼接（{{ collageItems.length }} 张）</h3>
+          <span class="modal-sub">拖动摆放 · 拖右下角或滚轮缩放 · 选中后调层级</span>
+          <button class="icon-btn modal-x" title="关闭（Esc）" @click="closeCollage">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+          </button>
+        </div>
+        <div class="collage-bar">
+          <button class="btn sm" @click="collageArrange('grid')">网格排版</button>
+          <button class="btn sm" @click="collageArrange('vertical')">纵向排版</button>
+          <button class="btn sm" @click="collageArrange('horizontal')">横向排版</button>
+          <span class="collage-sep"></span>
+          <button class="btn sm" :disabled="!collageSel" @click="collageLayer(1)">上移一层</button>
+          <button class="btn sm" :disabled="!collageSel" @click="collageLayer(-1)">下移一层</button>
+          <button class="btn sm danger" :disabled="!collageSel" @click="collageRemove">移出选中</button>
+          <span class="collage-sep"></span>
+          <label class="collage-bg">背景
+            <select v-model="collageBg">
+              <option value="white">白色</option>
+              <option value="black">黑色</option>
+              <option value="transparent">透明</option>
+            </select>
+          </label>
+          <button class="btn sm" @click="collageFit">适应窗口</button>
+          <span class="spacer"></span>
+          <span class="modal-sub">导出 {{ Math.round(collageBBox().w) }}×{{ Math.round(collageBBox().h) }}</span>
+          <button class="liquid sm" :disabled="collageBusy || !collageItems.length" @click="exportCollage">{{ collageBusy ? '导出中…' : '导出拼图并入库' }}</button>
+        </div>
+        <div ref="collageStageRef" class="collage-stage" :class="collageBg" @pointerdown.self="collageSel = ''">
+          <div
+            class="collage-plane"
+            :style="{ width: collageBBox().w + 'px', height: collageBBox().h + 'px', transform: `translate(-50%, -50%) scale(${collageView})` }"
+          >
+            <div
+              v-for="(it, idx) in collageItems"
+              :key="it.id"
+              class="collage-item"
+              :class="{ sel: it.id === collageSel }"
+              :style="{ left: (it.x - collageBBox().x) + 'px', top: (it.y - collageBBox().y) + 'px', width: it.w + 'px', height: collageH(it) + 'px', zIndex: idx + 1 }"
+              @pointerdown="onCollagePointerDown($event, it, 'move')"
+              @wheel="onCollageWheel($event, it)"
+            >
+              <img :src="it.src" draggable="false" alt="拼接图" />
+              <span class="collage-idx">{{ idx + 1 }}</span>
+              <span v-if="it.id === collageSel" class="collage-handle" title="拖动缩放" @pointerdown="onCollagePointerDown($event, it, 'resize')"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div v-if="presetMenu" class="preset-ctx-backdrop" @mousedown="presetMenu = null" @contextmenu.prevent="presetMenu = null">
+      <div class="preset-ctx-menu" :style="{ left: presetMenu.x + 'px', top: presetMenu.y + 'px' }" @mousedown.stop>
+        <div class="preset-ctx-title">{{ presetMenu.preset.name || '未命名区域' }}</div>
+        <button @click="presetMenuAdjust">微调区域…</button>
+        <button class="danger" @click="presetMenuDelete">删除</button>
+      </div>
+    </div>
+    <AppConfirm v-if="confirmMsg" :message="confirmMsg" @confirm="settleConfirm(true)" @cancel="settleConfirm(false)" />
   </div>
 </template>
+
+<style scoped>
+.canvas-text-layer { position: absolute; left: 0; top: 0; z-index: 5; }
+.long-chip { cursor: pointer; border: 1px solid transparent; font: inherit; }
+.long-chip:hover:not(:disabled) { border-color: #2f7d5b; }
+.long-chip.off { opacity: .45; text-decoration: line-through; background: #eef1f6; color: #7a8699; }
+.long-chip:disabled { cursor: default; }
+.canvas-text-busy {
+  position: absolute; left: 50%; top: 12px; transform: translateX(-50%);
+  padding: 5px 14px; border-radius: 999px; white-space: nowrap;
+  background: rgba(13, 21, 34, .85); color: #e8eef8; font-size: 12px; line-height: 1.4;
+  pointer-events: none; z-index: 6;
+}
+</style>

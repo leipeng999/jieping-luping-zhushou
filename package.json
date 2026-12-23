@@ -1,7 +1,8 @@
 {
   "name": "screen-annotator",
   "private": true,
-  "version": "0.6.0",
+  "version": "0.6.1",
+  "description": "截屏助手 - Windows 截屏批注与录屏工具",
   "type": "module",
   "scripts": {
     "dev": "vite",

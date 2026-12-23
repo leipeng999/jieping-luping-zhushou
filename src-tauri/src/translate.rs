@@ -1,9 +1,28 @@
-// 文本翻译：优先腾讯云机器翻译 TMT（复用 config.json 里的腾讯云密钥），
-// 账号未开通 TMT 或请求失败时自动回退到免费备用接口 MyMemory（结果里会明确标注引擎与提示）
+// 文本翻译：腾讯云机器翻译 TMT（复用 config.json 里的腾讯云密钥）/ 备用接口 MyMemory /
+// 通用 OpenAI 兼容模型（translate.engine = "openai"，配置见 settings.translateOpenai，失败直接报错不回退）
+// TMT 未开通或请求失败时自动回退 MyMemory（结果里会明确标注引擎与提示）
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
+
+/// 腾讯云机器翻译在本机账号未开通（ActionNotFound 等）时记住，
+/// 本次运行内不再优先试它、直接走备用接口，免得每次翻译都先失败一轮。
+/// 进程重启后重新探测一次（用户若开通了能自动恢复）。
+static TENCENT_TMT_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+/// MyMemory 免费接口串行化：批量逐块/多组并行会打爆限流（HTTP 429），
+/// 所有备用翻译请求排队走，一个接一个。
+static MYMEMORY_LOCK: Mutex<()> = Mutex::new(());
+
+fn tencent_unavailable_error(e: &str) -> bool {
+    e.contains("ActionNotFound")
+        || e.contains("UnauthorizedOperation")
+        || e.contains("NotOpen")
+        || e.contains("UnOpen")
+        || e.contains("not available for this account")
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,6 +79,16 @@ fn mymemory_lang(code: &str) -> &'static str {
         "ja" => "ja",
         "ko" => "ko",
         _ => "en",
+    }
+}
+
+/// 通用接口翻译提示词里的目标语言中文名
+fn lang_display(code: &str) -> &'static str {
+    match norm_lang(code) {
+        "zh" => "简体中文",
+        "ja" => "日语",
+        "ko" => "韩语",
+        _ => "英文",
     }
 }
 
@@ -212,26 +241,39 @@ fn mymemory_translate(text: &str, from: &str, to: &str) -> Result<String, String
     if pair_from == pair_to {
         return Ok(text.to_string());
     }
+    // 串行走备用接口，避免批量并行触发限流
+    let _guard = MYMEMORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(8))
         .timeout_read(Duration::from_secs(20))
         .build();
     let mut parts: Vec<String> = Vec::new();
-    for chunk in split_chunks(text, 400) {
+    for chunk in split_chunks(text, 480) {
         let url = format!(
             "https://api.mymemory.translated.net/get?q={}&langpair={}|{}",
             url_encode(&chunk),
             url_encode(pair_from),
             url_encode(pair_to)
         );
-        let resp = match agent.get(&url).call() {
-            Ok(r) => r,
-            Err(ureq::Error::Status(code, _)) => return Err(format!("备用翻译接口返回 HTTP {}", code)),
-            Err(e) => return Err(format!("备用翻译接口请求失败（请检查网络）: {}", e)),
+        // 429 限流/5xx：退避重试最多 2 次（1.5s、3s），还不行才报失败
+        let mut attempt = 0;
+        let body = loop {
+            match agent.get(&url).call() {
+                Ok(r) => break r
+                    .into_string()
+                    .map_err(|e| format!("备用翻译接口响应读取失败: {}", e))?,
+                Err(ureq::Error::Status(code, _)) if (code == 429 || code >= 500) && attempt < 2 => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(1500 * attempt));
+                }
+                Err(ureq::Error::Status(code, _)) => {
+                    return Err(format!("备用翻译接口返回 HTTP {}", code))
+                }
+                Err(e) => {
+                    return Err(format!("备用翻译接口请求失败（请检查网络）: {}", e))
+                }
+            }
         };
-        let body = resp
-            .into_string()
-            .map_err(|e| format!("备用翻译接口响应读取失败: {}", e))?;
         let v: serde_json::Value = serde_json::from_str(&body)
             .map_err(|e| format!("备用翻译接口响应解析失败: {}", e))?;
         let status_ok = v
@@ -291,8 +333,20 @@ pub fn translate_text(
     let has_key = !cfg_str(&cfg, "tencentSecretId").is_empty()
         && !cfg_str(&cfg, "tencentSecretKey").is_empty();
 
+    if prefer == "openai" {
+        // 用户明确选了通用接口：失败直接报错，不悄悄把文本发给备用第三方接口
+        let ocfg = crate::settings::get_settings_in(&cfg_path()).translate_openai;
+        let out = crate::openai_compat::translate_text(&ocfg, &text, lang_display(to_norm))?;
+        return Ok(TranslateResult {
+            text: out,
+            engine: "openai".into(),
+            to: to_norm.into(),
+            note: format!("通用接口翻译（模型 {}）", ocfg.model.trim()),
+        });
+    }
+
     let mut note = String::new();
-    if prefer != "mymemory" && has_key {
+    if prefer != "mymemory" && has_key && !TENCENT_TMT_UNAVAILABLE.load(Ordering::Relaxed) {
         match tencent_translate(&text, from_norm, to_norm) {
             Ok(t) => {
                 return Ok(TranslateResult {
@@ -303,23 +357,22 @@ pub fn translate_text(
                 })
             }
             Err(e) => {
-                let brief: String = e.chars().take(90).collect();
-                note = format!(
-                    "腾讯云机器翻译不可用（{}），已改用备用免费接口 MyMemory（文本会发送到第三方）",
-                    brief
-                );
+                // 账号未开通机器翻译：记住，本次运行不再优先试，直接走备用
+                if tencent_unavailable_error(&e) {
+                    TENCENT_TMT_UNAVAILABLE.store(true, Ordering::Relaxed);
+                }
+                eprintln!("[translate] 腾讯云机器翻译不可用，改用备用接口：{}", e);
+                note = "已改用备用免费接口 MyMemory（文本会发送到第三方）".into();
             }
         }
     } else if prefer != "mymemory" {
-        note = "未配置腾讯云密钥，已使用备用免费接口 MyMemory（文本会发送到第三方）".into();
+        note = "已使用备用免费接口 MyMemory（文本会发送到第三方）".into();
     }
 
+    // 全部失败只给用户一句人话，英文错误码进日志不甩界面
     let out = mymemory_translate(&text, from_norm, to_norm).map_err(|e| {
-        if note.is_empty() {
-            e
-        } else {
-            format!("{}；{}", note, e)
-        }
+        eprintln!("[translate] 备用翻译接口失败：{}（{}）", e, note);
+        "翻译暂时不可用，稍后再试".to_string()
     })?;
     Ok(TranslateResult {
         text: out,
@@ -327,6 +380,71 @@ pub fn translate_text(
         to: to_norm.into(),
         note,
     })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslateBatchItem {
+    pub text: String,
+    pub error: String,
+}
+
+/// 批量翻译：先把多块合并成一次请求（换行分隔）减少接口次数、防限流，
+/// 返回行数对得上就按行拆回；对不上或合并失败再逐块翻译兜底，
+/// 单块失败只标该块，失败原因逐块返回（人话，不带英文错误码）
+#[tauri::command(async)]
+pub fn translate_texts(
+    texts: Vec<String>,
+    to: String,
+    from: Option<String>,
+) -> Vec<TranslateBatchItem> {
+    let cleaned: Vec<String> = texts
+        .iter()
+        .map(|t| t.replace(['\n', '\r'], " ").trim().to_string())
+        .collect();
+    let nonempty: Vec<usize> = cleaned
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !t.is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    if nonempty.len() > 1 {
+        let joined = nonempty
+            .iter()
+            .map(|&i| cleaned[i].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Ok(r) = translate_text(joined, to.clone(), from.clone()) {
+            let lines: Vec<&str> = r.text.lines().collect();
+            if lines.len() == nonempty.len() {
+                let mut out: Vec<TranslateBatchItem> = cleaned
+                    .iter()
+                    .map(|_| TranslateBatchItem { text: String::new(), error: String::new() })
+                    .collect();
+                for (k, &i) in nonempty.iter().enumerate() {
+                    out[i].text = lines[k].trim().to_string();
+                }
+                return out;
+            }
+            eprintln!(
+                "[translate] 合并翻译行数对不上（{} 块回 {} 行），改逐块翻译",
+                nonempty.len(),
+                lines.len()
+            );
+        }
+    }
+    cleaned
+        .into_iter()
+        .map(|t| {
+            if t.is_empty() {
+                return TranslateBatchItem { text: String::new(), error: String::new() };
+            }
+            match translate_text(t, to.clone(), from.clone()) {
+                Ok(r) => TranslateBatchItem { text: r.text, error: String::new() },
+                Err(e) => TranslateBatchItem { text: String::new(), error: e },
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

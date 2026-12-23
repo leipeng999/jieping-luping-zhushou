@@ -4,6 +4,8 @@ use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 pub fn ffmpeg_exe() -> Result<PathBuf, String> {
     crate::recording::resolve_ffmpeg(None).ok_or_else(|| {
@@ -13,7 +15,11 @@ pub fn ffmpeg_exe() -> Result<PathBuf, String> {
 
 /// 媒体里是否含音轨（ffmpeg -i 的 stderr 里找 Audio 流）
 pub fn has_audio(ff: &Path, media: &Path) -> bool {
-    match Command::new(ff).arg("-hide_banner").arg("-i").arg(media).output() {
+    let mut cmd = Command::new(ff);
+    cmd.arg("-hide_banner").arg("-i").arg(media);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    match cmd.output() {
         Ok(o) => {
             let s = String::from_utf8_lossy(&o.stderr);
             s.contains("Stream #") && s.contains("Audio:")
@@ -37,17 +43,24 @@ pub fn parse_duration_str(s: &str) -> Option<f64> {
 }
 
 pub fn probe_duration(ff: &Path, media: &Path) -> Option<f64> {
-    let out = Command::new(ff).arg("-hide_banner").arg("-i").arg(media).output().ok()?;
+    let mut cmd = Command::new(ff);
+    cmd.arg("-hide_banner").arg("-i").arg(media);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    let out = cmd.output().ok()?;
     parse_duration_str(&String::from_utf8_lossy(&out.stderr))
 }
 
 /// 抽出 16kHz 单声道 16bit PCM WAV（peh-pcm s16le）
 pub fn extract_audio16k(ff: &Path, input: &Path, out_wav: &Path) -> Result<(), String> {
-    let out = Command::new(ff)
-        .args(["-y", "-hide_banner", "-loglevel", "error"])
+    let mut cmd = Command::new(ff);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error"])
         .arg("-i").arg(input)
         .args(["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
-        .arg(out_wav)
+        .arg(out_wav);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    let out = cmd
         .output()
         .map_err(|e| format!("启动 ffmpeg 失败: {}", e))?;
     if !out.status.success() || !out_wav.is_file() {
@@ -82,8 +95,11 @@ pub fn mux_audio_into_video(ff: &Path, video: &Path, tracks: &[PathBuf], out: &P
         cmd.arg("-filter_complex").arg(chain);
         cmd.args(["-map", "0:v:0", "-map", "[aout]"]);
     }
-    cmd.args(["-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart"]);
+    // 不加 +faststart：它会在合轨后把整个 mp4 再重写一遍移 moov，长录制停止时明显变慢；本机播放不需要
+    cmd.args(["-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest"]);
     cmd.arg(out);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     let res = cmd.output().map_err(|e| format!("启动 ffmpeg 失败: {}", e))?;
     if !res.status.success() || !out.is_file() || fs::metadata(out).map(|m| m.len()).unwrap_or(0) == 0 {
         let _ = fs::remove_file(out);
@@ -155,6 +171,12 @@ pub fn transcribe_media(
             let cred = crate::voice::cloud_asr::cloud_cred()?;
             let (text, chunks) = crate::voice::cloud_asr::transcribe_wav_range(&pcm, 0.0, f64::MAX, &cred)?;
             Ok((text, chunks, "腾讯云 ASR（一句话识别）".to_string()))
+        } else if eng == "openai" {
+            let bytes = fs::read(&tmp).map_err(|e| format!("读取临时音频失败: {}", e))?;
+            let pcm = crate::voice::cloud_asr::parse_wav(&bytes)?;
+            let cfg = crate::voice::cloud_asr::openai_cfg();
+            let (text, chunks) = crate::openai_compat::transcribe_wav_range(&cfg, &pcm, 0.0, f64::MAX, language.as_deref())?;
+            Ok((text, chunks, "通用接口 ASR（OpenAI 兼容）".to_string()))
         } else {
             let mut bin = whisper_bin.unwrap_or_default().trim().to_string();
             let mut mdl = model.unwrap_or_default().trim().to_string();

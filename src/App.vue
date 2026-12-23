@@ -5,6 +5,13 @@ import { emitTo, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import Workbench from "./components/Workbench.vue";
 import TrayPanel from "./components/TrayPanel.vue";
+import RecordBar from "./components/RecordBar.vue";
+import LongBar from "./components/LongBar.vue";
+import PinWindow from "./components/PinWindow.vue";
+import PinLockBadge from "./components/PinLockBadge.vue";
+import RegionPreview from "./components/RegionPreview.vue";
+import ImageTextOverlay, { type TextBlock } from "./components/ImageTextOverlay.vue";
+import { feedbackKind, feedbackIcon, feedbackDuration, type FeedbackKind } from "./feedback";
 
 // 当前窗口 label：主窗口显示完整工作台，overlay 显示冻结画面选区层（框选 + 选区下方快捷工具条）
 const label = getCurrentWindow().label;
@@ -12,6 +19,11 @@ const isOverlay = label === "overlay";
 const isTray = label === "tray";
 const isCountdown = label === "countdown";
 const isFlash = label === "flash";
+const isRecordBar = label === "recordbar";
+const isLongBar = label === "longbar";
+const isPin = /^pin\d+$/.test(label);
+const isPinLock = /^pinlock\d+$/.test(label);
+const isRegionPreview = label === "regionpreview";
 // 隐藏的 editor 辅助窗口与主窗口加载同一入口；只有 main 挂载工作台，
 // 避免 editor 里的 Workbench 重复监听 region-captured 等广播事件（Tauri JS listen 默认 Any 目标会收到 emit_to("main") 的事件）。
 const isEditor = label === "editor";
@@ -43,18 +55,29 @@ interface OverlayPayload {
   monitorY: number;
   mode?: string;
 }
-const ovMode = ref<"crop" | "ocr">("crop");
+const ovMode = ref<"crop" | "ocr" | "long" | "preset">("crop");
+// 长截图两步：先框选→点「确认区域」，再点选区四边箭头定滚动方向（↑↓←→）
+const longConfirmed = ref(false);
+const isLong = computed(() => ovMode.value === "long");
+type LongScrollDir = "up" | "down" | "left" | "right";
 
 // ===== 选区基础状态 =====
 const frozen = ref<OverlayPayload | null>(null);
 const imgRef = ref<HTMLImageElement | null>(null);
+// 冻结图元素序号：换图时强制新建 <img>，不让浏览器把上一张截图当背景残留
+const ovImgKey = ref(0);
 const loupeRef = ref<HTMLCanvasElement | null>(null);
 const imgReady = ref(false);
 
 const box = ref({ x: 0, y: 0, w: 0, h: 0 });
 const cursor = ref({ x: 0, y: 0 });
 const loupeOn = ref(false);
-let dragMode: "new" | "move" | "crop-new" | null = null;
+let dragMode: "new" | "move" | "crop-new" | "edge" | null = null;
+let edgeDir = "";
+let edgeOrig = { x: 0, y: 0, w: 0, h: 0 };
+// 固定区域微调：主窗传来的原区域框（逻辑坐标），覆盖层打开后直接显示在画面上拖边调整
+let pendingAdjust: { x: number; y: number; w: number; h: number; name?: string } | null = null;
+const adjustName = ref("");
 let dragStart = { x: 0, y: 0 };
 let moveOffset = { dx: 0, dy: 0 };
 let cropOldBox: { x: number; y: number; w: number; h: number } | null = null;
@@ -88,7 +111,7 @@ const OV_TOOLS: { id: OvTool; name: string; svg: string }[] = [
   { id: "text", name: "文字", svg: "M5 6h14M12 6v13" },
   { id: "mosaic", name: "马赛克", svg: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z" },
 ];
-const OV_COLORS = ["#ff3b3b", "#ffd93d", "#2e7cf6", "#22b573", "#ffffff", "#1c2230"];
+const OV_COLORS = ["#ff3b3b", "#ff8a3d", "#ffd93d", "#7ed321", "#00d4aa", "#2e7cf6", "#a97bff", "#ff6bb5", "#ffffff", "#9aa7b8", "#5b4a3f", "#1c2230"];
 
 interface OvObj {
   type: "rect" | "ellipse" | "arrow" | "line" | "pen" | "mosaic" | "text";
@@ -105,6 +128,18 @@ interface OvObj {
 
 const ovTool = ref<OvTool>("select");
 const ovColor = ref("#ff3b3b");
+const ovColorPop = ref(false);
+const ovColorPopShift = ref(0);
+function toggleOvColorPop(e: MouseEvent) {
+  if (!ovColorPop.value) {
+    // 弹框向右展开并钳制在窗口内：按按钮位置算偏移，12 色全部可见不裁切
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const popW = 220;
+    const desired = Math.max(8, Math.min(r.left, window.innerWidth - popW - 8));
+    ovColorPopShift.value = Math.round(desired - r.left);
+  }
+  ovColorPop.value = !ovColorPop.value;
+}
 const ovWidth = ref(3);
 const objects = ref<OvObj[]>([]);
 const undoStack = ref<OvObj[][]>([]);
@@ -116,6 +151,7 @@ const toolbarRef = ref<HTMLElement | null>(null);
 const toolbarW = ref(760);
 const ovBusy = ref(false);
 const ovMsg = ref("");
+const ovMsgKind = ref<FeedbackKind>("info");
 let ovMsgTimer: ReturnType<typeof setTimeout> | null = null;
 let mosaicTmp: HTMLCanvasElement | null = null;
 
@@ -140,17 +176,38 @@ const ocrLines = ref<string[]>([]);
 const trOpen = ref(false);
 const trBusy = ref(false);
 const trError = ref("");
-const trTo = ref("en");
+const trTo = ref("zh");
 const trResult = ref("");
 const trEngine = ref("");
 const trNote = ref("");
+// SnipLite 借鉴：图上滑选 / 原位翻译 / 条码
+const ocrBlocks = ref<TextBlock[]>([]);
+const ocrCropSize = ref({ w: 0, h: 0 });
+const ocrSelectedText = ref("");
+const trBlocks = ref<string[]>([]);
+const ocrLayerRef = ref<InstanceType<typeof ImageTextOverlay> | null>(null);
+let ocrCacheKey = "";
+function ocrKeyNow() {
+  return [box.value.x, box.value.y, box.value.w, box.value.h,
+    objects.value.length, JSON.stringify(objects.value).length].join("|");
+}
+const barcodeOpen = ref(false);
+const barcodeBusy = ref(false);
+const barcodeError = ref("");
+const barcodeHits = ref<{ text: string; format: string; isUrl: boolean }[]>([]);
 
 function clamp(v: number, lo: number, hi: number) { return Math.max(lo, Math.min(hi, v)); }
 
-function flashMsg(msg: string) {
+// 统一反馈条（第 8 项）：框选层底部居中，与主窗/小窗同一样式分类
+function flashMsg(msg: string, kind?: FeedbackKind) {
   ovMsg.value = msg;
+  ovMsgKind.value = kind ?? feedbackKind(msg);
   if (ovMsgTimer) clearTimeout(ovMsgTimer);
-  ovMsgTimer = setTimeout(() => { ovMsg.value = ""; }, 1900);
+  ovMsgTimer = setTimeout(() => { ovMsg.value = ""; }, feedbackDuration(msg, ovMsgKind.value));
+}
+function dismissOvMsg() {
+  ovMsg.value = "";
+  if (ovMsgTimer) { clearTimeout(ovMsgTimer); ovMsgTimer = null; }
 }
 
 function snapshot(): OvObj[] { return JSON.parse(JSON.stringify(objects.value)) as OvObj[]; }
@@ -175,9 +232,12 @@ function redoSomething() {
 }
 
 function resetPanels() {
-  ocrOpen.value = false; trOpen.value = false;
+  ocrOpen.value = false; trOpen.value = false; ovColorPop.value = false;
   ocrError.value = ""; ocrEngine.value = ""; ocrLines.value = [];
+  ocrBlocks.value = []; ocrSelectedText.value = ""; trBlocks.value = [];
+  barcodeOpen.value = false; barcodeError.value = ""; barcodeHits.value = [];
   trError.value = ""; trResult.value = ""; trEngine.value = ""; trNote.value = "";
+  ocrCacheKey = "";
 }
 function resetAnnotations() {
   objects.value = []; undoStack.value = []; redoStack.value = [];
@@ -346,7 +406,7 @@ function pickOvTool(t: OvTool) {
     ovTool.value = t;
   }
   if (ovTool.value !== "text") textDraft.value = null;
-  if (ovTool.value !== "select" && ovTool.value !== "text") { ocrOpen.value = false; trOpen.value = false; }
+  if (ovTool.value !== "select" && ovTool.value !== "text") { ocrOpen.value = false; trOpen.value = false; barcodeOpen.value = false; }
 }
 
 // ===== 文字 / OCR / 翻译 =====
@@ -402,11 +462,16 @@ async function ocrCore(): Promise<boolean> {
   ocrError.value = ""; ocrEngine.value = "";
   try {
     const base = await captureBasePng();
-    const r = await invoke<{ fullText: string; blocks: { text: string }[]; engine: string }>("ocr_image_base64", { dataUrl: base });
+    const r = await invoke<{ fullText: string; blocks: TextBlock[]; width: number; height: number; engine: string }>("ocr_image_base64", { dataUrl: base });
     const raw = r.blocks && r.blocks.length ? r.blocks.map((b) => b.text) : (r.fullText || "").split(/\r?\n/);
     const lines = raw.map((s) => (s || "").trim()).filter(Boolean);
-    if (!lines.length) { ocrError.value = "未识别到文字：可调整选区，或确认系统已安装中文 OCR 语言包"; return false; }
+    if (!lines.length) { ocrError.value = "未识别到文字：可调整选区，或确认系统已安装中文识别语言包"; return false; }
     ocrLines.value = lines;
+    // 带坐标的块供图上滑选/原位翻译（通用接口 OCR 无坐标时为空，回退逐行面板）
+    ocrBlocks.value = (r.blocks || []).filter((b) => (b.text || "").trim() && b.w > 0 && b.h > 0);
+    ocrCacheKey = ocrKeyNow();
+    ocrCropSize.value = { w: r.width || 0, h: r.height || 0 };
+    ocrSelectedText.value = "";
     ocrEngine.value = r.engine || "windows-ocr";
     return true;
   } catch (e) {
@@ -415,49 +480,121 @@ async function ocrCore(): Promise<boolean> {
   }
 }
 async function ensureOcr(): Promise<boolean> {
-  if (ocrLines.value.some((s) => s.trim())) return true;
+  // 选区移动/缩放或标注改过后旧 OCR 作废，必须重识别（防译文贴错位置）
+  if (ocrLines.value.some((s) => s.trim()) && ocrCacheKey === ocrKeyNow()) return true;
   ocrBusy.value = true;
   const ok = await ocrCore();
   ocrBusy.value = false;
   return ok;
 }
-async function rerunOcr() {
-  if (ocrBusy.value) return;
-  ocrLines.value = [];
-  ocrBusy.value = true;
-  await ocrCore();
-  ocrBusy.value = false;
-}
-function openOcr() {
-  if (!hasSel.value) return;
+async function openOcr() {
+  if (!hasSel.value || ocrBusy.value || trBusy.value) return;
   if (textDraft.value) commitText();
-  trOpen.value = false; ocrOpen.value = true;
-  if (!ocrLines.value.some((s) => s.trim())) void ensureOcr();
+  if (ocrOpen.value) { ocrOpen.value = false; return; }
+  trOpen.value = false; barcodeOpen.value = false; ocrOpen.value = true;
+  await ensureOcr();
+  if (!ocrOpen.value) return;
+  if (ocrError.value) { flashMsg(ocrError.value); ocrOpen.value = false; return; }
+  if (!ocrBlocks.value.length) {
+    // 该引擎不返回文字坐标，没法贴到图上：直接复制全文，不弹窗逐行框
+    ocrOpen.value = false;
+    copyOcr();
+    flashMsg("该识别引擎不返回文字位置，识别文字已复制（换本机/腾讯云引擎可在图上滑选）");
+    return;
+  }
+  flashMsg("按住拖动滑选文字 · Ctrl+A 全选 · Ctrl+C 复制 · 右键取消");
+}
+async function openBarcode() {
+  if (!hasSel.value || barcodeBusy.value) return;
+  if (textDraft.value) commitText();
+  ocrOpen.value = false; trOpen.value = false; barcodeOpen.value = true;
+  barcodeBusy.value = true; barcodeError.value = ""; barcodeHits.value = [];
+  try {
+    const base = await captureBasePng();
+    barcodeHits.value = await invoke<{ text: string; format: string; isUrl: boolean }[]>(
+      "decode_barcode_image_base64", { dataUrl: base });
+    if (!barcodeHits.value.length) barcodeError.value = "没识别到二维码/条形码：把码完整框进来再试";
+  } catch (e) {
+    barcodeError.value = "识别失败：" + (typeof e === "string" ? e : String(e));
+  } finally { barcodeBusy.value = false; }
+}
+function openBarcodeUrl(url: string) {
+  void invoke("open_url", { url }).catch((e) => flashMsg("打开链接失败：" + e));
+}
+async function pinSelection() {
+  if (!hasSel.value || ovBusy.value) return;
+  if (textDraft.value) commitText();
+  ovBusy.value = true;
+  try {
+    const rendered = await renderSelection();
+    if (!rendered) { flashMsg("贴图失败：选区为空"); return; }
+    flashMsg("正在贴图置顶…");
+    await invoke("pin_image", { dataUrl: rendered.dataUrl, width: rendered.width, height: rendered.height });
+    flashMsg("已贴图置顶");
+    await closeOverlayClean();
+  } catch (e) {
+    flashMsg("贴图失败：" + (typeof e === "string" ? e : String(e)));
+  } finally { ovBusy.value = false; }
 }
 function copyOcr() {
-  const t = ocrLines.value.map((s) => s.trim()).filter(Boolean).join("\n");
-  void copyOut(t, "识别结果已复制");
-}
-function insertOcr() {
-  const t = ocrLines.value.map((s) => s.trim()).filter(Boolean).join("\n");
-  if (!t) { flashMsg("没有可插入的文字"); return; }
-  addTextObject(t);
-  ocrOpen.value = false;
-  flashMsg("识别文字已叠加到选区");
+  const t = ocrSelectedText.value.trim() || ocrLines.value.map((s) => s.trim()).filter(Boolean).join("\n");
+  void copyOut(t, ocrSelectedText.value.trim() ? "选中文字已复制" : "识别结果已复制");
 }
 
-async function doTranslateInner() {
+interface TrBatchItem { text: string; error: string }
+async function translateBlocks(blocks: TextBlock[], to: string) {
+  // 去重后分 3 组并行、组内后端顺序翻译：不几十个请求同时打接口触发限流
+  const uniq = [...new Set(blocks.map((b) => b.text.trim()).filter(Boolean))];
+  const map = new Map<string, TrBatchItem>();
+  const groups: string[][] = [[], [], []];
+  uniq.forEach((t, i) => groups[i % 3].push(t));
+  await Promise.all(groups.filter((g) => g.length).map(async (g) => {
+    try {
+      const out = await invoke<TrBatchItem[]>("translate_texts", { texts: g, to, from: null });
+      g.forEach((t, i) => map.set(t, out[i] || { text: "", error: "翻译无返回" }));
+    } catch (e) {
+      g.forEach((t) => map.set(t, { text: "", error: String(e) }));
+    }
+  }));
+  let ok = 0;
+  let same = 0;
+  let firstError = "";
+  const out = blocks.map((b) => {
+    const src = b.text.trim();
+    const r = map.get(src);
+    const t = (r?.text || "").trim();
+    if (t && t !== src) { ok++; return t; }
+    if (t === src) { same++; return ""; }
+    if (r?.error && !firstError) firstError = r.error;
+    return "";
+  });
+  return { out, ok, same, failed: blocks.length - ok - same, firstError };
+}
+async function doTranslateInner(): Promise<string> {
   trError.value = "";
   const text = ocrLines.value.map((s) => s.trim()).filter(Boolean).join("\n");
-  if (!text) { trError.value = "没有可翻译的文字"; return; }
-  try {
-    const r = await invoke<{ text: string; engine: string; to: string; note?: string }>("translate_text", { text, to: trTo.value, from: null });
-    trResult.value = r.text || "";
-    trEngine.value = r.engine || "";
-    trNote.value = r.note || "";
-  } catch (e) {
-    trError.value = "翻译失败：" + (typeof e === "string" ? e : String(e));
+  if (!text) { trError.value = "没有可翻译的文字"; return ""; }
+  if (ocrBlocks.value.length) {
+    const r = await translateBlocks(ocrBlocks.value, trTo.value);
+    trBlocks.value = r.out;
+    trResult.value = r.out.filter(Boolean).join("\n");
+    if (!r.ok) {
+      trError.value = r.firstError
+        ? "翻译失败：" + r.firstError
+        : "译文与原文相同，无需翻译（或换个目标语言）";
+    } else if (r.failed > 0) {
+      trError.value = `有 ${r.failed} 块没译出来（${r.firstError || "接口无返回"}），其余已贴图上`;
+    }
+    return trResult.value;
   }
+  // 无坐标引擎：整段翻译后复制到剪贴板（没法贴图上，明确说明）
+  const r = await invoke<{ text: string; engine: string; to: string; note?: string }>(
+    "translate_text", { text, to: trTo.value, from: null });
+  trBlocks.value = [];
+  trResult.value = r.text || "";
+  trEngine.value = r.engine || "";
+  trNote.value = r.note || "";
+  return trResult.value;
 }
 async function doTranslate() {
   if (trBusy.value) return;
@@ -465,28 +602,41 @@ async function doTranslate() {
   try { await doTranslateInner(); } finally { trBusy.value = false; }
 }
 async function openTranslate() {
-  if (!hasSel.value) return;
+  if (!hasSel.value || trBusy.value || ocrBusy.value) return;
   if (textDraft.value) commitText();
-  ocrOpen.value = false; trOpen.value = true;
+  if (trOpen.value) { trOpen.value = false; return; }
+  ocrOpen.value = false; barcodeOpen.value = false; trOpen.value = true;
   trError.value = ""; trResult.value = ""; trEngine.value = ""; trNote.value = "";
+  trBlocks.value = [];
   trBusy.value = true;
   try {
-    if (!ocrLines.value.some((s) => s.trim())) {
-      const ok = await ocrCore();
-      if (!ok) { trError.value = ocrError.value || "未识别到文字，无法翻译"; return; }
-    }
+    const ok = await ensureOcr();
+    if (!ok) { flashMsg(ocrError.value || "未识别到文字，无法翻译"); trOpen.value = false; return; }
+    const srcText = ocrLines.value.join("");
+    const cjk = (srcText.match(/[\u4e00-\u9fff]/g) || []).length;
+    trTo.value = cjk / Math.max(1, srcText.length) > 0.5 ? "en" : "zh";
     await doTranslateInner();
+    if (!ocrBlocks.value.length) {
+      trOpen.value = false;
+      if (trResult.value.trim()) {
+        void copyOut(trResult.value, "该识别引擎不返回文字位置，译文已复制到剪贴板");
+      } else {
+        flashMsg(trError.value || "没能翻译出文字");
+      }
+      return;
+    }
+    if (!trBlocks.value.some(Boolean)) {
+      flashMsg(trError.value || "没能翻译出文字，图上不贴译文");
+      trOpen.value = false;
+      return;
+    }
+    flashMsg(trError.value || "译文已贴在原文下方对照（翻译需联网）· 右键或 Esc 关闭");
+  } catch (e) {
+    flashMsg("翻译失败：" + (typeof e === "string" ? e : String(e)));
+    trOpen.value = false;
   } finally {
     trBusy.value = false;
   }
-}
-function rerunTranslate() { void doTranslate(); }
-function insertTranslation() {
-  const t = trResult.value.trim();
-  if (!t) { flashMsg("译文为空"); return; }
-  addTextObject(t);
-  trOpen.value = false;
-  flashMsg("译文已叠加到选区");
 }
 
 // ===== 合成 / 保存 / 完成 =====
@@ -513,9 +663,60 @@ async function renderSelection(): Promise<{ dataUrl: string; width: number; heig
   return { dataUrl: c.toDataURL("image/png"), width: pw, height: ph };
 }
 
+async function startLongDir(dir: LongScrollDir) {
+  const p = frozen.value;
+  if (!p || !hasSel.value || ovBusy.value) return;
+  ovBusy.value = true;
+  try {
+    await emitTo("main", "overlay-long-region", {
+      x: Math.round(box.value.x),
+      y: Math.round(box.value.y),
+      width: Math.round(box.value.w),
+      height: Math.round(box.value.h),
+      direction: dir,
+      monitorX: p.monitorX,
+      monitorY: p.monitorY,
+      scaleFactor: p.scaleFactor,
+    }).catch(() => { /* ignore */ });
+    await closeOverlayClean();
+  } finally { ovBusy.value = false; }
+}
+
 async function finishToCanvas() {
-  if (ovBusy.value) return;
+  if (ovBusy.value || !frozen.value) return;
   if (textDraft.value) commitText();
+  // 区域长截图模式：只回传选区矩形（逻辑坐标，相对本显示器）+ 方向 + 显示器物理原点/缩放，
+  // 主窗据此逐屏抓该区域、在选区中心发滚轮、再拼接；不在覆盖层烘焙标注
+  // 固定区域鼠标画：只回传选区矩形（逻辑坐标，相对本显示器）+ 显示器原点，主窗回填预设
+  if (ovMode.value === "preset") {
+    const p = frozen.value;
+    if (!p || !hasSel.value) { flashMsg("请先拖动框选要保存为固定区域的范围"); return; }
+    ovBusy.value = true;
+    try {
+      await emitTo("main", "overlay-preset-region", {
+        x: Math.round(box.value.x),
+        y: Math.round(box.value.y),
+        width: Math.round(box.value.w),
+        height: Math.round(box.value.h),
+        monitorX: p.monitorX,
+        monitorY: p.monitorY,
+        scaleFactor: p.scaleFactor,
+      }).catch(() => { /* ignore */ });
+      await closeOverlayClean();
+    } finally { ovBusy.value = false; }
+    return;
+  }
+  if (isLong.value) {
+    if (!hasSel.value) { flashMsg("请先框选要长截取的区域"); return; }
+    // 第一步只确认区域；确认后四边出现方向箭头，点哪个方向往哪个方向滚
+    if (!longConfirmed.value) {
+      longConfirmed.value = true;
+      flashMsg("区域已确认：点框边箭头选滚动方向（也可按方向键）");
+      return;
+    }
+    await startLongDir("down"); // 已确认后再按 Enter/点按钮 = 默认向下采集
+    return;
+  }
   // 取字模式：只裁出选区并回传主窗做 OCR，不烘焙标注
   if (ovMode.value === "ocr") {
     const p = frozen.value;
@@ -529,7 +730,7 @@ async function finishToCanvas() {
       const ph = Math.max(1, Math.min(p.height - py, Math.round(box.value.h * ry)));
       const dataUrl = await invoke<string>("crop_frozen", { x: px, y: py, width: pw, height: ph });
       await emitTo("main", "overlay-ocr-crop", { dataUrl, width: pw, height: ph }).catch(() => { /* ignore */ });
-      await invoke("close_overlay").catch(() => { /* ignore */ });
+      await closeOverlayClean();
     } catch (e) {
       flashMsg("取字失败：" + (typeof e === "string" ? e : String(e)));
     } finally { ovBusy.value = false; }
@@ -539,8 +740,8 @@ async function finishToCanvas() {
   if (!out) return;
   ovBusy.value = true;
   try {
-    await emitTo("main", "overlay-cropped", { dataUrl: out.dataUrl, width: out.width, height: out.height, quick: true }).catch(() => { /* ignore */ });
-    await invoke("close_overlay").catch(() => {});
+    await emitTo("main", "overlay-cropped", { dataUrl: out.dataUrl, width: out.width, height: out.height, quick: true, annotated: objects.value.length > 0 }).catch(() => { /* ignore */ });
+    await closeOverlayClean();
   } finally { ovBusy.value = false; }
 }
 
@@ -552,10 +753,12 @@ async function saveClose() {
   ovBusy.value = true;
   try {
     const path = await invoke<string>("save_canvas_png", { dataUrl: out.dataUrl });
-    await invoke("save_asset", { path, thumb: path, width: out.width, height: out.height });
-    await invoke("add_batch_item", { path, width: out.width, height: out.height, kind: "image" }).catch(() => { /* ignore */ });
+    const original = objects.value.length === 0; // 覆盖层没画标注=原图，画过=编辑后
+    await invoke("save_asset", { path, thumb: path, width: out.width, height: out.height, source: "overlay", meta: JSON.stringify({ original }) });
+    await invoke("add_batch_item", { path, width: out.width, height: out.height, kind: "image", original }).catch(() => { /* ignore */ });
+    await invoke("show_tray", { expand: false }).catch(() => { /* 截屏后只静默更新右侧悬浮标徽标 */ });
     await emitTo("main", "overlay-saved", { path, width: out.width, height: out.height }).catch(() => { /* ignore */ });
-    await invoke("close_overlay").catch(() => {});
+    await closeOverlayClean();
   } catch (e) {
     flashMsg("保存失败：" + (typeof e === "string" ? e : String(e)));
   } finally { ovBusy.value = false; }
@@ -566,7 +769,7 @@ async function actionToMain(action: "long" | "history") {
   ovBusy.value = true;
   try {
     await emitTo("main", "overlay-action", { action }).catch(() => { /* ignore */ });
-    await invoke("close_overlay").catch(() => {});
+    await closeOverlayClean();
   } finally { ovBusy.value = false; }
 }
 
@@ -578,38 +781,129 @@ function clampBox() {
   box.value.y = Math.max(0, Math.min(box.value.y, Math.max(0, maxY)));
 }
 
-function loadPayload(p: OverlayPayload) {
-  frozen.value = p;
-  ovMode.value = p.mode === "ocr" ? "ocr" : "crop";
+// 冻结图上屏序号：新一轮打开/清理后，旧一轮的异步解码结果作废
+let loadSeq = 0;
+
+/// 清掉上一轮冻结图与标注（重影根因：覆盖层窗口复用，关闭时不清旧图，
+/// 下次打开先闪上一张截图）。关闭覆盖层、后端 overlay-clear 都走这里。
+let ovWatchdog: ReturnType<typeof setTimeout> | null = null;
+let ovFingerprint = "";
+function stopOvWatchdog() {
+  if (ovWatchdog) { clearTimeout(ovWatchdog); ovWatchdog = null; }
+}
+/// 冻结图 3 秒没就绪：自动关覆盖层、恢复主窗并提示，绝不无限卡在「正在准备」
+async function failPrepare() {
+  stopOvWatchdog();
+  loadSeq++;
+  await closeOverlayClean();
+  await invoke("show_main_window").catch(() => { /* ignore */ });
+  await emitTo("main", "tray-toast", "截屏准备失败，已取消").catch(() => { /* ignore */ });
+}
+
+function clearFrozen() {
+  loadSeq++;
+  stopOvWatchdog();
+  ovFingerprint = "";
+  ovImgKey.value++;
+  frozen.value = null;
   imgReady.value = false;
+  loupeOn.value = false;
+  dragMode = null;
+  draft.value = null;
+  textDraft.value = null;
+  box.value = { x: 0, y: 0, w: 0, h: 0 };
+  longConfirmed.value = false;
+  pendingAdjust = null;
+  adjustName.value = "";
+  resetAnnotations();
+  undoStack.value = []; redoStack.value = [];
+  redrawInk();
+}
+
+/// 关覆盖层统一入口：后端先隐藏窗口，再清旧图，下次打开干净无重影
+async function closeOverlayClean() {
+  try {
+    await invoke("close_overlay");
+  } catch { /* ignore */ } finally {
+    clearFrozen();
+  }
+}
+
+function loadPayload(p: OverlayPayload) {
+  // 后端显示前后各发一次防丢事件：同一张冻结图重复到达直接忽略，不重置选区
+  const fp = p.dataUrl.length + ":" + p.width + "x" + p.height + ":" + (p.mode || "") + ":" + p.dataUrl.slice(0, 64) + p.dataUrl.slice(-64);
+  if (fp === ovFingerprint && frozen.value) return;
+  ovFingerprint = fp;
+  const seq = ++loadSeq;
+  imgReady.value = false;
+  ovMode.value =
+    p.mode === "ocr" || p.mode === "preset" ? p.mode
+    : p.mode === "long" || p.mode === "long-vertical" || p.mode === "long-horizontal" ? "long"
+    : "crop";
+  longConfirmed.value = false;
   dragMode = null;
   box.value = { x: 0, y: 0, w: 0, h: 0 };
   ovTool.value = "select";
   toolbarW.value = 760;
   resetAnnotations();
   undoStack.value = []; redoStack.value = [];
+  redrawInk();
+  // 冻结图立刻上屏（新建 img 元素防旧图残留），不再等整图解码完才显示：
+  // 解码期间覆盖层半透明能看见桌面，不会出现全屏黑把人困住
+  ovImgKey.value++;
+  frozen.value = p;
+  if (ovMode.value === "preset" && pendingAdjust) applyPendingAdjust();
   nextTick(() => {
     const img = imgRef.value;
-    if (img && img.complete && img.naturalWidth > 0) imgReady.value = true;
+    if (img && img.complete && img.naturalWidth > 0) onImgLoad();
     redrawInk();
   });
+  // 看门狗：3 秒内图片没就绪就自动取消恢复（后端另有 4 秒兜底）
+  stopOvWatchdog();
+  ovWatchdog = setTimeout(() => {
+    if (seq === loadSeq && !imgReady.value) void failPrepare();
+  }, 3000);
+  getCurrentWindow().setFocus().catch(() => { /* ignore */ });
 }
 
 function onImgLoad() {
   imgReady.value = true;
+  stopOvWatchdog();
+  // 通知后端冻结图已上屏，停掉后端看门狗
+  invoke("overlay_ready").catch(() => { /* ignore */ });
   nextTick(() => redrawInk());
 }
+function onImgError() {
+  if (!imgReady.value) void failPrepare();
+}
 
+function applyPendingAdjust() {
+  const a = pendingAdjust;
+  if (!a) return;
+  pendingAdjust = null;
+  const w = Math.max(16, Math.min(a.w, window.innerWidth));
+  const h = Math.max(16, Math.min(a.h, window.innerHeight));
+  box.value = {
+    x: Math.max(0, Math.min(a.x, window.innerWidth - w)),
+    y: Math.max(0, Math.min(a.y, window.innerHeight - h)),
+    w, h,
+  };
+  ovTool.value = "select";
+  measureToolbar();
+  redrawInk();
+  flashMsg(`微调「${adjustName.value || "固定区域"}」：拖四边/四角改大小，拖框内移位置，Enter/双击保存，Esc 取消`);
+}
 function pointInBox(x: number, y: number) {
   const b = box.value;
   return hasSel.value && x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
 }
 function isUiTarget(e: MouseEvent) {
   const t = e.target as HTMLElement | null;
-  return !!t && typeof t.closest === "function" && !!t.closest(".ov-toolbar,.ov-panel,.ov-text-input");
+  return !!t && typeof t.closest === "function" && !!t.closest(".ov-toolbar,.ov-panel,.ov-text-input,.ov-edge-dir,.ov-text-layer");
 }
 
 function startNewSelection(e: MouseEvent) {
+  longConfirmed.value = false; // 重新框选要重新确认区域
   dragMode = "new";
   dragStart = { x: e.clientX, y: e.clientY };
   cropOldBox = null;
@@ -619,11 +913,28 @@ function startNewSelection(e: MouseEvent) {
 }
 
 function onDown(e: MouseEvent) {
-  if (e.button !== 0 || !frozen.value || isUiTarget(e)) return;
+  // 右键在任何阶段（包括准备阶段）都能取消，绝不把人困在覆盖层里；
+  // 例外：固定区域微调/画区域时右键不取消（免得误触丢框），用 Esc 或工具条 × 取消
+  if (e.button === 2) { if (ovMode.value !== "preset") void cancel(); return; }
+  if (e.button !== 0 || !frozen.value || !imgReady.value || isUiTarget(e)) return;
   if (textDraft.value) commitText();
   if (!hasSel.value) { startNewSelection(e); return; }
   const t = ovTool.value;
   if (t === "select") {
+    // 固定区域微调：先判四边/四角拖拽改大小，再判框内移动
+    if (ovMode.value === "preset" && hasSel.value) {
+      const b = box.value, T = 9;
+      const nearL = Math.abs(e.clientX - b.x) <= T, nearR = Math.abs(e.clientX - (b.x + b.w)) <= T;
+      const nearT = Math.abs(e.clientY - b.y) <= T, nearB = Math.abs(e.clientY - (b.y + b.h)) <= T;
+      const inX = e.clientX >= b.x - T && e.clientX <= b.x + b.w + T;
+      const inY = e.clientY >= b.y - T && e.clientY <= b.y + b.h + T;
+      const dir = (nearT && inX ? "n" : nearB && inX ? "s" : "") + (nearL && inY ? "w" : nearR && inY ? "e" : "");
+      if (dir) {
+        dragMode = "edge"; edgeDir = dir; edgeOrig = { ...b };
+        dragStart = { x: e.clientX, y: e.clientY };
+        return;
+      }
+    }
     if (pointInBox(e.clientX, e.clientY)) {
       dragMode = "move";
       moveOffset = { dx: e.clientX - box.value.x, dy: e.clientY - box.value.y };
@@ -662,6 +973,23 @@ function onMove(e: MouseEvent) {
   loupeOn.value = !!frozen.value && showLoupe;
   if (loupeOn.value) drawLoupe(e.clientX, e.clientY);
 
+  if (dragMode === "edge") {
+    const dx = e.clientX - dragStart.x, dy = e.clientY - dragStart.y;
+    let { x, y, w, h } = edgeOrig;
+    if (edgeDir.includes("e")) w = edgeOrig.w + dx;
+    if (edgeDir.includes("s")) h = edgeOrig.h + dy;
+    if (edgeDir.includes("w")) { x = edgeOrig.x + dx; w = edgeOrig.w - dx; }
+    if (edgeDir.includes("n")) { y = edgeOrig.y + dy; h = edgeOrig.h - dy; }
+    if (w < 16) { if (edgeDir.includes("w")) x -= 16 - w; w = 16; }
+    if (h < 16) { if (edgeDir.includes("n")) y -= 16 - h; h = 16; }
+    x = Math.max(0, Math.min(x, window.innerWidth - 16));
+    y = Math.max(0, Math.min(y, window.innerHeight - 16));
+    w = Math.min(w, window.innerWidth - x);
+    h = Math.min(h, window.innerHeight - y);
+    box.value = { x, y, w, h };
+    redrawInk();
+    return;
+  }
   if (dragMode === "move") {
     const oldX = box.value.x, oldY = box.value.y;
     box.value.x = e.clientX - moveOffset.dx;
@@ -709,6 +1037,7 @@ function onMove(e: MouseEvent) {
 }
 
 function onUp() {
+  if (dragMode === "edge") { dragMode = null; edgeDir = ""; measureToolbar(); redrawInk(); return; }
   if (draft.value) {
     const d = JSON.parse(JSON.stringify(draft.value)) as OvObj;
     let ok = true;
@@ -790,7 +1119,20 @@ function drawLoupe(cx: number, cy: number) {
   ctx.stroke();
 }
 
+function onRootContextMenu() {
+  if (ocrOpen.value || trOpen.value) { ocrOpen.value = false; trOpen.value = false; return; }
+  if (ovMode.value === "preset") return; // 微调模式右键不取消
+  void cancel();
+}
 async function cancel() {
+  stopOvWatchdog();
+  // 固定区域鼠标画取消：通知主窗回设置页（不改原坐标）
+  if (ovMode.value === "preset") {
+    await emitTo("main", "overlay-preset-cancelled", {}).catch(() => { /* ignore */ });
+  } else {
+    // 框选取消不弹主窗：回到小窗（截后不打断当前工作的同一口径）
+    await invoke("show_tray", { expand: true }).catch(() => { /* ignore */ });
+  }
   dragMode = null;
   draft.value = null; textDraft.value = null;
   box.value = { x: 0, y: 0, w: 0, h: 0 };
@@ -798,7 +1140,7 @@ async function cancel() {
   resetAnnotations();
   undoStack.value = []; redoStack.value = [];
   redrawInk();
-  await invoke("close_overlay").catch(() => {});
+  await closeOverlayClean();
 }
 
 function onKeydown(e: KeyboardEvent) {
@@ -811,11 +1153,34 @@ function onKeydown(e: KeyboardEvent) {
     }
     return;
   }
+  if ((e.ctrlKey || e.metaKey) && ocrOpen.value && ocrBlocks.value.length) {
+    const kk = e.key.toLowerCase();
+    if (kk === "a") {
+      e.preventDefault();
+      if (ocrLayerRef.value) ocrLayerRef.value.selectAll();
+      else ocrSelectedText.value = ocrBlocks.value.map((b) => b.text.trim()).filter(Boolean).join("\n");
+      flashMsg("已全选 " + ocrBlocks.value.length + " 块文字，Ctrl+C 复制");
+      return;
+    }
+    if (kk === "c") {
+      e.preventDefault();
+      if (ocrLayerRef.value) void ocrLayerRef.value.copySelected();
+      else copyOcr();
+      return;
+    }
+  }
   if (e.key === "Escape") {
     e.preventDefault();
-    if (ocrOpen.value || trOpen.value) { ocrOpen.value = false; trOpen.value = false; return; }
+    if (ovColorPop.value) { ovColorPop.value = false; return; }
+    if (ocrOpen.value || trOpen.value || barcodeOpen.value) { ocrOpen.value = false; trOpen.value = false; barcodeOpen.value = false; return; }
     if (textDraft.value) { textDraft.value = null; return; }
     void cancel();
+    return;
+  }
+  if (isLong.value && longConfirmed.value && e.key.startsWith("Arrow")) {
+    e.preventDefault();
+    const dir: LongScrollDir = e.key === "ArrowUp" ? "up" : e.key === "ArrowLeft" ? "left" : e.key === "ArrowRight" ? "right" : "down";
+    void startLongDir(dir);
     return;
   }
   if (e.key === "Enter") {
@@ -843,7 +1208,18 @@ function onKeydown(e: KeyboardEvent) {
   redrawInk();
 }
 
+async function pullPayload() {
+  for (let i = 0; i < 6 && !frozen.value; i++) {
+    try {
+      const p = await invoke<OverlayPayload>("overlay_payload");
+      if (p) { loadPayload(p); return; }
+    } catch { /* 还没准备好，稍后重试；后端看门狗会兜底关闭 */ }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+}
+
 onMounted(async () => {
+  if (isRecordBar || isLongBar || isPin || isPinLock || isRegionPreview) return; // 悬浮条/贴图/区域预览组件自己监听/轮询状态
   if (isCountdown) {
     try {
       unlistenCountdownStart = await listen<number>("countdown-start", (ev) => {
@@ -863,15 +1239,21 @@ onMounted(async () => {
     return;
   }
   if (!isOverlay) return;
-  window.addEventListener("keydown", onKeydown);
+  // 捕获阶段听键盘：Esc 在准备阶段也要能取消，不依赖焦点落在哪个元素上
+  window.addEventListener("keydown", onKeydown, true);
   window.addEventListener("blur", () => { loupeOn.value = false; });
+  // 事件若丢了，窗口拿到焦点时主动拉一次冻结图兜底
+  window.addEventListener("focus", () => { if (!frozen.value) void pullPayload(); });
   try {
     unlistenShow = await listen<OverlayPayload>("overlay-show", (ev) => loadPayload(ev.payload));
+    await listen("overlay-clear", () => clearFrozen());
+    await listen<{ x: number; y: number; w: number; h: number; name?: string }>("overlay-preset-adjust", (ev) => {
+      pendingAdjust = ev.payload;
+      adjustName.value = ev.payload.name || "";
+      if (frozen.value && ovMode.value === "preset") applyPendingAdjust();
+    });
   } catch { /* ignore */ }
-  try {
-    const p = await invoke<OverlayPayload>("overlay_payload");
-    if (p) loadPayload(p);
-  } catch { /* 首次等待热键打开 */ }
+  await pullPayload();
 });
 
 onUnmounted(() => {
@@ -886,7 +1268,8 @@ onUnmounted(() => {
     return;
   }
   if (!isOverlay) return;
-  window.removeEventListener("keydown", onKeydown);
+  window.removeEventListener("keydown", onKeydown, true);
+  stopOvWatchdog();
   if (unlistenShow) { try { unlistenShow(); } catch { /* ignore */ } }
   if (ovMsgTimer) clearTimeout(ovMsgTimer);
 });
@@ -894,10 +1277,23 @@ onUnmounted(() => {
 
 <template>
   <!-- 主窗口：完整工作台 -->
-  <Workbench v-if="!isOverlay && !isTray && !isCountdown && !isFlash && !isEditor" />
+  <Workbench v-if="!isOverlay && !isTray && !isCountdown && !isFlash && !isEditor && !isRecordBar && !isLongBar && !isPin && !isPinLock && !isRegionPreview" />
 
   <!-- 浮动批次托盘 -->
   <TrayPanel v-else-if="isTray" />
+
+  <!-- 录屏控制悬浮条 -->
+  <RecordBar v-else-if="isRecordBar" />
+
+  <!-- 长截图控制悬浮条 -->
+  <LongBar v-else-if="isLongBar" />
+
+  <!-- 锁定贴图的小锁入口（独立小窗，贴图本体鼠标穿透时靠它解锁） -->
+  <PinLockBadge v-else-if="isPinLock" />
+
+  <!-- 贴图置顶小窗 -->
+  <PinWindow v-else-if="isPin" />
+    <RegionPreview v-else-if="isRegionPreview" />
 
   <!-- 延时截图倒计时浮窗 -->
   <div v-else-if="isCountdown" class="cd-win" role="timer" :aria-label="'延时截图倒计时 ' + countdownLeft + ' 秒'">
@@ -919,10 +1315,11 @@ onUnmounted(() => {
     @mousemove="onMove"
     @mouseup="onUp"
     @mouseleave="onUp"
-    @contextmenu.prevent="cancel"
+    @contextmenu.prevent="onRootContextMenu"
+    @dblclick="ovMode === 'preset' && hasSel ? finishToCanvas() : undefined"
   >
-    <img v-if="frozen" ref="imgRef" :src="frozen.dataUrl" class="ov-bg" draggable="false" alt="冻结画面" @load="onImgLoad" />
-    <div v-if="!frozen" class="ov-wait">正在准备选区…</div>
+    <img v-if="frozen" :key="ovImgKey" ref="imgRef" :src="frozen.dataUrl" class="ov-bg" draggable="false" alt="冻结画面" @load="onImgLoad" @error="onImgError" />
+    <div v-if="!frozen || !imgReady" class="ov-wait"><span class="ov-wait-pill">正在准备选区…</span></div>
 
     <template v-if="frozen && hasSel">
       <div class="ov-shade" :style="{ left: '0px', top: '0px', width: '100vw', height: box.y + 'px' }"></div>
@@ -936,7 +1333,55 @@ onUnmounted(() => {
       >
         <span class="ov-size" :style="{ top: box.y < 28 ? '4px' : '-26px' }">{{ sizeText }}</span>
       </div>
+      <!-- 固定区域微调：四边四角把手 -->
+      <template v-if="ovMode === 'preset'">
+        <span v-for="hd in ['nw','n','ne','e','se','s','sw','w']" :key="hd" class="ov-adjust-handle"
+          :style="{ left: (hd.includes('w') ? box.x : hd.includes('e') ? box.x + box.w : box.x + box.w / 2) + 'px', top: (hd.includes('n') ? box.y : hd.includes('s') ? box.y + box.h : box.y + box.h / 2) + 'px', cursor: hd === 'n' || hd === 's' ? 'ns-resize' : hd === 'e' || hd === 'w' ? 'ew-resize' : hd === 'nw' || hd === 'se' ? 'nwse-resize' : 'nesw-resize' }"></span>
+      </template>
+      <!-- 长截图确认区域后：四边中点方向钮，点哪个往哪个方向滚动采集 -->
+      <template v-if="isLong && longConfirmed">
+        <button class="ov-edge-dir" title="向上滚动采集" aria-label="向上滚动采集"
+          :style="{ left: box.x + box.w / 2 + 'px', top: box.y + 'px' }"
+          @mousedown.stop @mouseup.stop @click="startLongDir('up')">↑</button>
+        <button class="ov-edge-dir" title="向下滚动采集" aria-label="向下滚动采集"
+          :style="{ left: box.x + box.w / 2 + 'px', top: box.y + box.h + 'px' }"
+          @mousedown.stop @mouseup.stop @click="startLongDir('down')">↓</button>
+        <button class="ov-edge-dir" title="向左滚动采集" aria-label="向左滚动采集"
+          :style="{ left: box.x + 'px', top: box.y + box.h / 2 + 'px' }"
+          @mousedown.stop @mouseup.stop @click="startLongDir('left')">←</button>
+        <button class="ov-edge-dir" title="向右滚动采集" aria-label="向右滚动采集"
+          :style="{ left: box.x + box.w + 'px', top: box.y + box.h / 2 + 'px' }"
+          @mousedown.stop @mouseup.stop @click="startLongDir('right')">→</button>
+      </template>
       <canvas ref="inkRef" class="ov-ink" aria-hidden="true"></canvas>
+      <!-- 图上滑选文字层 / 原位翻译覆盖层（坐标按选区裁图比例铺满选区） -->
+      <div
+        v-if="ocrOpen || trOpen"
+        class="ov-text-layer"
+        :style="{ left: box.x + 'px', top: box.y + 'px', width: box.w + 'px', height: box.h + 'px' }"
+        @mousedown.stop
+        @mousemove.stop
+        @mouseup.stop
+        @contextmenu.stop.prevent="ocrOpen = false; trOpen = false"
+      >
+        <ImageTextOverlay
+          v-if="ocrBlocks.length && ocrCropSize.w"
+          ref="ocrLayerRef"
+          :img-width="ocrCropSize.w"
+          :img-height="ocrCropSize.h"
+          :blocks="ocrBlocks"
+          :mode="trOpen ? 'translate' : 'select'"
+          :translations="trBlocks"
+          :show-image="false"
+          @selection="ocrSelectedText = $event"
+          @copied="flashMsg('已复制')"
+          @copy-failed="flashMsg('复制失败，请重新滑选后再试')"
+          @close="ocrOpen = false; trOpen = false"
+        />
+        <div v-if="ocrBusy || trBusy" class="ov-text-busy">
+          {{ trOpen ? '正在识别并翻译，译文会直接贴到图上…' : '正在识别选区文字…' }}
+        </div>
+      </div>
     </template>
 
     <input
@@ -957,8 +1402,14 @@ onUnmounted(() => {
 
     <div class="ov-hint">
       {{ ovMode === 'ocr'
-        ? (hasSel ? '已框选要识别的文字区域 · Enter 确认识别 · Esc 取消' : '按住左键拖动框选要识别的文字区域 · Esc 取消')
-        : (hasSel ? '选区下方工具条可直接标注 · Enter 完成进画布继续编辑 · Esc 取消' : '按住左键拖动框选要截取的区域 · Esc 取消') }}
+        ? (hasSel ? 'Enter 确认识别 · Esc 取消' : '拖动框选文字区域 · Esc 取消')
+        : ovMode === 'preset'
+          ? (hasSel ? '拖四边/四角微调 · 拖框内移动 · Enter/双击保存 · Esc 取消' : '拖动框选固定区域 · Esc 取消')
+          : ovMode === 'long'
+          ? (!hasSel ? '拖动框选长截图区域 · Esc 取消'
+            : longConfirmed ? '点框边箭头选滚动方向 · Esc 取消'
+            : '点「确认区域」后选滚动方向 · Esc 取消')
+            : (hasSel ? '可直接标注 · Enter 完成 · Esc 取消' : '拖动框选截取区域 · Esc 取消') }}
     </div>
 
     <canvas
@@ -983,7 +1434,7 @@ onUnmounted(() => {
       @mouseup.stop
       @contextmenu.stop
     >
-      <template v-if="ovMode !== 'ocr'">
+      <template v-if="ovMode === 'crop'">
       <button
         v-for="t in OV_TOOLS"
         :key="t.id"
@@ -997,17 +1448,32 @@ onUnmounted(() => {
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path :d="t.svg" /></svg>
       </button>
 
-      <span class="ov-swatches" role="group" aria-label="颜色">
-        <button
-          v-for="c in OV_COLORS"
-          :key="c"
-          class="ov-swatch"
-          :class="{ on: ovColor === c }"
-          :style="{ background: c }"
-          :title="'颜色 ' + c"
-          :aria-label="'颜色 ' + c"
-          @click="ovColor = c"
-        ></button>
+      <span class="ov-color-picker">
+        <button type="button" class="ov-color-btn" title="选择颜色" aria-label="选择颜色" :aria-expanded="ovColorPop" @click="toggleOvColorPop">
+          <span class="ov-color-dot" :style="{ background: ovColor }"></span>
+          <span class="ov-color-caret" aria-hidden="true">▾</span>
+        </button>
+        <span v-if="ovColorPop" class="ov-color-pop" :class="{ up: !barPos.below }" :style="{ left: ovColorPopShift + 'px' }" role="dialog" aria-label="颜色选择">
+          <span class="ov-color-title">常用颜色</span>
+          <span class="ov-color-grid">
+            <button
+              v-for="c in OV_COLORS"
+              :key="c"
+              type="button"
+              class="ov-swatch lg"
+              :class="{ on: ovColor === c }"
+              :style="{ background: c }"
+              :title="'颜色 ' + c"
+              :aria-label="'颜色 ' + c"
+              @click="ovColor = c; ovColorPop = false"
+            ></button>
+          </span>
+          <label class="ov-color-custom">
+            <span>自定义取色</span>
+            <input type="color" :value="ovColor" aria-label="自定义颜色" @input="ovColor = ($event.target as HTMLInputElement).value" @change="ovColorPop = false" />
+            <b>{{ ovColor.toUpperCase() }}</b>
+          </label>
+        </span>
       </span>
 
       <span class="ov-sep"></span>
@@ -1018,11 +1484,18 @@ onUnmounted(() => {
       <button class="ov-tool" :class="{ on: ovTool === 'crop' }" title="裁剪（重新框选范围）" aria-label="裁剪" @click="pickOvTool('crop')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2v14a2 2 0 0 0 2 2h14M2 6h14a2 2 0 0 1 2 2v14" /></svg>
       </button>
-      <button class="ov-tool" :class="{ on: ocrOpen }" title="文字识别（OCR）" aria-label="文字识别" @click="openOcr">
+      <button class="ov-tool" :class="{ on: ocrOpen }" title="文字识别" aria-label="文字识别" @click="openOcr">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16" /><path d="M8 9l2 6M16 9l-2 6M9.2 13.2h5.6" /></svg>
       </button>
       <button class="ov-tool" :class="{ on: trOpen }" title="翻译（先识别再翻译）" aria-label="翻译" @click="openTranslate">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M8.5 4v2M6 6c.6 3 2.6 5.4 5.5 6.8M11 6c-.8 3.4-3 6-6.5 7.6M13 20l4-9 4 9M14.4 17h5.2" /></svg>
+      </button>
+
+      <button class="ov-tool" :class="{ on: barcodeOpen }" title="二维码/条形码识别" aria-label="二维码条形码识别" @click="openBarcode">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h3v3h-3zM20 14v.01M14 20v.01M20 20v.01" /></svg>
+      </button>
+      <button class="ov-tool" title="贴图置顶（把选区贴到桌面）" aria-label="贴图置顶" :disabled="ovBusy" @click="pinSelection">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4h6l-1 7 3 3H7l3-3zM12 14v7" /></svg>
       </button>
 
       <span class="ov-sep"></span>
@@ -1043,96 +1516,62 @@ onUnmounted(() => {
       <button class="ov-tool ov-close" title="关闭（Esc）" aria-label="关闭" @click="cancel">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
       </button>
-      <button class="ov-done" :disabled="ovBusy" :title="ovMode === 'ocr' ? '识别框选区域文字（Enter）' : '完成，进入主画布继续编辑（Enter）'" @click="finishToCanvas">
+      <button class="ov-done" :disabled="ovBusy" :title="ovMode === 'ocr' ? '识别框选区域文字（Enter）' : ovMode === 'preset' ? '确定区域，回填到固定区域预设（Enter）' : ovMode === 'crop' ? '完成，进入主画布继续编辑（Enter）' : longConfirmed ? '默认向下滚动采集；或点框边箭头选方向' : '确认区域，然后在框边选滚动方向（Enter）'" @click="finishToCanvas">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
-        {{ ovMode === 'ocr' ? '识别文字' : '完成' }}
+        {{ ovMode === 'ocr' ? '识别文字' : ovMode === 'preset' ? '确定区域' : ovMode === 'crop' ? '完成' : longConfirmed ? '向下采集 ↓' : '确认区域' }}
       </button>
     </div>
 
-    <!-- OCR 结果面板：逐行可编辑 + 复制 + 插入选区 -->
+    <!-- 二维码/条形码结果面板 -->
     <div
-      v-if="frozen && hasSel && ocrOpen"
+      v-if="frozen && hasSel && barcodeOpen"
       class="ov-panel"
       :style="panelPos"
       role="dialog"
-      aria-label="文字识别结果"
+      aria-label="二维码条形码识别结果"
       @mousedown.stop
       @mousemove.stop
       @mouseup.stop
       @contextmenu.stop
     >
       <div class="ov-panel-head">
-        <b>文字识别</b>
-        <span class="ov-tag">{{ ocrEngine === "windows-ocr" ? "系统 OCR · 本地" : (ocrEngine || "本地 OCR") }}</span>
-        <span v-if="ocrLines.length" class="ov-tag">{{ ocrLines.length }} 行 · 可逐行修改</span>
+        <b>二维码 / 条形码</b>
+        <span v-if="barcodeHits.length" class="ov-tag">{{ barcodeHits.length }} 个</span>
         <span class="spacer"></span>
-        <button class="ov-x" title="关闭" @click="ocrOpen = false">×</button>
+        <button class="ov-x" title="关闭" @click="barcodeOpen = false">×</button>
       </div>
-      <div v-if="ocrBusy" class="ov-loading">正在识别选区文字…</div>
+      <div v-if="barcodeBusy" class="ov-loading">正在识别选区中的码…</div>
       <template v-else>
-        <div v-if="ocrLines.length" class="ov-lines">
-          <div v-for="(_, i) in ocrLines" :key="i" class="ov-line-row">
-            <span class="ov-ln">{{ i + 1 }}</span>
-            <input v-model="ocrLines[i]" class="ov-line" :aria-label="'识别结果第 ' + (i + 1) + ' 行'" />
+        <div v-if="barcodeHits.length" class="ov-lines">
+          <div v-for="(hit, i) in barcodeHits" :key="i" class="ov-barcode-row">
+            <span class="ov-tag">{{ hit.format }}</span>
+            <span class="ov-barcode-text" :title="hit.text">{{ hit.text }}</span>
+            <button class="ov-mini p" @click="copyOut(hit.text, '码内容已复制')">复制</button>
+            <button v-if="hit.isUrl" class="ov-mini" @click="openBarcodeUrl(hit.text)">打开链接</button>
           </div>
         </div>
-        <p v-if="ocrError" class="ov-err">{{ ocrError }}</p>
+        <p v-if="barcodeError" class="ov-err">{{ barcodeError }}</p>
         <div class="ov-panel-foot">
-          <button class="ov-mini p" @click="copyOcr">复制全部</button>
-          <button class="ov-mini" :disabled="!ocrLines.length" @click="insertOcr">叠加到选区</button>
-          <button class="ov-mini" @click="rerunOcr">重新识别</button>
+          <button class="ov-mini" @click="openBarcode">重新识别</button>
         </div>
       </template>
     </div>
 
-    <!-- 翻译面板：识别选区文字 → 翻译 → 可改 → 复制 / 叠加回选区 -->
-    <div
-      v-if="frozen && hasSel && trOpen"
-      class="ov-panel"
-      :style="panelPos"
-      role="dialog"
-      aria-label="翻译"
-      @mousedown.stop
-      @mousemove.stop
-      @mouseup.stop
-      @contextmenu.stop
-    >
-      <div class="ov-panel-head">
-        <b>翻译</b>
-        <span v-if="ocrLines.length" class="ov-tag">{{ ocrLines.length }} 行</span>
-        <select v-model="trTo" class="ov-select" aria-label="目标语言" @change="doTranslate">
-          <option value="en">→ 英文</option>
-          <option value="zh">→ 中文</option>
-          <option value="ja">→ 日语</option>
-          <option value="ko">→ 韩语</option>
-        </select>
-        <span class="spacer"></span>
-        <button class="ov-x" title="关闭" @click="trOpen = false">×</button>
+    <div v-if="ovMsg" class="feedback-stack ov-feedback">
+      <div class="feedback-toast" :class="ovMsgKind" :role="ovMsgKind === 'err' ? 'alert' : 'status'" aria-live="polite" @pointerdown.stop>
+        <span class="feedback-icon" aria-hidden="true">{{ feedbackIcon(ovMsgKind) }}</span>
+        <span class="feedback-text">{{ ovMsg }}</span>
+        <button class="feedback-close" title="关闭提示" @click="dismissOvMsg">×</button>
       </div>
-      <div v-if="trBusy" class="ov-loading">正在识别并翻译…</div>
-      <template v-else>
-        <textarea v-model="trResult" class="ov-textarea" rows="5" placeholder="译文会显示在这里，可手动修改" aria-label="译文"></textarea>
-        <p v-if="trError" class="ov-err">{{ trError }}</p>
-        <p v-if="trNote && !trError" class="ov-note">
-          {{ trEngine === "tencent-tmt" ? "腾讯云机器翻译" : "备用接口 MyMemory（第三方免费）" }}{{ trNote && trEngine === "tencent-tmt" ? "" : "" }}
-          <span v-if="trEngine !== 'tencent-tmt' && trNote">· {{ trNote }}</span>
-        </p>
-        <div class="ov-panel-foot">
-          <button class="ov-mini p" @click="copyOut(trResult, '译文已复制')">复制译文</button>
-          <button class="ov-mini" :disabled="!trResult.trim()" @click="insertTranslation">叠加到截图</button>
-          <button class="ov-mini" @click="rerunTranslate">重新翻译</button>
-        </div>
-      </template>
     </div>
-
-    <div v-if="ovMsg" class="ov-msg" role="status">{{ ovMsg }}</div>
   </div>
 </template>
 
 <style scoped>
 .ov {
   position: fixed; inset: 0; cursor: crosshair; overflow: hidden;
-  background: #0d1522; user-select: none;
+  /* 底必须透明：冻结图没上屏时能看见桌面，绝不全屏不透明黑把人困住 */
+  background: transparent; user-select: none;
   font-family: var(--font, "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif);
 }
 .ov-bg {
@@ -1141,7 +1580,11 @@ onUnmounted(() => {
 }
 .ov-wait {
   position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-  color: #e6eefb; font-size: 14px; background: rgba(13, 21, 34, .88);
+  color: #e6eefb; font-size: 14px; background: rgba(13, 21, 34, .32); pointer-events: none;
+}
+.ov-wait-pill {
+  padding: 8px 18px; border-radius: 999px;
+  background: rgba(13, 21, 34, .78); box-shadow: 0 4px 18px rgba(0, 0, 0, .35);
 }
 .ov-shade { position: fixed; background: rgba(10, 18, 32, .48); pointer-events: none; }
 .ov-sel {
@@ -1150,6 +1593,22 @@ onUnmounted(() => {
   background: rgba(46, 124, 246, .05); border-radius: 2px;
 }
 .ov-sel.moving { background: rgba(46, 124, 246, .12); }
+.ov-adjust-handle {
+  position: fixed; z-index: 32; width: 12px; height: 12px; border-radius: 3px;
+  transform: translate(-50%, -50%); background: #fff; border: 2px solid #2e7cf6;
+  box-shadow: 0 2px 8px rgba(10, 26, 52, .35); pointer-events: none;
+}
+.ov-edge-dir {
+  position: fixed; z-index: 31; width: 38px; height: 38px; border-radius: 50%;
+  transform: translate(-50%, -50%);
+  display: grid; place-items: center; padding: 0;
+  background: #2e7cf6; color: #fff; border: 2px solid #fff;
+  font-size: 19px; font-weight: 700; line-height: 1; cursor: pointer; font-family: inherit;
+  box-shadow: 0 8px 20px -6px rgba(20, 70, 160, .65), 0 0 0 4px rgba(46, 124, 246, .22);
+  transition: transform .12s ease, background .12s ease;
+}
+.ov-edge-dir:hover { background: #1f6ae0; transform: translate(-50%, -50%) scale(1.14); }
+.ov-edge-dir:active { transform: translate(-50%, -50%) scale(1.02); }
 .ov-size {
   position: absolute; left: 0; background: #2e7cf6; color: #fff;
   padding: 2px 8px; border-radius: 8px; font-size: 12px; white-space: nowrap;
@@ -1197,6 +1656,19 @@ onUnmounted(() => {
   border: 1px solid rgba(28, 52, 86, .18); box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, .75);
 }
 .ov-swatch.on { box-shadow: 0 0 0 2px #fff, 0 0 0 3.5px #2e7cf6; }
+.ov-color-picker { position: relative; display: inline-flex; align-items: center; }
+.ov-color-btn { display: inline-flex; align-items: center; gap: 3px; height: 32px; padding: 0 7px; border: 0; border-radius: 9px; background: transparent; cursor: pointer; font-family: inherit; }
+.ov-color-btn:hover { background: rgba(46, 124, 246, .10); }
+.ov-color-dot { width: 16px; height: 16px; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(28,52,86,.18), 0 0 0 2px #fff; }
+.ov-color-caret { font-size: 10px; color: #7f8da0; }
+.ov-color-pop { position: absolute; left: 0; transform: none; max-width: calc(100vw - 16px); box-sizing: border-box; top: calc(100% + 10px); z-index: 40; display: block; width: 196px; padding: 12px; border-radius: 14px; background: rgba(255,255,255,.97); box-shadow: 0 18px 44px -16px rgba(10,26,52,.45), 0 0 0 1px rgba(28,52,86,.10); white-space: normal; }
+.ov-color-pop.up { top: auto; bottom: calc(100% + 10px); }
+.ov-color-title { display: block; font-size: 12px; font-weight: 600; color: #33475e; margin-bottom: 9px; }
+.ov-color-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 9px; }
+.ov-swatch.lg { width: 22px; height: 22px; }
+.ov-color-custom { display: flex; align-items: center; gap: 8px; margin-top: 12px; padding-top: 11px; border-top: 1px solid rgba(28,52,86,.09); font-size: 12px; color: #33475e; cursor: pointer; }
+.ov-color-custom input[type="color"] { width: 30px; height: 24px; padding: 0; border: 1px solid rgba(28,52,86,.16); border-radius: 6px; background: #fff; cursor: pointer; }
+.ov-color-custom b { font-size: 11.5px; color: #7f8da0; font-variant-numeric: tabular-nums; }
 .ov-sep { width: 1px; height: 18px; background: rgba(28, 52, 86, .12); margin: 0 4px; flex: 0 0 auto; }
 .ov-done {
   display: inline-flex; align-items: center; gap: 4px; height: 32px; padding: 0 12px 0 9px;
@@ -1269,10 +1741,15 @@ onUnmounted(() => {
 .ov-mini.p { background: linear-gradient(180deg, #4a93ff 0%, #2e7cf6 100%); color: #fff; border-color: transparent; font-weight: 600; }
 .ov-mini.p:hover { filter: brightness(1.04); }
 .ov-mini:disabled { opacity: .45; cursor: not-allowed; }
-.ov-msg {
-  position: fixed; left: 50%; bottom: 62px; transform: translateX(-50%); z-index: 50;
-  background: rgba(18, 30, 48, .9); color: #fff; padding: 7px 14px; border-radius: 10px;
-  font-size: 12px; pointer-events: none; white-space: nowrap;
-  box-shadow: 0 12px 26px -14px rgba(0, 0, 0, .6);
+.ov-text-layer { position: fixed; z-index: 30; }
+.ov-text-busy {
+  position: absolute; left: 50%; top: 10px; transform: translateX(-50%);
+  padding: 5px 14px; border-radius: 999px; white-space: nowrap;
+  background: rgba(13, 21, 34, .85); color: #e8eef8; font-size: 12px;
+  pointer-events: none; z-index: 6;
 }
+.ov-barcode-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+.ov-barcode-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: #18273a; }
+/* 框选层反馈条：全局统一反馈样式，只抬高避开选区工具条 */
+.ov-feedback { bottom: 62px; z-index: 50; }
 </style>

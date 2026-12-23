@@ -78,6 +78,7 @@ function add() {
 button { background: #2c3240; color: #e7ebf5; border: 1px solid #343b4c; border-radius: 5px; padding: 4px 10px; font-size: 11px; }
 button:hover:not(:disabled) { border-color: #4a9eff; }
 button:disabled { opacity: .4; }
+button.del { color: #ff8a8a; }
 button.del:hover { border-color: #ff5b5b; color: #ff5b5b; }
 .note { margin: 8px; padding: 10px; background: #252a37; border: 1px solid #343b4c; border-radius: 8px; }
 .row { display: flex; align-items: center; gap: 8px; }

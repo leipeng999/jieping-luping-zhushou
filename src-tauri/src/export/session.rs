@@ -111,6 +111,125 @@ pub fn export_session(params: ExportParams) -> Result<ExportResult, String> {
     })
 }
 
+// ===== 截图打包发 AI：成品图 + 说明打到 exports 本地文件夹（不上传、无公网链接）=====
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiPackParams {
+    pub data_url: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub annotations: Vec<String>,
+    #[serde(default)]
+    pub notes: Vec<String>,
+    #[serde(default)]
+    pub ocr_text: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiPackResult {
+    pub dir: String,
+    pub image_path: String,
+    pub note_path: String,
+    pub prompt_text: String,
+}
+
+#[tauri::command(async)]
+pub fn pack_for_ai(params: AiPackParams) -> Result<AiPackResult, String> {
+    use base64::Engine;
+    let b64 = params
+        .data_url
+        .split_once(',')
+        .map(|(_, rest)| rest)
+        .unwrap_or(&params.data_url);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("base64 解码失败: {}", e))?;
+    if bytes.is_empty() {
+        return Err("截图数据为空，未打包".into());
+    }
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let base = crate::app_info::export_dir();
+    let mut dir = base.join(format!("ai_pack_{}", stamp));
+    let mut n = 1;
+    while dir.exists() {
+        dir = base.join(format!("ai_pack_{}_{}", stamp, n));
+        n += 1;
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("创建打包目录失败: {}", e))?;
+    let image_path = dir.join("screenshot.png");
+    fs::write(&image_path, &bytes).map_err(|e| format!("写入截图失败: {}", e))?;
+
+    let now_text = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut md = String::new();
+    md.push_str("# 截图打包（发 AI 用）\n\n");
+    md.push_str(&format!("- 打包时间：{}\n", now_text));
+    if params.width > 0 && params.height > 0 {
+        md.push_str(&format!("- 图片尺寸：{}×{} px\n", params.width, params.height));
+    }
+    md.push_str("- 图片文件：screenshot.png（标注后成品图，与本说明同目录）\n\n");
+    md.push_str("## 标注文字\n\n");
+    if params.annotations.is_empty() {
+        md.push_str("（无文字标注）\n\n");
+    } else {
+        for (i, t) in params.annotations.iter().enumerate() {
+            md.push_str(&format!("{}. {}\n", i + 1, t));
+        }
+        md.push('\n');
+    }
+    if !params.notes.is_empty() {
+        md.push_str("## 讲解清单\n\n");
+        for (i, t) in params.notes.iter().enumerate() {
+            md.push_str(&format!("{}. {}\n", i + 1, t));
+        }
+        md.push('\n');
+    }
+    if !params.ocr_text.trim().is_empty() {
+        md.push_str("## OCR 识别文字\n\n");
+        md.push_str(params.ocr_text.trim());
+        md.push_str("\n\n");
+    }
+    md.push_str("![截图](./screenshot.png)\n");
+    let note_path = dir.join("说明.md");
+    fs::write(&note_path, &md).map_err(|e| format!("写入说明失败: {}", e))?;
+
+    let dir_text = dir.to_string_lossy().to_string();
+    let image_text = image_path.to_string_lossy().to_string();
+    let note_text = note_path.to_string_lossy().to_string();
+    let mut prompt = String::new();
+    prompt.push_str("请看我打包的截图并帮我分析（下面是本机文件路径，不是公网链接；如需看图请让我把 screenshot.png 发给你）：\n");
+    prompt.push_str(&format!("- 打包目录（本地路径）：{}\n", dir_text));
+    prompt.push_str(&format!("- 截图文件（本地路径）：{}\n", image_text));
+    prompt.push_str(&format!("- 说明文件（本地路径）：{}\n", note_text));
+    prompt.push_str(&format!("- 打包时间：{}", now_text));
+    if params.width > 0 && params.height > 0 {
+        prompt.push_str(&format!("，尺寸 {}×{} px", params.width, params.height));
+    }
+    prompt.push('\n');
+    if !params.annotations.is_empty() {
+        prompt.push_str("标注文字：\n");
+        for (i, t) in params.annotations.iter().enumerate() {
+            prompt.push_str(&format!("{}. {}\n", i + 1, t));
+        }
+    }
+    if !params.ocr_text.trim().is_empty() {
+        prompt.push_str("OCR 识别文字：\n");
+        prompt.push_str(params.ocr_text.trim());
+        prompt.push('\n');
+    }
+    prompt.push_str("我的问题是：（在这里写你想问 AI 的问题）\n");
+
+    Ok(AiPackResult {
+        dir: dir_text,
+        image_path: image_text,
+        note_path: note_text,
+        prompt_text: prompt,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

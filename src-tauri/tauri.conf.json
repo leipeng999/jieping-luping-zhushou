@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "截屏标注工具",
-  "version": "0.6.0",
+  "productName": "截屏助手",
+  "version": "0.6.1",
   "identifier": "com.local.screenannotator",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -13,11 +13,12 @@
     "windows": [
       {
         "label": "main",
-        "title": "截屏标注工具",
-        "width": 1180,
-        "height": 620,
+        "title": "截屏助手",
+        "width": 1400,
+        "height": 780,
         "resizable": true,
         "center": true,
+        "skipTaskbar": false,
         "minWidth": 960,
         "minHeight": 600
       },
@@ -28,6 +29,7 @@
         "height": 800,
         "resizable": true,
         "visible": false,
+        "skipTaskbar": true,
         "center": true
       },
       {
@@ -39,6 +41,7 @@
         "visible": false,
         "decorations": false,
         "transparent": true,
+        "skipTaskbar": true,
         "alwaysOnTop": true
       }
     ],

@@ -223,7 +223,7 @@ defineExpose({ undo, redo, clearAll, exportPng, loadImage, anns });
       <input v-if="tool === 'text'" v-model="textInput" placeholder="输入文字" class="txt" />
       <button @click="undo">撤销</button>
       <button @click="redo">重做</button>
-      <button @click="clearAll">清空</button>
+      <button class="danger" @click="clearAll">清空</button>
       <span class="hint">撤销栈 {{ anns.length }}/{{ MAX_UNDO }}</span>
     </div>
     <canvas
@@ -247,6 +247,7 @@ defineExpose({ undo, redo, clearAll, exportPng, loadImage, anns });
 .sw { width: 18px; height: 18px; border-radius: 50%; border: 2px solid transparent; padding: 0; }
 .sw.on { border-color: #fff; }
 .toolbar label { color: #8b94a8; font-size: 12px; display: flex; align-items: center; gap: 5px; }
+.toolbar button.danger { color: #ff8a8a; font-weight: 600; }
 .hint { margin-left: auto; color: #606a80; font-size: 11px; }
 canvas { flex: 1; background: #fff; cursor: crosshair; min-height: 0; }
 </style>

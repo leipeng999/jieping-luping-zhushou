@@ -1,12 +1,12 @@
-# 截屏标注工具 v0.6.0（对象层画布 + 历史库工作区 + 设置中心 + 固定区域/多热键 + 延时截图 + OCR 双引擎 + GIF）
+# 截屏录屏助手 v0.6.1（对象层画布 + 历史库工作区 + 设置中心 + 固定区域/多热键 + 延时截图 + OCR 双引擎）
 
-Windows 优先的「截屏 + 批注 + 长截图 + GIF 录制 + 历史库 + 录屏讲解 + 转写」本地工具。
+Windows 优先的「截屏 + 批注 + 长截图 + 历史库 + 录屏讲解 + 转写」本地工具。
 默认全程离线（本地 OCR / 本地 whisper）；仅在用户选择「腾讯云 OCR / 腾讯云 TMT / 腾讯云 ASR」时，相关图片或文本才会发送到腾讯云接口，未开通或失败会自动回退本地/备用方案并在界面注明。许可证 MIT。
 
 > 本版按已确认决策实现前四项，**决策 5 暂缓**：
 > - 决策 1 = **A + C**：OCR 采用 Windows 系统 OCR（默认、离线）+ 腾讯云 `GeneralBasicOCR`（云端可选；不可用/失败自动回退本地并在结果 `note` 与界面注明）。
 > - 决策 2 = **A**：翻译优先腾讯云 TMT，失败/未开通回退 MyMemory。
-> - 决策 3 = **a**：`ffmpeg.exe` 随安装包捆绑（NSIS 安装包与便携版目录均已附带），GIF/录屏开箱即用。
+> - 决策 3 = **a**：`ffmpeg.exe` 随安装包捆绑（NSIS 安装包与便携版目录均已附带），录屏开箱即用。
 > - 决策 4 = **同意**：先做位图层 + 对象层画布重构及 B1 批次功能。
 > - 决策 5 = **暂缓**：窗口级截图语义/窗口选择器、置顶固定区域小工具窗等，待本版审核预览后再研究。
 
@@ -53,7 +53,7 @@ Windows 优先的「截屏 + 批注 + 长截图 + GIF 录制 + 历史库 + 录�
 
 ### 6. 固定区域预设与多全局热键
 - 设置 → 固定区域：预设列表（名称、显示器、x1/y1/x2/y2、实时尺寸、截取测试、删除），每个预设可绑定独立全局热键、清除热键并显示是否已注册；支持添加多个预设。
-- 触发入口：主窗「固定区域 ▾」下拉、设置「截取测试」、全局热键 `region:<id>`、托盘动态菜单中的固定区域子菜单、GIF 页区域录制。
+- 触发入口：主窗「固定区域 ▾」下拉、设置「截取测试」、全局热键 `region:<id>`、托盘动态菜单中的固定区域子菜单。
 - 全局热键动作：`overlay`（框选截屏，默认 `Alt+A`）、`delayShot`（延时截图）、`directOcr`（直接取字）及各 `region:<id>`；命令 `get_action_hotkeys` / `set_action_hotkey(action, hotkey)`（失败回滚并报错；`overlay` 不允许清空；新预设会先落库再绑定热键）；热键线程通过 `global-hotkey-action` 通知主窗执行对应动作。
 - 后端命令：`capture_region_preset(id)`；事件 `region-captured` 回传图像、预设名与尺寸。
 
@@ -63,26 +63,20 @@ Windows 优先的「截屏 + 批注 + 长截图 + GIF 录制 + 历史库 + 录�
 - **文字识别结果弹窗**：逐行校对修改、「重新识别」、「复制全部」、「送入画布（文字对象）」（可继续拖动/改样式）、「保存取字截图到历史」（`source=ocr`）。
 - 翻译（`translate_text`）：`settings.translate.engine` 默认 `tencent`（腾讯云 TMT 优先），失败回退 `mymemory` 并在 `note` 注明；`settings.translate.target` 配置默认目标语言。覆盖层「翻译」保留 v0.5.0 行为。
 
-### 8. 设置中心（七分组，配置统一落 `settings`）
+### 8. 设置中心（配置统一落 `settings`）
 - **常规**：数据目录与打开、开机自启、三个全局热键槽位（框选截屏 / 延时截图 / 直接取字）录制与状态。
 - **截屏**：延时秒数、取屏显示器（光标所在屏 / 主屏）、保存到历史库、白闪开关、马赛克默认开关与不透明度。
 - **标注与贴纸**：贴纸默认缩放、默认文字样式（字号/描边/阴影）。
 - **OCR 与翻译**：OCR 引擎、识别语言、翻译引擎、目标语言。
 - **转写**：引擎（本地 whisper / 腾讯云 ASR）、whisper 路径、腾讯云密钥等（沿用原有能力）。
 - **固定区域**：预设管理、坐标/显示器、热键设置/清除、截取测试。
-- **GIF**：ffmpeg 环境检测与默认录制参数。
-- `get_settings / set_settings(patch)` 深合并并校验（延时 0–60、不透明度 0–0.9、GIF 1–15s / 5–20fps / 宽度 0 或 160–3840、引擎枚举、预设名非空、坐标 x2>x1 / y2>y1 且非负、预设 id 唯一、热键不可重复、`overlay` 不可清空）；保存后重建托盘菜单与全局热键。
+- `get_settings / set_settings(patch)` 深合并并校验（延时 0–60、不透明度 0–0.9、引擎枚举、预设名非空、坐标 x2>x1 / y2>y1 且非负、预设 id 唯一、热键不可重复、`overlay` 不可清空）；保存后重建托盘菜单与全局热键。
 
 ### 9. 长截图底部工具条
 - 拼图完成后底部固定毛玻璃条：`送入画布继续标注`、`带工具进画布`：画笔 / 矩形 / 文字 / 箭头（进入画布后自动选中该工具）、`保存长图`、`复制长图`、`关闭`（可收起；重新拼接后再次出现）。
 - 长图进画布同时入库（`source=long`，记录屏数与方向）。
 
-### 10. GIF 截图
-- 侧栏第 5 项「GIF 截图」：时长 1–15 秒、帧率 5–20 fps、输出宽度（原始 / 720 / 540 / 480）、范围（全屏 / 主屏固定区域预设）；显示 ffmpeg 环境；结果预览、尺寸/体积/fps/时长、打开所在文件夹、保存到历史库并加入批次（`source=gif`）。
-- 后端 `check_gif_env`、`start_gif_recording({params})`：隐藏主窗/托盘后用 ffmpeg `gdigrab` 录 mp4，再两遍 `palettegen/paletteuse` 编码循环 GIF 并清理临时文件。
-- `ffmpeg.exe` 来源：安装包由 `bundle.resources` 内嵌到程序目录；便携版目录附带同目录 `ffmpeg.exe`；开发环境回退 `node_modules/ffmpeg-static/ffmpeg.exe`。
-
-### 11. 保留的原有能力
+### 10. 保留的原有能力
 - **覆盖层框选 + 快捷工具条**：全局热键（默认 `Alt+A`）或「框选截屏」→ 冻结画面 → 选区下方（贴底自动翻到上方）快捷工具条：矩形/椭圆/箭头/直线/画笔/文字/马赛克/颜色、长截图、裁剪重选、文字识别、翻译、历史库、撤销重做、保存、关闭、完成；两条路径：小工具快改或「完成 / Enter」进主画布继续编辑。
 - **长截图**：自动滚动采集（竖/横、最多 12 屏、去重、连 3 次无变化提前结束）与拼接、拼缝 1px 微调、缺口/疑似漏滚高亮、缩放/平移/裁剪。
 - **录屏与转写**：ffmpeg `gdigrab` 录全屏 mp4 + WASAPI 系统声 + 麦克风分轨，停止后自动 `amix` 合成带声 mp4；录制中打标记（缩略图 + 时间戳）；按标记分段转写（本地 whisper.cpp 需自备模型，或腾讯云一句话识别 55 秒切段 + TC3 签名）；任意音视频抽音频转文字；导出《录屏说明》（截图 + Markdown）。
@@ -93,7 +87,7 @@ Windows 优先的「截屏 + 批注 + 长截图 + GIF 录制 + 历史库 + 录�
 - **安装版（推荐）**：双击 `output/截屏标注工具_0.6.0_x64-setup.exe`（NSIS 向导安装，自带卸载；卸载不删除个人截图/历史数据目录；已内置 `ffmpeg.exe`）。
 - **免安装便携版**：把 `output/屏幕标注-v0.6.0-便携版/` 整个目录拷走（`screen-annotator-v0.6.0.exe` + `WebView2Loader.dll` + `ffmpeg.exe` + README/CHANGELOG/LICENSE），或解压 `output/截屏标注工具-v0.6.0-便携版.zip`。
 - 校验和：`output/SHA256SUMS.txt`（v0.6.0 三个产物，两空格格式，可用 `sha256sum -c` 或 `Get-FileHash` 核对）。
-- 数据目录：`图片\截屏标注工具\`（`captures` 截图/长图/GIF、`history` SQLite 历史与缩略图、`exports` 导出、`recordings` 录屏会话、`batch` 批次副本、`stickers` 自定义贴纸、`config.json` 配置与云端密钥）。
+- 数据目录：`图片\截屏标注工具\`（`captures` 截图/长图、`history` SQLite 历史与缩略图、`exports` 导出、`recordings` 录屏会话、`batch` 批次副本、`stickers` 自定义贴纸、`config.json` 配置与云端密钥）。
 - 依赖系统 WebView2 运行时（Win11 自带）。若窗口比例异常，请用 100% 或 125% 缩放并重启程序。
 
 ## 技术栈与构建
@@ -114,7 +108,6 @@ Windows 优先的「截屏 + 批注 + 长截图 + GIF 录制 + 历史库 + 录�
 - 历史库/批次：`list_assets` `save_asset` `set_asset_pinned` `delete_asset` `delete_assets` `clear_assets` `clean_orphans` `save_asset_as` `import_asset` `list_batch` `add_batch_item` `remove_batch_item` `clear_batch` `drag_out_batch`
 - 设置/热键/平台：`get_settings` `set_settings` `get_hotkey_status` `get_hotkey_info` `set_hotkey` `get_action_hotkeys` `set_action_hotkey` `capture_region_preset` `refresh_hotkeys_and_tray` `show_tray` `hide_tray` `show_main_window` `get_app_paths` `open_folder` `get_autostart` `set_autostart`
 - 贴纸/对话框/辅助窗：`list_custom_stickers` `import_sticker` `delete_sticker` `pick_image_files` `pick_save_path` `open_countdown` `cancel_countdown` `trigger_flash` `close_flash`
-- GIF：`check_gif_env` `start_gif_recording`
 - 录音/转写：`check_whisper` `save_audio_wav` `save_audio_wav_in` `transcribe_audio` `transcribe_media` `get_asr_config` `set_asr_config` `check_recording_env` `start_recording` `stop_recording` `start_audio_recording` `stop_audio_recording` `audio_input_level` `recording_status` `set_mic_offset`
 - 标记/说明：`add_mark` `list_marks` `update_mark_text` `merge_mark` `delete_mark` `transcribe_session` `export_recording_notes` `export_session`
 
@@ -122,11 +115,11 @@ Windows 优先的「截屏 + 批注 + 长截图 + GIF 录制 + 历史库 + 录�
 
 | 模块 | 覆盖 |
 |---|---|
-| settings | 默认值/深合并；延时 0–60、不透明度 0–0.9、显示器枚举、GIF 1–15s / 5–20fps / 宽度、引擎枚举；固定区域名称/坐标/id 唯一/热键不重复/`overlay` 不可清空 |
+| settings | 默认值/深合并；延时 0–60、不透明度 0–0.9、显示器枚举、引擎枚举；固定区域名称/坐标/id 唯一/热键不重复/`overlay` 不可清空 |
 | platform / hotkey | 热键解析与组合；多动作热键注册/回滚/清除；固定区域触发；权限回归（前端用到的窗口/事件权限均被授权） |
 | ocr | 引擎解析（win/cloud/auto 及旧别名）；云端失败自动回退 Windows OCR 并写 note；空格清理；真实系统 OCR 识别样例（中英两行 + 数字） |
 | translate / tc3 | 语言码映射、切块、URL 编码、HTML 实体解码、引擎回退；TC3 签名格式与确定性；联网实测（ignored） |
-| gif / recording | GIF 参数规范化与非法值拒绝；ffmpeg 录制/两遍调色板编码参数；录音合轨参数与 WAV 往返（依赖 ffmpeg 的项按环境跳过） |
+| recording | ffmpeg 录制参数；录音合轨参数与 WAV 往返（依赖 ffmpeg 的项按环境跳过） |
 | store::db / batch | SQLite CRUD 与真实缩略图；`pinned/source/meta` 排序；批量删/另存/导入来源；旧 `index.json` 迁移一次；清空删文件与孤儿清理；批次保序与独立副本 |
 | stickers / dialogs | 自定义贴纸导入/列出/删除；原生对话框参数/路径扩展名处理 |
 | capture::screen / longshot | 真实截屏返回 PNG data URL；保存 PNG；长图竖向/横向各 20 组拼缝 ≤2px、1px 微调、缺口检测/补齐、3 屏链、`stitch_files` 真读写 |
@@ -143,7 +136,6 @@ MIT（见 `LICENSE`）；不复制 GPL 代码；默认全部处理在本机完�
 
 - 真实 WebView2 窗口中的框选拖拽、对象手柄缩放、中文输入法、下拉菜单点击、倒计时/白闪窗显隐与多屏坐标换算（自动化回归基于模拟 Tauri 环境，不能完全替代真机）。
 - 腾讯云 OCR 账号当前实测返回 `FailedOperation.UnOpenError`（未开通），默认走 / 自动回退本机 Windows OCR；开通后可在设置切 `cloud` 或 `auto`。TMT 未开通则回退 MyMemory（文本会发送到第三方，界面有注明）。
-- GIF 实际录制依赖内置 `ffmpeg.exe` 与桌面会话；自动化回归用模拟结果验证了页面、参数与入库，真实编码请在真机点一次。
 - 多全局热键被其它程序占用时的失败回滚、托盘动态菜单、原生文件对话框、历史库大数量懒加载性能需在真机确认。
 - 兼容性：`regionPresets` 坐标为主屏逻辑像素；高 DPI 多显示器混合缩放未充分实测。
 - 决策 5（窗口级截图语义/窗口选择器、置顶固定区域小工具窗）本版未包含。

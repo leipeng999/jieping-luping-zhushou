@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub enum Direction {
     Vertical,
     Horizontal,
+    /// 中途换向的二维拼接（向下接完再向左等），成品是 L 形摆放
+    Mixed,
 }
 
 impl Direction {
@@ -19,7 +21,8 @@ impl Direction {
         match s.unwrap_or("vertical").trim().to_ascii_lowercase().as_str() {
             "vertical" | "v" | "" => Ok(Direction::Vertical),
             "horizontal" | "h" => Ok(Direction::Horizontal),
-            other => Err(format!("不支持的拼接方向: {}（仅支持 vertical / horizontal）", other)),
+            "mixed" => Ok(Direction::Mixed),
+            other => Err(format!("不支持的拼接方向: {}（仅支持 vertical / horizontal / mixed）", other)),
         }
     }
 }
@@ -39,6 +42,13 @@ pub struct SeamInfo {
     pub auto_overlap: u32,
     /// 自动匹配不可靠（重叠 < 8px 或 0），提示用户手动 1px 微调
     pub suspect: bool,
+    /// 该拼缝的轴向："vertical"（上下接）/ "horizontal"（左右接），中途换向时逐缝不同
+    pub axis: String,
+    /// 拼缝重叠带在成品图中的矩形（供 UI 精确高亮，L 形拼接时不横贯全图）
+    pub seam_x: u32,
+    pub seam_y: u32,
+    pub seam_w: u32,
+    pub seam_h: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -145,7 +155,7 @@ pub fn find_overlap_horizontal(a: &RgbaImage, b: &RgbaImage, threshold: f64, max
 
 pub fn find_overlap_dir(a: &RgbaImage, b: &RgbaImage, dir: Direction, threshold: f64, max_overlap: u32) -> usize {
     match dir {
-        Direction::Vertical => find_overlap(a, b, threshold, max_overlap),
+        Direction::Vertical | Direction::Mixed => find_overlap(a, b, threshold, max_overlap),
         Direction::Horizontal => find_overlap_horizontal(a, b, threshold, max_overlap),
     }
 }
@@ -168,7 +178,7 @@ pub fn stitch_with_adjust(
 
     for (i, next) in images[1..].iter().enumerate() {
         let (prev_main, next_main) = match dir {
-            Direction::Vertical => (result.height(), next.height()),
+            Direction::Vertical | Direction::Mixed => (result.height(), next.height()),
             Direction::Horizontal => (result.width(), next.width()),
         };
         let auto_ov = find_overlap_dir(&result, next, dir, threshold, prev_main.min(next_main)) as u32;
@@ -176,14 +186,14 @@ pub fn stitch_with_adjust(
         let max_ov = prev_main.min(next_main).saturating_sub(1) as i64;
         let ov = (auto_ov as i64 + delta).clamp(0, max_ov.max(0)) as u32;
 
-        let (combined, seam_pos) = match dir {
+        let (combined, seam_pos, seam_rect) = match dir {
             Direction::Vertical => {
                 let new_h = prev_main + next_main - ov;
                 let w = result.width().max(next.width());
                 let mut combined = RgbaImage::new(w, new_h);
                 overlay(&mut combined, &result, 0, 0);
                 overlay(&mut combined, next, 0, (prev_main - ov) as i64);
-                (combined, prev_main - ov)
+                (combined, prev_main - ov, (0, prev_main - ov, w, ov))
             }
             Direction::Horizontal => {
                 let new_w = prev_main + next_main - ov;
@@ -191,7 +201,16 @@ pub fn stitch_with_adjust(
                 let mut combined = RgbaImage::new(new_w, h);
                 overlay(&mut combined, &result, 0, 0);
                 overlay(&mut combined, next, (prev_main - ov) as i64, 0);
-                (combined, prev_main - ov)
+                (combined, prev_main - ov, (prev_main - ov, 0, ov, h))
+            }
+            // Mixed 只走 stitch_2d，不进单方向拼接；这里按竖向兜底防 panic
+            Direction::Mixed => {
+                let new_h = prev_main + next_main - ov;
+                let w = result.width().max(next.width());
+                let mut combined = RgbaImage::new(w, new_h);
+                overlay(&mut combined, &result, 0, 0);
+                overlay(&mut combined, next, 0, (prev_main - ov) as i64);
+                (combined, prev_main - ov, (0, prev_main - ov, w, ov))
             }
         };
         seams.push(SeamInfo {
@@ -200,10 +219,148 @@ pub fn stitch_with_adjust(
             overlap: ov,
             auto_overlap: auto_ov,
             suspect: auto_ov < MIN_TRUSTED_OVERLAP,
+            axis: if dir == Direction::Horizontal { "horizontal".into() } else { "vertical".into() },
+            seam_x: seam_rect.0,
+            seam_y: seam_rect.1,
+            seam_w: seam_rect.2,
+            seam_h: seam_rect.3,
         });
         result = combined;
     }
     Ok((result, seams))
+}
+
+/// 单步滚动方向（采集时每两帧之间实际滚的方向，中途换向逐段记录）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollDir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl ScrollDir {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "up" => Ok(ScrollDir::Up),
+            "down" => Ok(ScrollDir::Down),
+            "left" => Ok(ScrollDir::Left),
+            "right" => Ok(ScrollDir::Right),
+            other => Err(format!("不支持的滚动方向: {}（仅支持 up / down / left / right）", other)),
+        }
+    }
+    pub fn is_vertical(&self) -> bool {
+        matches!(self, ScrollDir::Up | ScrollDir::Down)
+    }
+}
+
+/// 二维拼接（中途换向）：dirs[i] 是第 i 帧到第 i+1 帧的滚动方向。
+/// 每帧按「帧尺寸 - 自动检测重叠」算出相对上一帧的偏移（下:+y 上:-y 右:+x 左:-x），
+/// 全部帧摆到同一画布（L 形等），未覆盖的空白区填白底（不做邻色涂抹）。
+/// 暂停时手动滚动的位移只要与上一帧仍有重叠，也会被重叠检测吸收进偏移。
+pub fn stitch_2d(
+    images: &[RgbaImage],
+    dirs: &[ScrollDir],
+    adjusts: &[i32],
+    threshold: f64,
+) -> Result<(RgbaImage, Vec<SeamInfo>), String> {
+    if images.len() < 2 {
+        return Err("至少需要 2 张截图才能拼接".into());
+    }
+    if dirs.len() != images.len() - 1 {
+        return Err(format!(
+            "方向段数 {} 与帧数 {} 对不上（应为帧数-1）",
+            dirs.len(),
+            images.len()
+        ));
+    }
+    // 每帧左上角在内容坐标系中的位置（第一帧为原点）
+    let mut positions: Vec<(i64, i64)> = vec![(0, 0)];
+    // 拼缝中间信息：(轴向, 重叠带原点x, 原点y, 带宽, 带高, ov, auto_ov)
+    let mut seam_tmp: Vec<(bool, i64, i64, u32, u32, u32, u32)> = Vec::with_capacity(dirs.len());
+    for (i, dir) in dirs.iter().enumerate() {
+        let prev = &images[i];
+        let next = &images[i + 1];
+        let (auto_ov, main) = match dir {
+            ScrollDir::Down => (
+                find_overlap(prev, next, threshold, prev.height().min(next.height())) as u32,
+                prev.height(),
+            ),
+            ScrollDir::Up => (
+                find_overlap(next, prev, threshold, prev.height().min(next.height())) as u32,
+                prev.height(),
+            ),
+            ScrollDir::Right => (
+                find_overlap_horizontal(prev, next, threshold, prev.width().min(next.width())) as u32,
+                prev.width(),
+            ),
+            ScrollDir::Left => (
+                find_overlap_horizontal(next, prev, threshold, prev.width().min(next.width())) as u32,
+                prev.width(),
+            ),
+        };
+        let delta = adjusts.get(i).copied().unwrap_or(0) as i64;
+        let max_ov = main.saturating_sub(1) as i64;
+        let ov = (auto_ov as i64 + delta).clamp(0, max_ov.max(0)) as u32;
+        let step = (main as i64 - ov as i64).max(1);
+        let (dx, dy) = match dir {
+            ScrollDir::Down => (0, step),
+            ScrollDir::Up => (0, -step),
+            ScrollDir::Right => (step, 0),
+            ScrollDir::Left => (-step, 0),
+        };
+        let (px, py) = positions[i];
+        let (nx, ny) = (px + dx, py + dy);
+        positions.push((nx, ny));
+        let rect = match dir {
+            ScrollDir::Down => (nx, ny, next.width(), ov),
+            ScrollDir::Up => (nx, py, next.width(), ov),
+            ScrollDir::Right => (nx, ny, ov, next.height()),
+            ScrollDir::Left => (px, ny, ov, next.height()),
+        };
+        seam_tmp.push((dir.is_vertical(), rect.0, rect.1, rect.2, rect.3, ov, auto_ov));
+    }
+    let min_x = positions.iter().map(|p| p.0).min().unwrap_or(0);
+    let min_y = positions.iter().map(|p| p.1).min().unwrap_or(0);
+    let max_x = positions
+        .iter()
+        .zip(images.iter())
+        .map(|(p, im)| p.0 + im.width() as i64)
+        .max()
+        .unwrap_or(0);
+    let max_y = positions
+        .iter()
+        .zip(images.iter())
+        .map(|(p, im)| p.1 + im.height() as i64)
+        .max()
+        .unwrap_or(0);
+    let w = (max_x - min_x).max(1);
+    let h = (max_y - min_y).max(1);
+    if w > 30_000 || h > 30_000 || w.saturating_mul(h) > 400_000_000 {
+        return Err(format!("拼接画布过大（{}×{}），请减少帧数后重试", w, h));
+    }
+    // 白底：L 形空白区保持白色，不涂抹边缘颜色
+    let mut canvas = RgbaImage::from_pixel(w as u32, h as u32, Rgba([255, 255, 255, 255]));
+    for (im, (x, y)) in images.iter().zip(positions.iter()) {
+        overlay(&mut canvas, im, x - min_x, y - min_y);
+    }
+    let seams = seam_tmp
+        .into_iter()
+        .enumerate()
+        .map(|(i, (vertical, rx, ry, rw, rh, ov, auto_ov))| SeamInfo {
+            index: i,
+            pos: if vertical { (ry - min_y).max(0) as u32 } else { (rx - min_x).max(0) as u32 },
+            overlap: ov,
+            auto_overlap: auto_ov,
+            suspect: auto_ov < MIN_TRUSTED_OVERLAP,
+            axis: if vertical { "vertical".into() } else { "horizontal".into() },
+            seam_x: (rx - min_x).max(0) as u32,
+            seam_y: (ry - min_y).max(0) as u32,
+            seam_w: rw,
+            seam_h: rh,
+        })
+        .collect();
+    Ok((canvas, seams))
 }
 
 /// 竖向拼接并返回每处重叠高度。每张相邻图之间自动检测重叠区并对齐。
@@ -291,7 +448,7 @@ pub fn detect_transparent_gaps(img: &RgbaImage) -> Vec<GapRegion> {
 pub fn seam_gap_band(img_w: u32, img_h: u32, dir: Direction, seam_pos: u32) -> GapRegion {
     let band: u32 = 24;
     match dir {
-        Direction::Vertical => {
+        Direction::Vertical | Direction::Mixed => {
             let y = seam_pos.saturating_sub(band / 2).min(img_h.saturating_sub(1));
             let hh = band.min(img_h.saturating_sub(y));
             GapRegion { x: 0, y, w: img_w, h: hh, kind: "seam".into() }
@@ -376,6 +533,8 @@ fn load_images_cached(paths: &[String]) -> Result<Arc<Vec<RgbaImage>>, String> {
 /// - `direction`: "vertical"（默认，向下滚动）/ "horizontal"（向右滚动）
 /// - `adjusts`: 可选，逐拼缝手动微调增量（第 i 项作用于第 i 处拼缝的重叠像素，单位 1px，正=加大重叠）
 /// - `save`: 可选，默认 true 落盘；手动 1px 微调预览时传 false，避免每次按键都产生中间文件
+/// - `directions`: 可选，逐段滚动方向（up/down/left/right，长度=帧数-1）；传了就走二维拼接
+///   （支持中途换向，如向下接完暂停再向左，成品 L 形、空白白底），不传走原单方向拼接
 /// 返回 seams（每处拼缝自动/实际重叠与坐标）与 gaps（透明缺口 + 疑似漏滚拼缝带），供 UI 高亮与手动补。
 #[tauri::command]
 pub fn stitch_files(
@@ -383,28 +542,65 @@ pub fn stitch_files(
     direction: Option<String>,
     adjusts: Option<Vec<i32>>,
     save: Option<bool>,
+    directions: Option<Vec<String>>,
 ) -> Result<StitchResult, String> {
     if paths.len() < 2 {
         return Err("至少需要 2 张截图才能拼接（请连续抓取多屏）".into());
     }
-    let dir = Direction::parse(direction.as_deref())?;
     let adj = adjusts.unwrap_or_default();
     let imgs = load_images_cached(&paths)?;
-    let (raw, seams) = stitch_with_adjust(&imgs, 0.92, dir, &adj)?;
+    // 有逐段方向 → 二维拼接（中途换向）；否则原单方向管线不变
+    let scroll_dirs: Vec<ScrollDir> = match &directions {
+        Some(list) if !list.is_empty() => list
+            .iter()
+            .map(|s| ScrollDir::parse(s))
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => Vec::new(),
+    };
+    let is_2d = !scroll_dirs.is_empty();
+    let (raw, seams, dir) = if is_2d {
+        let (img, seams) = stitch_2d(&imgs, &scroll_dirs, &adj, 0.92)?;
+        let all_v = scroll_dirs.iter().all(|d| d.is_vertical());
+        let all_h = scroll_dirs.iter().all(|d| !d.is_vertical());
+        let dir = if all_v {
+            Direction::Vertical
+        } else if all_h {
+            Direction::Horizontal
+        } else {
+            Direction::Mixed
+        };
+        (img, seams, dir)
+    } else {
+        let dir = Direction::parse(direction.as_deref())?;
+        let (img, seams) = stitch_with_adjust(&imgs, 0.92, dir, &adj)?;
+        (img, seams, dir)
+    };
 
     // 1) 透明未覆盖区（在补底前扫描）
     let mut gaps = detect_transparent_gaps(&raw);
     // 2) 自动匹配不可靠的拼缝：输出高亮带，提示用户用方向键手动 1px 微调
     for s in &seams {
         if s.suspect {
-            let band = seam_gap_band(raw.width(), raw.height(), dir, s.pos);
+            let band = if is_2d {
+                // 二维：高亮带只盖该拼缝的重叠矩形（至少 8px 厚便于看见）
+                let (bw, bh) = if s.axis == "horizontal" {
+                    (s.seam_w.max(8), s.seam_h)
+                } else {
+                    (s.seam_w, s.seam_h.max(8))
+                };
+                GapRegion { x: s.seam_x, y: s.seam_y, w: bw, h: bh, kind: "seam".into() }
+            } else {
+                seam_gap_band(raw.width(), raw.height(), dir, s.pos)
+            };
             if band.w > 0 && band.h > 0 { gaps.push(band); }
         }
     }
 
-    // 3) 全向缺口补齐后保存成品
+    // 3) 全向缺口补齐后保存成品（二维拼接已白底填充，跳过邻色涂抹）
     let mut out = raw;
-    fill_gaps(&mut out, 64);
+    if !is_2d {
+        fill_gaps(&mut out, 64);
+    }
 
     let mut saved_path = String::new();
     if save.unwrap_or(true) {
@@ -472,7 +668,7 @@ mod tests {
     #[test]
     fn test_no_images() {
         assert!(stitch_vertical(&[], 0.9).is_err());
-        let r = stitch_files(vec![], None, None, None);
+        let r = stitch_files(vec![], None, None, None, None);
         assert!(r.is_err());
     }
 
@@ -738,6 +934,33 @@ mod tests {
         assert_eq!(fixed2.height(), 185);
     }
 
+    /// 中途换向二维拼接：向下接 2 步、再向左接 2 步，成品 L 形、空白白底
+    #[test]
+    fn test_stitch_2d_down_then_left() {
+        let big = tex(300, 300, 7);
+        // 帧 120×100：起点 (120,0)，向下步 60 两次到 (120,120)，向左步 50 两次到 (20,120)
+        let frames: Vec<RgbaImage> = [(120u32, 0u32), (120, 60), (120, 120), (70, 120), (20, 120)]
+            .iter()
+            .map(|&(x, y)| crop_imm(&big, x, y, 120, 100).to_image())
+            .collect();
+        let dirs = vec![ScrollDir::Down, ScrollDir::Down, ScrollDir::Left, ScrollDir::Left];
+        let (img, seams) = stitch_2d(&frames, &dirs, &[], 0.92).unwrap();
+        // 覆盖 x 20..240、y 0..220 → 画布 220×220
+        assert_eq!((img.width(), img.height()), (220, 220), "L 形画布应 220×220，实际 {}×{}", img.width(), img.height());
+        assert_eq!(seams.len(), 4);
+        assert_eq!(seams[0].overlap, 40, "向下步 60、帧高 100，重叠应 40");
+        assert_eq!(seams[2].overlap, 70, "向左步 50、帧宽 120，重叠应 70");
+        assert_eq!(seams[0].axis, "vertical");
+        assert_eq!(seams[2].axis, "horizontal");
+        // 左下角像素 = 内容 (20,120)；右下角 = 内容 (239,219)
+        assert_eq!(img.get_pixel(0, 120), big.get_pixel(20, 120));
+        assert_eq!(img.get_pixel(219, 219), big.get_pixel(239, 219));
+        // L 形左上空白区白底
+        assert_eq!(*img.get_pixel(0, 0), Rgba([255, 255, 255, 255]));
+        // 方向段数对不上应报错
+        assert!(stitch_2d(&frames, &dirs[..2], &[], 0.92).is_err());
+    }
+
     /// stitch_files 真实读盘、横向/竖向拼接、缺口高亮输出并落盘 PNG
     #[test]
     fn test_stitch_files_writes_png() {
@@ -751,7 +974,7 @@ mod tests {
         crop_imm(&big, 0, 0, 100, 120).to_image().save(&p1).unwrap();
         crop_imm(&big, 0, 80, 100, 120).to_image().save(&p2).unwrap();
         let paths = vec![p1.to_string_lossy().to_string(), p2.to_string_lossy().to_string()];
-        let r = stitch_files(paths.clone(), None, None, None).unwrap();
+        let r = stitch_files(paths.clone(), None, None, None, None).unwrap();
         assert_eq!(r.height, 200, "s1 覆盖 0..120，s2 覆盖 80..200，重叠 40，总高应为 200，实际 {}", r.height);
         assert_eq!(r.screens, 2);
         assert_eq!(r.overlaps, vec![40]);
@@ -769,18 +992,18 @@ mod tests {
         let _ = fs::remove_file(p);
 
         // 手动微调 -2px → 高 202
-        let r2 = stitch_files(paths.clone(), None, Some(vec![-2]), None).unwrap();
+        let r2 = stitch_files(paths.clone(), None, Some(vec![-2]), None, None).unwrap();
         assert_eq!(r2.height, 202);
         assert_eq!(r2.seams[0].overlap, 38);
         let _ = fs::remove_file(&r2.saved_path);
 
         // 缓存命中：同一 paths 第二次调用结果稳定
-        let r2b = stitch_files(paths.clone(), Some("vertical".into()), Some(vec![-2]), None).unwrap();
+        let r2b = stitch_files(paths.clone(), Some("vertical".into()), Some(vec![-2]), None, None).unwrap();
         assert_eq!(r2b.height, 202);
         let _ = fs::remove_file(&r2b.saved_path);
 
         // save=false 微调预览：返回 dataUrl 但不写盘（savedPath 为空）
-        let r3 = stitch_files(paths.clone(), None, Some(vec![3]), Some(false)).unwrap();
+        let r3 = stitch_files(paths.clone(), None, Some(vec![3]), Some(false), None).unwrap();
         assert_eq!(r3.height, 197);
         assert!(r3.saved_path.is_empty(), "save=false 不应落盘: {}", r3.saved_path);
         assert!(r3.data_url.starts_with("data:image/png;base64,"));
@@ -796,6 +1019,7 @@ mod tests {
             Some("horizontal".into()),
             None,
             None,
+            None,
         ).unwrap();
         assert_eq!(rh.direction, Direction::Horizontal);
         assert_eq!(rh.width, 240, "横向 150+130-40=240，实际 {}", rh.width);
@@ -804,6 +1028,6 @@ mod tests {
         let _ = fs::remove_file(&rh.saved_path);
 
         // 无效方向应报错
-        assert!(stitch_files(vec!["a.png".into(), "b.png".into()], Some("diagonal".into()), None, None).is_err());
+        assert!(stitch_files(vec!["a.png".into(), "b.png".into()], Some("diagonal".into()), None, None, None).is_err());
     }
 }

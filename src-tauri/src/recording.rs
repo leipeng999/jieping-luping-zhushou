@@ -1,13 +1,15 @@
 // 录屏/录音采集：
-// - 录屏：ffmpeg(gdigrab) 录屏幕视频；系统声音（WASAPI 回环）与麦克风（WASAPI 采集）都由后端采集，各自落 WAV
+// - 录屏：ffmpeg 桌面复制(ddagrab，失败回退 gdigrab) 录屏幕视频；系统声音（WASAPI 回环）与麦克风（WASAPI 采集）都由后端采集，各自落 WAV
 // - 录音转写：纯音频，按开关采集系统声音 / 麦克风，停止时在本地混成 16k 单声道 WAV 供转写
 // - 停止记录时两路音频都已收尾，再合成带声 mp4（视频流直接复制）
 // 全程本机；不复制任何 GPL 代码（ffmpeg 为独立子进程）
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -40,6 +42,8 @@ pub struct RecordingStop {
     pub id: String,
     pub dir: String,
     pub video_path: String,
+    /// 停止后立即落到导出目录的那份成品路径（用户在目录里直接能看到）；失败为 None
+    pub saved_path: Option<String>,
     pub system_audio_path: Option<String>,
     pub mic_path: Option<String>,
     pub duration_sec: f64,
@@ -79,6 +83,59 @@ pub struct AudioLevel {
     pub system: f32,
 }
 
+/// 区域录屏范围：逻辑像素，相对所选显示器左上角（与固定区域预设坐标口径一致）
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordRegion {
+    pub monitor: usize,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 换算后的物理裁剪区（ffmpeg crop / gdigrab offset 用）
+#[derive(Clone, Copy)]
+struct PhysRegion {
+    monitor: usize,
+    origin_x: i32,
+    origin_y: i32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+fn phys_region(r: &RecordRegion) -> Result<PhysRegion, String> {
+    if r.width < 16 || r.height < 16 {
+        return Err("区域录屏范围太小（宽高至少 16 像素），请重新画大一点".into());
+    }
+    let monitors = xcap::Monitor::all().map_err(|e| format!("枚举显示器失败: {}", e))?;
+    let m = monitors
+        .get(r.monitor)
+        .ok_or_else(|| format!("区域录屏的显示器 {} 不存在", r.monitor + 1))?;
+    let sf = m.scale_factor().unwrap_or(1.0) as f64;
+    let mw = m.width().unwrap_or(0);
+    let mh = m.height().unwrap_or(0);
+    // 逻辑→物理，钳制在显示器内；x/y 与宽高取偶数（yuv420p 要求宽高为偶数）
+    let x = ((r.x.max(0) as f64 * sf).round() as u32).min(mw.saturating_sub(2)) & !1;
+    let y = ((r.y.max(0) as f64 * sf).round() as u32).min(mh.saturating_sub(2)) & !1;
+    let width = (((r.width as f64 * sf).round() as u32).min(mw - x)) & !1;
+    let height = (((r.height as f64 * sf).round() as u32).min(mh - y)) & !1;
+    if width < 2 || height < 2 {
+        return Err("区域录屏范围超出显示器，请重新画区域".into());
+    }
+    Ok(PhysRegion {
+        monitor: r.monitor,
+        origin_x: m.x().unwrap_or(0),
+        origin_y: m.y().unwrap_or(0),
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
 pub struct ActiveRecording {
     id: String,
     dir: PathBuf,
@@ -89,9 +146,84 @@ pub struct ActiveRecording {
     captures: Vec<ActiveCapture>,
     started: Instant,
     started_at_ms: i64,
+    /// 暂停（第7项）：ffmpeg 进程被挂起、音频线程丢弃暂停期间数据
+    paused: bool,
+    pause_started: Option<Instant>,
+    paused_total: Duration,
+    pause_flag: Arc<AtomicBool>,
+}
+
+/// 录屏悬浮条状态（暂停/继续/计时显示 + 事件 payload）
+#[derive(Debug, Serialize, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingBarStatus {
+    pub recording: bool,
+    pub paused: bool,
+    /// 已录时长（秒，不含暂停时间）
+    pub elapsed_sec: f64,
+    pub stopping: bool,
+    /// 系统声音开关当前是否真的在录（采集已启动且未静音）
+    pub system_on: bool,
+    /// 麦克风开关当前是否真的在录
+    pub mic_on: bool,
+    /// 本次录屏有没有系统声采集可热切换（开始时关了/启动失败则为 false，
+    /// 悬浮条点开只能记为下次生效，不能假装本次已录上）
+    pub system_available: bool,
+    pub mic_available: bool,
+    /// 正在标记段（Alt+M 已标开头未标结尾）：悬浮条红点闪烁+计时
+    pub marking: bool,
+    pub mark_index: usize,
+    pub mark_elapsed_sec: f64,
+}
+
+impl ActiveRecording {
+    fn elapsed(&self) -> Duration {
+        let cur_pause = self
+            .pause_started
+            .map(|t| t.elapsed())
+            .unwrap_or(Duration::ZERO);
+        self.started
+            .elapsed()
+            .saturating_sub(self.paused_total)
+            .saturating_sub(cur_pause)
+    }
+    fn bar_status(&self) -> RecordingBarStatus {
+        let elapsed_sec = self.elapsed().as_secs_f64();
+        let (marking, mark_index, mark_elapsed_sec) =
+            match crate::session_notes::open_segment(&self.dir) {
+                Some((idx, start)) => (true, idx, (elapsed_sec - start).max(0.0)),
+                None => (false, 0, 0.0),
+            };
+        let track = |kind: CaptureKind| {
+            self.captures
+                .iter()
+                .find(|c| c.kind == kind)
+                .map(|c| !c.muted.load(Ordering::SeqCst))
+        };
+        let system = track(CaptureKind::SystemLoopback);
+        let mic = track(CaptureKind::Mic);
+        RecordingBarStatus {
+            recording: true,
+            paused: self.paused,
+            elapsed_sec,
+            stopping: false,
+            system_on: system.unwrap_or(false),
+            mic_on: mic.unwrap_or(false),
+            system_available: system.is_some(),
+            mic_available: mic.is_some(),
+            marking,
+            mark_index,
+            mark_elapsed_sec,
+        }
+    }
 }
 
 pub struct RecordingState(pub Mutex<Option<ActiveRecording>>);
+
+/// 停止保存中的状态快照：stop_recording_impl 一开始就把 ActiveRecording
+/// 取走，旧版轮询随即拿到 recording=false/elapsed=0，悬浮条计时变 00 秒、
+/// 保存提示被覆盖。保存期间用这份快照回答轮询，保留最后时长。
+static STOPPING_STATUS: Mutex<Option<RecordingBarStatus>> = Mutex::new(None);
 
 pub struct ActiveAudioRecording {
     id: String,
@@ -100,6 +232,23 @@ pub struct ActiveAudioRecording {
     mic_path: Option<PathBuf>,
     system_path: Option<PathBuf>,
     started: Instant,
+    started_at_ms: i64,
+}
+
+/// 取当前纯录音会话目录与开始时间；未在录音返回 Err（Alt+M 标记段用）
+pub fn active_audio_ctx(state: &AudioRecordingState) -> Result<(PathBuf, i64), String> {
+    let guard = state.0.lock().map_err(|_| "录音状态异常".to_string())?;
+    let active = guard
+        .as_ref()
+        .ok_or_else(|| "当前没有正在录音".to_string())?;
+    Ok((active.dir.clone(), active.started_at_ms))
+}
+
+pub fn is_audio_recording(app: &tauri::AppHandle) -> bool {
+    use tauri::Manager;
+    app.try_state::<AudioRecordingState>()
+        .and_then(|s| s.0.lock().ok().map(|g| g.is_some()))
+        .unwrap_or(false)
 }
 
 pub struct AudioRecordingState(pub Mutex<Option<ActiveAudioRecording>>);
@@ -124,6 +273,13 @@ struct ActiveCapture {
     kind: CaptureKind,
     path: PathBuf,
     stop: Arc<AtomicBool>,
+    /// 录屏暂停开关（与 ActiveRecording.pause_flag 同一 Arc）：暂停期间
+    /// 采集到的数据直接丢弃，音轨时间轴不含暂停段，与视频对齐。
+    /// 纯音频录制传一个恒 false 的开关，行为不变。
+    pause: Arc<AtomicBool>,
+    /// 录制中热静音开关：true 时采集线程把数据清零写入（时间轴不断），
+    /// 悬浮条/主窗的声音开关靠它真生效，不用停录重开。
+    muted: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
     level: Arc<AtomicU32>,
 }
@@ -153,7 +309,15 @@ pub fn active_ctx(state: &RecordingState) -> Result<(PathBuf, i64), String> {
     let active = guard
         .as_ref()
         .ok_or_else(|| "当前没有正在录屏，无法按录制时间打标记".to_string())?;
-    Ok((active.dir.clone(), active.started_at_ms))
+    // 标记时间按视频时间轴算：起点后移已暂停总时长（含正在暂停的这一段），
+    // 暂停期间打的标记落在暂停点，不会偏到暂停段里面
+    let paused_ms = (active.paused_total
+        + active
+            .pause_started
+            .map(|t| t.elapsed())
+            .unwrap_or(Duration::ZERO))
+    .as_millis() as i64;
+    Ok((active.dir.clone(), active.started_at_ms + paused_ms))
 }
 
 /// 从配置读取 ffmpeg 路径（config.json: ffmpegPath）
@@ -251,16 +415,31 @@ fn finalize_wav(path: &Path, fmt_tag: u16, channels: u16, rate: u32, bits: u16) 
 
 /// 启动一路 WASAPI 采集（系统声回环 / 麦克风），等就绪后返回可停止的句柄；失败或超时返回人话原因
 /// 首次打开录音设备（尤其蓝牙/USB 麦克风）可能要 1~3 秒，这里给足 6 秒
-fn start_capture_with_timeout(kind: CaptureKind, path: PathBuf) -> Result<ActiveCapture, String> {
+fn start_capture_with_timeout(
+    kind: CaptureKind,
+    path: PathBuf,
+    pause: Arc<AtomicBool>,
+) -> Result<ActiveCapture, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let level = Arc::new(AtomicU32::new(0));
+    let muted = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<Result<(), String>>();
-    let handle = spawn_capture(kind, path.clone(), stop.clone(), tx, level.clone());
+    let handle = spawn_capture(
+        kind,
+        path.clone(),
+        stop.clone(),
+        pause.clone(),
+        muted.clone(),
+        tx,
+        level.clone(),
+    );
     match rx.recv_timeout(Duration::from_millis(6000)) {
         Ok(Ok(())) => Ok(ActiveCapture {
             kind,
             path,
             stop,
+            pause,
+            muted,
             handle: Some(handle),
             level,
         }),
@@ -277,7 +456,12 @@ fn start_capture_with_timeout(kind: CaptureKind, path: PathBuf) -> Result<Active
 }
 
 /// 按开关启动系统声/麦克风两路采集；返回已启动的与失败原因（不因一路失败丢弃另一路）
-fn start_requested_tracks(dir: &Path, want_system: bool, want_mic: bool) -> StartedTracks {
+fn start_requested_tracks(
+    dir: &Path,
+    want_system: bool,
+    want_mic: bool,
+    pause: Arc<AtomicBool>,
+) -> StartedTracks {
     let mut r = StartedTracks {
         captures: Vec::new(),
         system_path: None,
@@ -287,7 +471,7 @@ fn start_requested_tracks(dir: &Path, want_system: bool, want_mic: bool) -> Star
         errors: Vec::new(),
     };
     if want_system {
-        match start_capture_with_timeout(CaptureKind::SystemLoopback, dir.join("system.wav")) {
+        match start_capture_with_timeout(CaptureKind::SystemLoopback, dir.join("system.wav"), pause.clone()) {
             Ok(c) => {
                 r.system_path = Some(c.path.clone());
                 r.system_msg = "系统声音录制中".into();
@@ -300,7 +484,7 @@ fn start_requested_tracks(dir: &Path, want_system: bool, want_mic: bool) -> Star
         }
     }
     if want_mic {
-        match start_capture_with_timeout(CaptureKind::Mic, dir.join("mic.wav")) {
+        match start_capture_with_timeout(CaptureKind::Mic, dir.join("mic.wav"), pause.clone()) {
             Ok(c) => {
                 r.mic_path = Some(c.path.clone());
                 r.mic_msg = "麦克风录制中".into();
@@ -331,6 +515,8 @@ fn spawn_capture(
     kind: CaptureKind,
     path: PathBuf,
     stop: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
     ready_tx: mpsc::Sender<Result<(), String>>,
     level: Arc<AtomicU32>,
 ) -> std::thread::JoinHandle<()> {
@@ -392,8 +578,23 @@ fn spawn_capture(
                         wrote_err = Some(format!("读取{}失败: {}", label, e));
                         break;
                     }
+                    if pause.load(Ordering::SeqCst) {
+                        // 录屏暂停：丢弃这段声音且不补静音，音轨不含暂停段；
+                        // last_progress 持续刷新，恢复后回环补静音不会把
+                        // 暂停时长一次性补进来
+                        queue.clear();
+                        level.store(0, Ordering::SeqCst);
+                        last_progress = Instant::now();
+                        let _ = h_event.wait_for_event(60);
+                        continue;
+                    }
                     if queue.len() >= 4096 * 8 {
-                        let buf: Vec<u8> = queue.drain(..).collect();
+                        let mut buf: Vec<u8> = queue.drain(..).collect();
+                        if muted.load(Ordering::SeqCst) {
+                            // 热静音：数据清零照常写入，音轨时长与视频保持对齐，
+                            // 重新打开后声音无缝接回，不用停录。
+                            buf.iter_mut().for_each(|b| *b = 0);
+                        }
                         // 计算这段 PCM 的 RMS，供前端波形显示
                         let mut sum = 0f32;
                         let mut n = 0usize;
@@ -428,8 +629,15 @@ fn spawn_capture(
                 }
                 let _ = client.stop_stream();
                 let _ = capture.read_from_device_to_deque(&mut queue);
+                // 暂停状态下停止：尾巴这段也属于暂停段，丢弃不写
+                if pause.load(Ordering::SeqCst) {
+                    queue.clear();
+                }
                 if !queue.is_empty() {
-                    let buf: Vec<u8> = queue.drain(..).collect();
+                    let mut buf: Vec<u8> = queue.drain(..).collect();
+                    if muted.load(Ordering::SeqCst) {
+                        buf.iter_mut().for_each(|b| *b = 0);
+                    }
                     let _ = file.write_all(&buf);
                 }
                 level.store(0, Ordering::SeqCst);
@@ -452,6 +660,8 @@ fn spawn_capture(
     _kind: CaptureKind,
     _path: PathBuf,
     _stop: Arc<AtomicBool>,
+    _pause: Arc<AtomicBool>,
+    _muted: Arc<AtomicBool>,
     ready_tx: mpsc::Sender<Result<(), String>>,
     _level: Arc<AtomicU32>,
 ) -> std::thread::JoinHandle<()> {
@@ -545,15 +755,388 @@ fn mix_tracks_to_16k_wav(tracks: &[PathBuf], out: &Path, out_rate: u32) -> Resul
     Ok(mixed.len() as f64 / out_rate as f64)
 }
 
+/// 启动录屏 ffmpeg。use_dda=true 走桌面复制（ddagrab）：鼠标由系统合成进画面，
+/// 不像 gdigrab draw_mouse=1 那样录制中鼠标不停闪烁，且画面里仍有鼠标。
+/// use_dda=false 为回退：gdigrab + draw_mouse=0，不闪烁但画面里没有鼠标。
+/// 两条路都不加 +faststart：它会在停止时把整个 mp4 重写一遍移 moov，
+/// 录得越久停得越慢；本机播放不需要 faststart。
+/// 两条路都加 setpts=N/(fps*TB)：按帧序号重排时间戳。暂停时 ffmpeg 进程
+/// 被整体挂起，恢复后采集时间戳会跳过暂停时长；不重排的话 -r CFR 会用
+/// 重复帧把暂停段填满（画面冻结一段、音画错位）。重排后暂停段在成片里
+/// 直接消失，与音频丢弃暂停段对齐。代价：若采集本身掉帧，成片时长会
+/// 略短于墙钟（12fps ultrafast 下掉帧罕见；真机需验静态画面时长）。
+fn spawn_screen_ffmpeg(ffmpeg: &Path, video_path: &Path, fps: u32, use_dda: bool, region: Option<&PhysRegion>) -> Result<Child, String> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+    if use_dda {
+        let output_idx = region.map(|r| r.monitor).unwrap_or(0);
+        let vf = match region {
+            Some(r) => format!(
+                "hwdownload,format=bgra,crop={}:{}:{}:{},setpts=N/({}*TB)",
+                r.width, r.height, r.x, r.y, fps
+            ),
+            None => format!("hwdownload,format=bgra,setpts=N/({}*TB)", fps),
+        };
+        cmd.args([
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("ddagrab=output_idx={}:framerate={}:draw_mouse=1", output_idx, fps),
+            "-vf",
+            &vf,
+        ]);
+    } else if let Some(r) = region {
+        // GDI 回退：offset 必须是虚拟桌面物理坐标（显示器原点 + 区域偏移）
+        cmd.args([
+            "-f",
+            "gdigrab",
+            "-framerate",
+            &fps.to_string(),
+            "-draw_mouse",
+            "0",
+            "-offset_x",
+            &(r.origin_x + r.x as i32).to_string(),
+            "-offset_y",
+            &(r.origin_y + r.y as i32).to_string(),
+            "-video_size",
+            &format!("{}x{}", r.width, r.height),
+            "-i",
+            "desktop",
+            "-vf",
+            &format!("setpts=N/({}*TB)", fps),
+        ]);
+    } else {
+        cmd.args([
+            "-f",
+            "gdigrab",
+            "-framerate",
+            &fps.to_string(),
+            "-draw_mouse",
+            "0",
+            "-i",
+            "desktop",
+            "-vf",
+            &format!("setpts=N/({}*TB)", fps),
+        ]);
+    }
+    cmd.args([
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "26",
+        "-pix_fmt",
+        "yuv420p",
+        "-r",
+        &fps.to_string(),
+    ])
+    .arg(video_path)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW：录屏时不弹 ffmpeg 黑窗口
+    cmd.spawn().map_err(|e| format!("启动 ffmpeg 失败: {}", e))
+}
+
+/// 等 ffmpeg 启动稳定；若在 wait_ms 内已退出，返回状态+stderr 尾巴，仍在跑返回 None
+fn ffmpeg_exited_early(child: &mut Child, wait_ms: u64) -> Option<String> {
+    let mut waited = 0u64;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut err = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    let mut text = String::new();
+                    let _ = stderr.read_to_string(&mut text);
+                    err = text
+                        .lines()
+                        .rev()
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                }
+                return Some(if err.is_empty() {
+                    format!("{}", status)
+                } else {
+                    format!("{}：{}", status, err)
+                });
+            }
+            Ok(None) => {
+                if waited >= wait_ms {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                waited += 50;
+            }
+            Err(e) => return Some(format!("等待 ffmpeg 状态失败: {}", e)),
+        }
+    }
+}
+
+/// 挂起/恢复整个 ffmpeg 进程（录屏暂停/继续）。
+/// 用 NtSuspendProcess/NtResumeProcess 一次挂起全部线程，不必枚举线程逐个
+/// SuspendThread（枚举与挂起之间新起的线程会漏）。ffmpeg 是单进程
+/// （ddagrab/gdigrab 都在进程内），音频是本进程 WASAPI 线程、靠 pause_flag
+/// 丢弃数据，所以挂这一个进程 + 音频丢弃即实现真暂停。
+/// 直接声明 ntdll/kernel32 导出，不依赖 windows crate 的 feature 与签名版本。
+#[cfg(windows)]
+fn set_process_suspended(pid: u32, suspend: bool) -> Result<(), String> {
+    use std::ffi::c_void;
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtSuspendProcess(process_handle: *mut c_void) -> i32;
+        fn NtResumeProcess(process_handle: *mut c_void) -> i32;
+    }
+    extern "system" {
+        fn OpenProcess(access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
+    unsafe {
+        let handle = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
+        if handle.is_null() {
+            return Err(format!(
+                "{}录屏进程失败（打不开 ffmpeg 进程 {}）",
+                if suspend { "暂停" } else { "恢复" },
+                pid
+            ));
+        }
+        let status = if suspend {
+            NtSuspendProcess(handle)
+        } else {
+            NtResumeProcess(handle)
+        };
+        let _ = CloseHandle(handle);
+        if status < 0 {
+            return Err(format!(
+                "{}录屏进程失败（NTSTATUS {:#010x}）",
+                if suspend { "暂停" } else { "恢复" },
+                status as u32
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn set_process_suspended(_pid: u32, _suspend: bool) -> Result<(), String> {
+    Err("录屏暂停仅支持 Windows".into())
+}
+
+fn bar_status_of(state: &RecordingState) -> RecordingBarStatus {
+    if let Ok(g) = STOPPING_STATUS.lock() {
+        if let Some(st) = *g {
+            return st;
+        }
+    }
+    state
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|a| a.bar_status()))
+        .unwrap_or(RecordingBarStatus {
+            recording: false,
+            paused: false,
+            elapsed_sec: 0.0,
+            stopping: false,
+            system_on: false,
+            mic_on: false,
+            system_available: false,
+            mic_available: false,
+            marking: false,
+            mark_index: 0,
+            mark_elapsed_sec: 0.0,
+        })
+}
+
+fn emit_bar_state(app: &tauri::AppHandle, state: &RecordingState) {
+    use tauri::Emitter;
+    let st = bar_status_of(state);
+    let _ = app.emit_to("recordbar", "recording-bar-state", st);
+    let _ = app.emit_to("main", "recording-bar-state", st);
+    let _ = app.emit_to("tray", "recording-bar-state", st);
+}
+
+/// 点停止瞬间调用：冻结最后时长进快照并广播，保存期间三处都显示正在保存
+fn begin_stopping(app: &tauri::AppHandle, state: &RecordingState) {
+    let mut st = bar_status_of(state);
+    if st.recording {
+        st.stopping = true;
+        if let Ok(mut g) = STOPPING_STATUS.lock() {
+            *g = Some(st);
+        }
+    }
+    emit_bar_state(app, state);
+}
+
+fn clear_stopping() {
+    if let Ok(mut g) = STOPPING_STATUS.lock() {
+        *g = None;
+    }
+}
+
+/// 悬浮条计时/状态轮询（窗口刚建时事件可能错过，轮询兜底）
+#[tauri::command]
+pub fn recording_bar_status(state: tauri::State<'_, RecordingState>) -> RecordingBarStatus {
+    bar_status_of(&state)
+}
+
+/// 录制中切换声音开关的结果：applied=false 表示这一路本次没在采集，
+/// 开关只记为下次录屏生效，前端必须如实提示，不能装作本次已录上。
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingAudioResult {
+    pub status: RecordingBarStatus,
+    pub system_applied: bool,
+    pub mic_applied: bool,
+    pub message: String,
+}
+
+/// 录制中热切换系统声/麦克风：采集已启动的路靠静音标志立即生效
+/// （关=写静音保时间轴，开=声音接回）；开始时没开/启动失败的路
+/// 中途加不进来，返回 applied=false 并把偏好同步给主窗下次用。
+#[tauri::command]
+pub fn set_recording_audio(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, RecordingState>,
+    system: Option<bool>,
+    mic: Option<bool>,
+) -> Result<RecordingAudioResult, String> {
+    use tauri::Emitter;
+    let (system_applied, mic_applied, deferred) = {
+        let guard = state.0.lock().map_err(|_| "录屏状态异常".to_string())?;
+        let active = guard
+            .as_ref()
+            .ok_or_else(|| "当前没有正在进行的录屏".to_string())?;
+        let mut deferred: Vec<&str> = Vec::new();
+        let mut apply = |kind: CaptureKind, on: Option<bool>| -> bool {
+            match on {
+                None => true,
+                Some(on) => match active.captures.iter().find(|c| c.kind == kind) {
+                    Some(c) => {
+                        c.muted.store(!on, Ordering::SeqCst);
+                        true
+                    }
+                    None => {
+                        if on {
+                            deferred.push(kind.label());
+                        }
+                        false
+                    }
+                },
+            }
+        };
+        let s = apply(CaptureKind::SystemLoopback, system);
+        let m = apply(CaptureKind::Mic, mic);
+        (s, m, deferred)
+    };
+    // 偏好同步给主窗（它负责记 localStorage，下次录屏按新开关启动）
+    let _ = app.emit_to(
+        "main",
+        "recording-audio-pref",
+        serde_json::json!({ "system": system, "mic": mic }),
+    );
+    emit_bar_state(&app, &state);
+    let message = if deferred.is_empty() {
+        "声音开关已生效".to_string()
+    } else {
+        format!(
+            "本次录屏开始时{}没在录，中途加不进来；已记住，下次录屏生效",
+            deferred.join("和")
+        )
+    };
+    Ok(RecordingAudioResult {
+        status: bar_status_of(&state),
+        system_applied,
+        mic_applied,
+        message,
+    })
+}
+
+/// 暂停录屏：先让音频线程开始丢弃，再挂起 ffmpeg，暂停段两边都不进成片
+#[tauri::command]
+pub fn pause_recording(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, RecordingState>,
+) -> Result<RecordingBarStatus, String> {
+    {
+        let mut guard = state.0.lock().map_err(|_| "录屏状态异常".to_string())?;
+        let active = guard
+            .as_mut()
+            .ok_or_else(|| "当前没有正在进行的录屏".to_string())?;
+        if !active.paused {
+            active.pause_flag.store(true, Ordering::SeqCst);
+            if let Err(e) = set_process_suspended(active.child.id(), true) {
+                active.pause_flag.store(false, Ordering::SeqCst);
+                return Err(e);
+            }
+            active.paused = true;
+            active.pause_started = Some(Instant::now());
+        }
+    }
+    emit_bar_state(&app, &state);
+    Ok(bar_status_of(&state))
+}
+
+/// 继续录屏：先恢复 ffmpeg，再让音频线程恢复写入
+#[tauri::command]
+pub fn resume_recording(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, RecordingState>,
+) -> Result<RecordingBarStatus, String> {
+    {
+        let mut guard = state.0.lock().map_err(|_| "录屏状态异常".to_string())?;
+        let active = guard
+            .as_mut()
+            .ok_or_else(|| "当前没有正在进行的录屏".to_string())?;
+        if active.paused {
+            set_process_suspended(active.child.id(), false)?;
+            active.pause_flag.store(false, Ordering::SeqCst);
+            if let Some(t) = active.pause_started.take() {
+                active.paused_total += t.elapsed();
+            }
+            active.paused = false;
+        }
+    }
+    emit_bar_state(&app, &state);
+    Ok(bar_status_of(&state))
+}
+
 #[tauri::command(async)]
 pub fn start_recording(
+    app: tauri::AppHandle,
     state: tauri::State<'_, RecordingState>,
     ffmpeg_path: Option<String>,
     system_audio: Option<bool>,
     mic: Option<bool>,
     fps: Option<u32>,
+    region: Option<RecordRegion>,
 ) -> Result<RecordingStart, String> {
-    start_recording_impl(&state, ffmpeg_path.as_deref(), system_audio, mic, fps)
+    let res = start_recording_impl(&state, ffmpeg_path.as_deref(), system_audio, mic, fps, region);
+    // 无论成功失败都按真实状态刷新托盘菜单（成功→停止录屏，失败→开始录屏）
+    crate::platform::refresh_tray_menu(&app);
+    if res.is_ok() {
+        clear_stopping();
+        // 所有入口（主窗/小窗/托盘/热键/区域录屏）最终都走 start_recording，
+        // 在这里统一出悬浮条；显示失败不推翻已开始的录屏，提示改用托盘/热键停
+        if let Err(e) = crate::aux_windows::show_record_bar(&app) {
+            use tauri::Emitter;
+            let _ = app.emit(
+                "tray-toast",
+                format!("录屏悬浮条显示失败：{}，可用托盘菜单或热键停止录屏", e),
+            );
+        } else {
+            emit_bar_state(&app, &state);
+        }
+    } else if !is_recording(&app) {
+        crate::aux_windows::hide_record_bar(&app);
+    }
+    res
 }
 
 fn start_recording_impl(
@@ -562,6 +1145,7 @@ fn start_recording_impl(
     system_audio: Option<bool>,
     mic: Option<bool>,
     fps: Option<u32>,
+    region: Option<RecordRegion>,
 ) -> Result<RecordingStart, String> {
     ensure_any_source(mic.unwrap_or(true), system_audio.unwrap_or(true))?;
     let mut guard = state.0.lock().map_err(|_| "录屏状态异常".to_string())?;
@@ -576,56 +1160,31 @@ fn start_recording_impl(
     let video_path = dir.join("video.mp4");
     let fps = fps.unwrap_or(12).clamp(5, 30);
 
-    let mut cmd = Command::new(&ffmpeg);
-    cmd.args([
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "gdigrab",
-        "-framerate",
-        &fps.to_string(),
-        "-draw_mouse",
-        "1",
-        "-i",
-        "desktop",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "26",
-        "-pix_fmt",
-        "yuv420p",
-        "-r",
-        &fps.to_string(),
-        "-movflags",
-        "+faststart",
-    ])
-    .arg(&video_path)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("启动 ffmpeg 失败: {}", e))?;
-
-    // 给 ffmpeg 一点启动时间；若立即退出（如 gdigrab 初始化失败）立刻报错
-    std::thread::sleep(Duration::from_millis(350));
-    if let Ok(Some(status)) = child.try_wait() {
-        let mut err = String::new();
-        if let Some(stderr) = child.stderr.take() {
-            let mut s = String::new();
-            let mut r = stderr;
-            let _ = r.read_to_string(&mut s);
-            err = s.lines().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
+    // 优先桌面复制（ddagrab，保留鼠标且不闪烁）；这台 ffmpeg/显卡不支持时
+    // 自动回退 gdigrab 无鼠标模式，保证录制本身不失败，只是画面里没有鼠标
+    let phys = match &region {
+        Some(r) => Some(phys_region(r)?),
+        None => None,
+    };
+    let mut use_dda = true;
+    let mut child = spawn_screen_ffmpeg(&ffmpeg, &video_path, fps, true, phys.as_ref())?;
+    if let Some(dda_err) = ffmpeg_exited_early(&mut child, 600) {
+        let _ = fs::remove_file(&video_path);
+        use_dda = false;
+        child = spawn_screen_ffmpeg(&ffmpeg, &video_path, fps, false, phys.as_ref())?;
+        if let Some(gdi_err) = ffmpeg_exited_early(&mut child, 350) {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(format!(
+                "ffmpeg 启动后立即退出（桌面复制：{}；GDI 回退：{}）",
+                dda_err, gdi_err
+            ));
         }
-        let _ = fs::remove_dir_all(&dir);
-        return Err(format!("ffmpeg 启动后立即退出（{}）{}", status, if err.is_empty() { String::new() } else { format!("：{}", err) }));
     }
 
     let want_system = system_audio.unwrap_or(true);
     let want_mic = mic.unwrap_or(true);
-    let tr = start_requested_tracks(&dir, want_system, want_mic);
+    let pause_flag = Arc::new(AtomicBool::new(false));
+    let tr = start_requested_tracks(&dir, want_system, want_mic, pause_flag.clone());
     if tr.captures.is_empty() {
         // 要录的声音一路都没起来：不留无声录屏，直接报错让用户处理设备/开关
         let _ = child.kill();
@@ -656,13 +1215,76 @@ fn start_recording_impl(
         captures: tr.captures,
         started: Instant::now(),
         started_at_ms,
+        paused: false,
+        pause_started: None,
+        paused_total: Duration::ZERO,
+        pause_flag,
     });
+    // 写日志便于排查黑框/坐标问题：抓屏方式 + 区域物理坐标
+    let region_desc = match &phys {
+        Some(r) => format!(
+            "区域 显示器{} 物理 {}x{}@{},{}（原点 {},{}）",
+            r.monitor + 1, r.width, r.height, r.x, r.y, r.origin_x, r.origin_y
+        ),
+        None => "全屏".to_string(),
+    };
+    crate::app_info::write_log(
+        "信息",
+        "录屏",
+        &format!(
+            "已开始 {} 抓屏={} fps={}",
+            region_desc,
+            if use_dda { "ddagrab" } else { "gdigrab回退" },
+            fps
+        ),
+    );
     Ok(start)
 }
 
 #[tauri::command(async)]
-pub fn stop_recording(state: tauri::State<'_, RecordingState>) -> Result<RecordingStop, String> {
-    stop_recording_impl(&state)
+pub fn stop_recording(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, RecordingState>,
+) -> Result<RecordingStop, String> {
+    begin_stopping(&app, &state);
+    let res = stop_recording_impl(&state);
+    clear_stopping();
+    // 停止后（包括异常停止）状态已复位，刷新托盘菜单回「开始录屏」；
+    // 悬浮条一并收起（主窗按钮停止时也不留悬浮条）
+    crate::platform::refresh_tray_menu(&app);
+    if !is_recording(&app) {
+        crate::aux_windows::hide_record_bar(&app);
+    }
+    res
+}
+
+/// 悬浮条「停止」：停止 → 收悬浮条 → 通知主窗（recording-finished 带成品
+/// 路径等 RecordingStop 全字段）→ 弹主窗到前台。另发既有 recording-stopped
+/// 广播兼容小窗/主窗旧监听；前端按 id 去重，不要两处都做完成处理。
+#[tauri::command(async)]
+pub fn stop_recording_bar(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, RecordingState>,
+) -> Result<RecordingStop, String> {
+    use tauri::Emitter;
+    begin_stopping(&app, &state);
+    let res = stop_recording_impl(&state);
+    clear_stopping();
+    emit_bar_state(&app, &state);
+    crate::platform::refresh_tray_menu(&app);
+    crate::aux_windows::hide_record_bar(&app);
+    match &res {
+        Ok(stop) => {
+            let _ = app.emit("recording-stopped", stop.clone());
+            let _ = app.emit_to("main", "recording-finished", stop.clone());
+            crate::platform::show_main(&app);
+        }
+        Err(e) => {
+            let _ = app.emit("recording-stop-error", e.clone());
+            crate::platform::show_main(&app);
+        }
+    }
+    res
 }
 
 fn stop_recording_impl(state: &RecordingState) -> Result<RecordingStop, String> {
@@ -680,7 +1302,17 @@ fn stop_recording_impl(state: &RecordingState) -> Result<RecordingStop, String> 
         captures,
         started,
         started_at_ms,
+        paused,
+        pause_started,
+        paused_total,
+        pause_flag,
     } = active;
+    // 暂停中停止：先恢复 ffmpeg，否则它读不到下面发的 q、只能超时强杀，
+    // mp4 的 moov 写不完会损坏。音频 pause_flag 保持 true，尾巴段仍丢弃。
+    if paused {
+        let _ = set_process_suspended(child.id(), false);
+    }
+    let _ = &pause_flag;
     for c in captures {
         c.stop_and_join();
     }
@@ -704,8 +1336,16 @@ fn stop_recording_impl(state: &RecordingState) -> Result<RecordingStop, String> 
         let _ = child.kill();
         let _ = child.wait();
     }
-    let duration_sec = started.elapsed().as_secs_f64();
-    let video_bytes = fs::metadata(&video_path).map(|m| m.len()).unwrap_or(0);
+    // 成片时长不含暂停段（与 setpts 重排 + 音频丢弃口径一致）
+    let cur_pause = pause_started
+        .map(|t| t.elapsed())
+        .unwrap_or(Duration::ZERO);
+    let duration_sec = started
+        .elapsed()
+        .saturating_sub(paused_total)
+        .saturating_sub(cur_pause)
+        .as_secs_f64();
+    let mut video_bytes = fs::metadata(&video_path).map(|m| m.len()).unwrap_or(0);
     let sys_ok_path = non_empty_audio(system_path);
     let mic_ok_path = non_empty_audio(mic_path);
     let sys_ok = sys_ok_path.is_some();
@@ -718,11 +1358,33 @@ fn stop_recording_impl(state: &RecordingState) -> Result<RecordingStop, String> 
             Err(e) => mux_note = format!("（带声视频未合成：{}）", e),
         }
     }
+    // 合轨后文件大小已变，重算（界面显示与 session.json 都用新值）
+    video_bytes = fs::metadata(&video_path).map(|m| m.len()).unwrap_or(video_bytes);
+    // 成品立即落到导出目录，停止后用户在目录里直接能看到，不必等导出《录屏说明》。
+    // 与会话目录同在图片目录下，优先硬链接（瞬间完成、不占双份空间、不拖慢停止），
+    // 链接失败再复制；会话原文件保留，标记/转写/导出流程不受影响。
+    let saved_path: Option<PathBuf> = if video_bytes > 0 {
+        let export_root = crate::app_info::export_dir();
+        let mut dst = export_root.join(format!("录屏_{}.mp4", id));
+        let mut n = 1u32;
+        while dst.exists() {
+            dst = export_root.join(format!("录屏_{}_{}.mp4", id, n));
+            n += 1;
+        }
+        if fs::hard_link(&video_path, &dst).is_ok() || fs::copy(&video_path, &dst).is_ok() {
+            Some(dst)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // 会话元数据（供标记时间对齐与《录屏说明》导出）
     let meta = serde_json::json!({
         "id": id,
         "dir": dir.to_string_lossy().to_string(),
         "videoPath": video_path.to_string_lossy().to_string(),
+        "savedPath": saved_path.as_ref().map(|p| p.to_string_lossy().to_string()),
         "systemAudioPath": sys_ok_path.as_ref().map(|p| p.to_string_lossy().to_string()),
         "micPath": mic_ok_path.as_ref().map(|p| p.to_string_lossy().to_string()),
         "durationSec": duration_sec,
@@ -737,17 +1399,32 @@ fn stop_recording_impl(state: &RecordingState) -> Result<RecordingStop, String> 
         (false, true) => "麦克风",
         (false, false) => "无",
     };
+    let saved_note = match &saved_path {
+        Some(p) => format!("，已保存到 {}", p.to_string_lossy()),
+        None if video_bytes > 0 => format!(
+            "（未能落到导出目录，原文件在 {}）",
+            video_path.to_string_lossy()
+        ),
+        None => String::new(),
+    };
     let message = if video_bytes == 0 {
         "录屏已停止，但视频文件为空（ffmpeg 未产出画面，请检查 ffmpeg 与显卡驱动）".to_string()
     } else if sys_ok || mic_ok {
-        format!("录屏已保存：{:.1}s，音轨（{}）已合入视频{}", duration_sec, tracks_desc, mux_note)
+        format!(
+            "录屏已保存：{:.1}s，音轨（{}）已合入视频{}{}",
+            duration_sec, tracks_desc, mux_note, saved_note
+        )
     } else {
-        format!("录屏已保存：{:.1}s（没有采到任何声音：请检查「打开麦克风 / 打开系统声音」开关与设备）", duration_sec)
+        format!(
+            "录屏已保存：{:.1}s（没有采到任何声音：请检查「打开麦克风 / 打开系统声音」开关与设备）{}",
+            duration_sec, saved_note
+        )
     };
     Ok(RecordingStop {
         id,
         dir: dir.to_string_lossy().to_string(),
         video_path: video_path.to_string_lossy().to_string(),
+        saved_path: saved_path.as_ref().map(|p| p.to_string_lossy().to_string()),
         system_audio_path: sys_ok_path.as_ref().map(|p| p.to_string_lossy().to_string()),
         mic_path: mic_ok_path.as_ref().map(|p| p.to_string_lossy().to_string()),
         duration_sec,
@@ -781,7 +1458,13 @@ fn start_audio_recording_impl(
     let id = format!("audio_{}", chrono::Local::now().format("%Y%m%d_%H%M%S"));
     let dir = crate::app_info::recording_dir().join(&id);
     fs::create_dir_all(&dir).map_err(|e| format!("创建录音目录失败: {}", e))?;
-    let tr = start_requested_tracks(&dir, want_system, want_mic);
+    // 纯音频录制没有暂停：传恒 false 的开关，采集行为与原来一致
+    let tr = start_requested_tracks(
+        &dir,
+        want_system,
+        want_mic,
+        Arc::new(AtomicBool::new(false)),
+    );
     if tr.captures.is_empty() {
         let _ = fs::remove_dir_all(&dir);
         return Err(format!("无法采集声音：{}", tr.errors.join("；")));
@@ -813,6 +1496,7 @@ fn start_audio_recording_impl(
         mic_path: tr.mic_path,
         system_path: tr.system_path,
         started: Instant::now(),
+        started_at_ms,
     });
     Ok(start)
 }
@@ -835,6 +1519,7 @@ fn stop_audio_recording_impl(state: &AudioRecordingState) -> Result<AudioStop, S
         mic_path,
         system_path,
         started,
+        started_at_ms,
     } = active;
     for c in captures {
         c.stop_and_join();
@@ -860,6 +1545,14 @@ fn stop_audio_recording_impl(state: &AudioRecordingState) -> Result<AudioStop, S
         (false, true) => "麦克风",
         (false, false) => "无",
     };
+    let meta = serde_json::json!({
+        "id": id,
+        "dir": dir.to_string_lossy().to_string(),
+        "videoPath": "",
+        "durationSec": if duration_sec > 0.0 { duration_sec } else { elapsed },
+        "startedAtMs": started_at_ms,
+    });
+    let _ = fs::write(dir.join("session.json"), serde_json::to_string_pretty(&meta).unwrap_or_default());
     let message = format!(
         "录音已保存（{}，{:.1} 秒）",
         tracks_desc,
@@ -874,6 +1567,173 @@ fn stop_audio_recording_impl(state: &AudioRecordingState) -> Result<AudioStop, S
         system_audio_path: sys_ok.as_ref().map(|p| p.to_string_lossy().to_string()),
         message,
     })
+}
+
+/// 历史录音/录屏一项（扫描 recordings 目录，无索引文件也能列出以前录的）
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingItem {
+    pub id: String,
+    /// audio=纯录音，video=录屏
+    pub kind: String,
+    pub name: String,
+    pub path: String,
+    pub dir: String,
+    pub size_bytes: u64,
+    pub modified_ms: i64,
+    pub duration_sec: Option<f64>,
+}
+
+fn wav_duration_sec(path: &Path) -> Option<f64> {
+    let mut f = File::open(path).ok()?;
+    let mut h = [0u8; 44];
+    f.read_exact(&mut h).ok()?;
+    if &h[0..4] != b"RIFF" || &h[8..12] != b"WAVE" {
+        return None;
+    }
+    let channels = u16::from_le_bytes([h[22], h[23]]) as f64;
+    let rate = u32::from_le_bytes([h[24], h[25], h[26], h[27]]) as f64;
+    let bits = u16::from_le_bytes([h[34], h[35]]) as f64;
+    let data_len = u32::from_le_bytes([h[40], h[41], h[42], h[43]]) as f64;
+    let byte_rate = rate * channels * bits / 8.0;
+    if byte_rate <= 0.0 {
+        return None;
+    }
+    Some(data_len / byte_rate)
+}
+
+fn modified_ms(path: &Path) -> i64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 扫描 <图片>/截屏标注工具/recordings：audio_* 取 mix.wav（无则 mic/system 轨），
+/// rec_* 取 video.mp4（时长读 session.json）；按修改时间倒序，最新在前
+#[tauri::command]
+pub fn list_recordings() -> Vec<RecordingItem> {
+    let root = crate::app_info::recording_dir();
+    let mut out: Vec<RecordingItem> = Vec::new();
+    let Ok(rd) = fs::read_dir(&root) else { return out };
+    for e in rd.flatten() {
+        let dir = e.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let id = e.file_name().to_string_lossy().to_string();
+        let (kind, file, duration_sec) = if id.starts_with("audio_") {
+            let mix = dir.join("mix.wav");
+            let f = if mix.is_file() {
+                mix
+            } else if dir.join("mic.wav").is_file() {
+                dir.join("mic.wav")
+            } else {
+                dir.join("system.wav")
+            };
+            let d = wav_duration_sec(&f);
+            ("audio", f, d)
+        } else if id.starts_with("rec_") {
+            let f = dir.join("video.mp4");
+            let d = fs::read_to_string(dir.join("session.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| v.get("durationSec").and_then(|x| x.as_f64()));
+            ("video", f, d)
+        } else {
+            continue;
+        };
+        let Ok(meta) = fs::metadata(&file) else { continue };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let stamp = id
+            .trim_start_matches("audio_")
+            .trim_start_matches("rec_")
+            .replace('_', " ");
+        out.push(RecordingItem {
+            name: format!("{} {}", if kind == "audio" { "录音" } else { "录屏" }, stamp),
+            id,
+            kind: kind.into(),
+            path: file.to_string_lossy().to_string(),
+            dir: dir.to_string_lossy().to_string(),
+            size_bytes: meta.len(),
+            modified_ms: modified_ms(&file),
+            duration_sec,
+        });
+    }
+    out.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then(b.id.cmp(&a.id)));
+    out
+}
+
+fn collect_files(dir: &Path, out: &mut Vec<String>) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                collect_files(&p, out);
+            } else if p.is_file() {
+                out.push(p.to_string_lossy().to_string());
+            }
+        }
+    }
+}
+
+/// 删除一条历史录音/录屏整会话（含分轨、标记、exports 里的录屏成品与批次引用），
+/// 进 60 秒撤销暂存；只允许 recordings 下 audio_*/rec_* 目录
+#[tauri::command]
+pub fn delete_recording(
+    id: String,
+    rec_state: tauri::State<'_, RecordingState>,
+    audio_state: tauri::State<'_, AudioRecordingState>,
+) -> Result<crate::store::trash::TrashResult, String> {
+    let id = id.trim();
+    // 正在录的那条不许删，先停止再删
+    if let Ok(g) = rec_state.0.lock() {
+        if g.as_ref().map(|a| a.id.as_str()) == Some(id) {
+            return Err("这条正在录屏，先停止录屏再删除".into());
+        }
+    }
+    if let Ok(g) = audio_state.0.lock() {
+        if g.as_ref().map(|a| a.id.as_str()) == Some(id) {
+            return Err("这条正在录音，先停止录音再删除".into());
+        }
+    }
+    if !(id.starts_with("audio_") || id.starts_with("rec_"))
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+    {
+        return Err("录音编号无效".into());
+    }
+    let dir = crate::app_info::recording_dir().join(id);
+    if !dir.is_dir() {
+        return Err("这条录音已不存在".into());
+    }
+    let mut paths: Vec<String> = Vec::new();
+    collect_files(&dir, &mut paths);
+    // exports 里的录屏成品（硬链接/副本）一并删，撤销一并恢复
+    let export_root = crate::app_info::export_dir();
+    if let Ok(rd) = fs::read_dir(&export_root) {
+        let prefix = format!("录屏_{}", id);
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with(&prefix) && name.ends_with(".mp4") {
+                paths.push(e.path().to_string_lossy().to_string());
+            }
+        }
+    }
+    let batch_items = crate::store::batch::items_by_sources(&paths);
+    for it in &batch_items {
+        paths.push(it.path.clone());
+        paths.push(it.thumb.clone());
+    }
+    let res = crate::store::trash::delete_paths(paths, batch_items)?;
+    // 文件已进暂存，空目录清掉（撤销时 move_file 会重建父目录）
+    let _ = fs::remove_dir_all(&dir);
+    Ok(res)
 }
 
 /// 录音转写期间前端轮询实时电平（0~1 左右），用于画波形
@@ -900,18 +1760,28 @@ pub fn stop_recording_and_emit(app: &tauri::AppHandle) {
         Some(s) => s,
         None => return,
     };
-    match stop_recording_impl(&state) {
+    begin_stopping(app, &state);
+    let stop_res = stop_recording_impl(&state);
+    clear_stopping();
+    emit_bar_state(app, &state);
+    match stop_res {
         Ok(res) => {
+            crate::aux_windows::hide_record_bar(app);
             let _ = app.emit("recording-stopped", res.clone());
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.show();
-                let _ = w.set_focus();
-            }
+            let _ = app.emit_to("main", "recording-finished", res.clone());
+            // show_main 做 unminimize+show+focus：主窗最小化在任务栏时也能恢复
+            crate::platform::show_main(app);
         }
         Err(e) => {
+            if !is_recording(app) {
+                crate::aux_windows::hide_record_bar(app);
+            }
             let _ = app.emit("recording-stop-error", e);
+            crate::platform::show_main(app);
         }
     }
+    // 托盘停止后（含异常）按真实状态刷新菜单，避免残留「停止录屏」
+    crate::platform::refresh_tray_menu(app);
 }
 
 #[tauri::command]
@@ -1081,10 +1951,18 @@ mod tests {
         let system_path = dir.join("system.wav");
         let mic_path = dir.join("mic.wav");
         let t0 = Instant::now();
-        let sys = start_capture_with_timeout(CaptureKind::SystemLoopback, system_path.clone());
+        let sys = start_capture_with_timeout(
+            CaptureKind::SystemLoopback,
+            system_path.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
         println!("sys init {}ms ok={}", t0.elapsed().as_millis(), sys.is_ok());
         let t1 = Instant::now();
-        let mic = start_capture_with_timeout(CaptureKind::Mic, mic_path.clone());
+        let mic = start_capture_with_timeout(
+            CaptureKind::Mic,
+            mic_path.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
         println!("mic init {}ms ok={}", t1.elapsed().as_millis(), mic.is_ok());
         if let Err(e) = &sys {
             println!("sys err: {}", e);
@@ -1093,13 +1971,17 @@ mod tests {
             println!("mic err: {}", e);
         }
         // 播放系统提示音制造系统声，同时环境声进入麦克风
-        let _ = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "(New-Object Media.SoundPlayer 'C:\\Windows\\Media\\Windows Ding.wav').PlaySync()",
-            ])
-            .status();
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "(New-Object Media.SoundPlayer 'C:\\Windows\\Media\\Windows Ding.wav').PlaySync()",
+        ]);
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        let _ = cmd.status();
         std::thread::sleep(Duration::from_millis(600));
         let sys_lv = sys.as_ref().map(|c| f32::from_bits(c.level.load(Ordering::Relaxed))).unwrap_or(0.0);
         let mic_lv = mic.as_ref().map(|c| f32::from_bits(c.level.load(Ordering::Relaxed))).unwrap_or(0.0);
@@ -1155,13 +2037,17 @@ mod tests {
     fn unlocked_end_to_end() {
         let play_ding = || {
             std::thread::spawn(|| {
-                let _ = Command::new("powershell")
-                    .args([
-                        "-NoProfile",
-                        "-Command",
-                        "(New-Object Media.SoundPlayer 'C:\\Windows\\Media\\Windows Ding.wav').PlaySync()",
-                    ])
-                    .status();
+                let mut cmd = Command::new("powershell");
+                cmd.args([
+                    "-NoProfile",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    "(New-Object Media.SoundPlayer 'C:\\Windows\\Media\\Windows Ding.wav').PlaySync()",
+                ]);
+                #[cfg(windows)]
+                cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+                let _ = cmd.status();
             })
         };
 
@@ -1187,7 +2073,7 @@ mod tests {
             return;
         }
         let rstate = RecordingState(Mutex::new(None));
-        let r_start = start_recording_impl(&rstate, None, Some(true), Some(true), Some(10))
+        let r_start = start_recording_impl(&rstate, None, Some(true), Some(true), Some(10), None)
             .expect("开始录屏失败");
         println!("video start: {}；{}", r_start.system_audio_message, r_start.mic_message);
         let player = play_ding();

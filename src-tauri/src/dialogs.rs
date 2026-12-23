@@ -11,11 +11,25 @@ fn wide(s: &str) -> Vec<u16> {
 pub fn pick_image_files(multi: bool) -> Result<Vec<String>, String> {
     #[cfg(windows)]
     {
-        pick_image_files_win(multi)
+        pick_files_win(multi, false)
     }
     #[cfg(not(windows))]
     {
         let _ = multi;
+        Err("文件对话框仅支持 Windows".into())
+    }
+}
+
+/// 选择任意单个文件（AI 链接包发大文件用）；取消返回 None
+#[tauri::command(async)]
+pub fn pick_any_file() -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        let files = pick_files_win(false, true)?;
+        Ok(files.into_iter().next())
+    }
+    #[cfg(not(windows))]
+    {
         Err("文件对话框仅支持 Windows".into())
     }
 }
@@ -35,17 +49,23 @@ pub fn pick_save_path(default_name: String, extension: String) -> Result<Option<
 }
 
 #[cfg(windows)]
-fn pick_image_files_win(multi: bool) -> Result<Vec<String>, String> {
+fn pick_files_win(multi: bool, any_file: bool) -> Result<Vec<String>, String> {
     use windows::core::PCWSTR;
     use windows::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, CommDlgExtendedError, OPENFILENAMEW, OFN_ALLOWMULTISELECT,
         OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
     };
 
-    let filter: Vec<u16> = "图片文件\0*.png;*.jpg;*.jpeg;*.webp;*.gif\0所有文件\0*.*\0\0"
+    let filter: Vec<u16> = if any_file {
+        "所有文件\0*.*\0\0".encode_utf16().collect()
+    } else {
+        "图片文件\0*.png;*.jpg;*.jpeg;*.webp;*.gif\0所有文件\0*.*\0\0"
+            .encode_utf16()
+            .collect()
+    };
+    let title: Vec<u16> = if any_file { "选择要发给 AI 的文件\0" } else { "选择图片\0" }
         .encode_utf16()
         .collect();
-    let title: Vec<u16> = "选择图片\0".encode_utf16().collect();
     let mut buf = vec![0u16; 65536];
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,

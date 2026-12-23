@@ -10,6 +10,7 @@ pub use screen::{
 };
 pub use longshot::{stitch_files, StitchResult};
 pub use overlay::{
-    close_overlay, crop_frozen, open_overlay, overlay_payload, overlay_status, OverlayState,
+    close_overlay, crop_frozen, open_overlay, overlay_payload, overlay_ready, overlay_status,
+    OverlayState,
 };
 pub use autoscroll::{auto_scroll_step, ScrollStepResult};

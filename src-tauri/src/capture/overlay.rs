@@ -3,6 +3,7 @@
 use base64::Engine;
 use serde::Serialize;
 use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, State,
@@ -22,6 +23,34 @@ pub struct OverlayFrozen {
 }
 
 pub struct OverlayState(pub Mutex<Option<OverlayFrozen>>);
+
+/// 覆盖层看门狗：每次打开记一代号，前端冻结图上屏后调 overlay_ready 确认；
+/// 4 秒内没确认（图没上屏/前端卡死/事件丢失）就自动关覆盖层恢复主窗，
+/// 绝不让全屏置顶窗把用户困住（Alt+Tab 都切不走）。
+static OVERLAY_GEN: AtomicU64 = AtomicU64::new(0);
+static OVERLAY_ACK: AtomicBool = AtomicBool::new(true);
+
+/// 前端冻结图已上屏确认，停掉看门狗
+#[tauri::command]
+pub fn overlay_ready() {
+    OVERLAY_ACK.store(true, Ordering::SeqCst);
+}
+
+/// 覆盖层失败统一恢复：关覆盖层、清冻结图、恢复主窗、提示用户
+fn restore_after_failure(app: &AppHandle, msg: &str) {
+    OVERLAY_GEN.fetch_add(1, Ordering::SeqCst);
+    OVERLAY_ACK.store(true, Ordering::SeqCst);
+    if let Some(w) = app.get_webview_window("overlay") {
+        let _ = w.hide();
+    }
+    if let Ok(mut g) = app.state::<OverlayState>().0.lock() {
+        *g = None;
+    }
+    let _ = app.emit_to("overlay", "overlay-clear", ());
+    crate::platform::show_main(app);
+    crate::aux_windows::show_record_bar_if_recording(app);
+    let _ = app.emit_to("main", "tray-toast", msg.to_string());
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,17 +100,36 @@ fn cursor_position() -> Option<(i32, i32)> {
     None
 }
 
-/// 打开覆盖层：冻结光标所在显示器画面，显示全屏透明置顶选区窗口，返回冻结画面数据
-///
-/// 必须 async：Windows 上在同步 command 里调用 WebviewWindowBuilder::build() 会死锁主线程（Tauri v2 已知问题）。
+/// 打开覆盖层：先抓冻结图成功才显示覆盖层；任何一步失败都恢复主窗并报错，
+/// 不出覆盖层、也不把自身窗口藏没让用户找不到程序。
 #[tauri::command]
 pub async fn open_overlay(
     app: AppHandle,
     state: State<'_, OverlayState>,
     mode: Option<String>,
 ) -> Result<OverlayPayload, String> {
+    match open_overlay_inner(&app, &state, mode).await {
+        Ok(p) => Ok(p),
+        Err(e) => {
+            restore_after_failure(&app, &format!("截屏准备失败，已取消（{}）", e));
+            Err(e)
+        }
+    }
+}
+
+/// 必须 async：Windows 上在同步 command 里调用 WebviewWindowBuilder::build() 会死锁主线程（Tauri v2 已知问题）。
+async fn open_overlay_inner(
+    app: &AppHandle,
+    state: &State<'_, OverlayState>,
+    mode: Option<String>,
+) -> Result<OverlayPayload, String> {
     let mode = match mode.as_deref() {
         Some("ocr") => "ocr".to_string(),
+        // 区域长截图：选区后回传矩形给主窗，主窗逐屏抓该区域 + 区域中心滚动 + 拼接
+        // 方向不在入口选：框选确认后点框边四箭头（上下左右）定滚动方向
+        Some("long") | Some("long-vertical") | Some("long-horizontal") => "long".to_string(),
+        // 固定区域鼠标画：选区后只回传矩形给主窗回填预设坐标，不截屏
+        Some("preset") => "preset".to_string(),
         _ => "crop".to_string(),
     };
     let monitors = Monitor::all().map_err(|e| format!("枚举显示器失败: {}", e))?;
@@ -102,9 +150,41 @@ pub async fn open_overlay(
 
     let mx = monitor.x().unwrap_or(0);
     let my = monitor.y().unwrap_or(0);
-    let img = monitor
-        .capture_image()
-        .map_err(|e| format!("截取显示器画面失败: {}", e))?;
+    // 重影根因（第4项）：旧流程先抓屏、后藏小窗，且主窗只靠前端 hide()+180ms，
+    // DWM 未合成完 / DXGI 吐缓存帧时，冻结图里带着主窗/小窗的残影，覆盖层
+    // 再把这张图铺满全屏，看起来就是中央背景有截图重影。这里与整屏截取
+    // 同口径：先藏全部自身窗口（含旧覆盖层、录屏悬浮条）→ 轮询确认不可见
+    // → 等合成落定 → 丢弃第一帧 → 再抓正式冻结帧。
+    for label in ["overlay", "main", "tray", "countdown", "flash", "recordbar"] {
+        if let Some(w) = app.get_webview_window(label) {
+            let _ = w.hide();
+        }
+    }
+    crate::platform::refresh_tray_menu(app);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+    loop {
+        let any_visible = ["overlay", "main", "tray", "countdown", "flash", "recordbar"]
+            .iter()
+            .any(|label| {
+                app.get_webview_window(label)
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(false)
+            });
+        if !any_visible || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(220));
+    let _ = monitor.capture_image();
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let img = match monitor.capture_image() {
+        Ok(img) => img,
+        Err(e) => {
+            crate::aux_windows::show_record_bar_if_recording(app);
+            return Err(format!("截取显示器画面失败: {}", e));
+        }
+    };
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
         return Err("截取到的画面尺寸为 0".into());
@@ -133,13 +213,9 @@ pub async fn open_overlay(
         guard.as_ref().unwrap().payload()
     };
 
-    // 冻结前隐藏批次托盘浮窗，避免把它截进图里
-    if let Some(t) = app.get_webview_window("tray") {
-        let _ = t.hide();
-    }
     let win = match app.get_webview_window("overlay") {
         Some(w) => w,
-        None => WebviewWindowBuilder::new(&app, "overlay", WebviewUrl::App("index.html".into()))
+        None => WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("index.html".into()))
             .title("框选截屏")
             .decorations(false)
             .transparent(true)
@@ -156,9 +232,28 @@ pub async fn open_overlay(
         .map_err(|e| format!("定位覆盖层失败: {}", e))?;
     win.set_size(Size::Physical(PhysicalSize::new(w, h)))
         .map_err(|e| format!("设置覆盖层尺寸失败: {}", e))?;
+    // 先发新冻结图再显示：前端收到后立刻换新图上屏，不闪上一张截图；
+    // 显示后再发一次防事件丢失（前端按指纹去重，不会重置选区）
+    let gen = OVERLAY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    OVERLAY_ACK.store(false, Ordering::SeqCst);
+    let _ = app.emit_to("overlay", "overlay-show", payload.clone());
     win.show().map_err(|e| format!("显示覆盖层失败: {}", e))?;
     let _ = win.set_focus();
     let _ = app.emit_to("overlay", "overlay-show", payload.clone());
+    // 看门狗：4 秒内前端没确认冻结图上屏，自动关覆盖层恢复主窗
+    let app2 = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(4000));
+        if OVERLAY_GEN.load(Ordering::SeqCst) == gen && !OVERLAY_ACK.load(Ordering::SeqCst) {
+            let visible = app2
+                .get_webview_window("overlay")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            if visible {
+                restore_after_failure(&app2, "截屏准备失败，已取消");
+            }
+        }
+    });
     Ok(payload)
 }
 
@@ -204,12 +299,17 @@ pub fn crop_frozen(
 /// 取消/完成选择后隐藏覆盖层，并释放冻结大图内存
 #[tauri::command]
 pub fn close_overlay(app: AppHandle, state: State<'_, OverlayState>) -> Result<(), String> {
+    OVERLAY_GEN.fetch_add(1, Ordering::SeqCst);
+    OVERLAY_ACK.store(true, Ordering::SeqCst);
     if let Some(w) = app.get_webview_window("overlay") {
         let _ = w.hide();
     }
     if let Ok(mut g) = state.0.lock() {
         *g = None;
     }
+    // 通知前端清掉冻结图/标注，下次打开不闪旧截图；录屏中则恢复悬浮条
+    let _ = app.emit_to("overlay", "overlay-clear", ());
+    crate::aux_windows::show_record_bar_if_recording(&app);
     Ok(())
 }
 

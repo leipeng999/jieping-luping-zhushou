@@ -1,6 +1,6 @@
-// 云端转写引擎（可选）：腾讯云「一句话识别」SentenceRecognition
+// 云端转写引擎（可选）：腾讯云「一句话识别」SentenceRecognition / 通用 OpenAI 兼容转写（openai_compat）
 // 思路借自本机的「转录助手」：音频按 55 秒切段逐段识别再拼接（单句上限 60 秒、上传大小有限）
-// 只有把转写引擎设为 cloud 时音频片段才会出网；默认 local（本地 whisper.cpp，全程离线）
+// 只有把转写引擎设为 cloud / openai 时音频片段才会出网；默认 local（本地 whisper.cpp，全程离线）
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use serde::Serialize;
@@ -15,11 +15,16 @@ const HOST: &str = "asr.tencentcloudapi.com";
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct AsrConfig {
+    /// local | cloud | openai
     pub engine: String,
     pub secret_id: String,
     pub has_secret_key: bool,
     pub region: String,
     pub engine_type: String,
+    /// 通用接口（engine = "openai" 时用，存 config 的 asrOpenai 段；Key 只报有无、不回传明文）
+    pub openai_base_url: String,
+    pub openai_model: String,
+    pub has_openai_api_key: bool,
 }
 
 pub(crate) struct CloudCred {
@@ -53,8 +58,25 @@ fn cfg_str(v: &serde_json::Value, key: &str) -> String {
     v.get(key).and_then(|x| x.as_str()).unwrap_or("").trim().to_string()
 }
 
+fn norm_asr_engine(raw: &str) -> &'static str {
+    match raw.trim().to_lowercase().as_str() {
+        "cloud" => "cloud",
+        "openai" => "openai",
+        _ => "local",
+    }
+}
+
+fn openai_section_str(v: &serde_json::Value, key: &str) -> String {
+    v.get("asrOpenai")
+        .and_then(|x| x.get(key))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
 fn config_to_public(v: &serde_json::Value) -> AsrConfig {
-    let engine = if cfg_str(v, "asrEngine") == "cloud" { "cloud" } else { "local" };
+    let engine = norm_asr_engine(&cfg_str(v, "asrEngine"));
     let region = {
         let r = cfg_str(v, "tencentRegion");
         if r.is_empty() { "ap-guangzhou".to_string() } else { r }
@@ -69,21 +91,29 @@ fn config_to_public(v: &serde_json::Value) -> AsrConfig {
         has_secret_key: !cfg_str(v, "tencentSecretKey").is_empty(),
         region,
         engine_type,
+        openai_base_url: openai_section_str(v, "baseUrl"),
+        openai_model: openai_section_str(v, "model"),
+        has_openai_api_key: !openai_section_str(v, "apiKey").is_empty(),
     }
 }
 
-/// 取当前引擎：显式参数优先，其次 config.json 的 asrEngine，默认 local
+/// 取当前引擎：显式参数优先，其次 config.json 的 asrEngine，默认 local（local | cloud | openai）
 pub(crate) fn resolve_engine_with(arg: Option<String>, cfg_engine: &str) -> String {
     let a = arg.unwrap_or_default().trim().to_lowercase();
     if !a.is_empty() {
-        return if a == "cloud" { a } else { "local".to_string() };
+        return norm_asr_engine(&a).to_string();
     }
-    if cfg_engine == "cloud" { "cloud".to_string() } else { "local".to_string() }
+    norm_asr_engine(cfg_engine).to_string()
 }
 
 pub(crate) fn resolve_engine(arg: Option<String>) -> String {
-    let cfg_engine = if cfg_str(&read_cfg(), "asrEngine") == "cloud" { "cloud" } else { "local" };
-    resolve_engine_with(arg, cfg_engine)
+    let cfg_engine = cfg_str(&read_cfg(), "asrEngine");
+    resolve_engine_with(arg, &cfg_engine)
+}
+
+/// 通用接口转写配置（config 的 asrOpenai 段，含 Key 明文，仅后端内部使用）
+pub(crate) fn openai_cfg() -> crate::settings::OpenAiCompatSettings {
+    crate::settings::get_settings_in(&cfg_path()).asr_openai
 }
 
 pub(crate) fn cloud_cred() -> Result<CloudCred, String> {
@@ -116,14 +146,17 @@ pub fn set_asr_config(
     secret_key: Option<String>,
     region: Option<String>,
     engine_type: Option<String>,
+    // 通用接口（engine = "openai"）：base_url/model 传了就存（可清空）；api_key 传空表示保持已保存的不变
+    openai_base_url: Option<String>,
+    openai_api_key: Option<String>,
+    openai_model: Option<String>,
 ) -> Result<AsrConfig, String> {
     let mut v = read_cfg();
     if !v.is_object() {
         v = serde_json::json!({});
     }
     let obj = v.as_object_mut().ok_or_else(|| "配置格式异常".to_string())?;
-    let eng = engine.trim().to_lowercase();
-    obj.insert("asrEngine".into(), serde_json::json!(if eng == "cloud" { "cloud" } else { "local" }));
+    obj.insert("asrEngine".into(), serde_json::json!(norm_asr_engine(&engine)));
     if let Some(sid) = secret_id {
         let t = sid.trim();
         if !t.is_empty() {
@@ -146,6 +179,29 @@ pub fn set_asr_config(
         let t = e.trim();
         if !t.is_empty() {
             obj.insert("tencentEngineType".into(), serde_json::json!(t));
+        }
+    }
+    // 通用接口段 asrOpenai：与 settings 的同名字段共用一份存储
+    if openai_base_url.is_some() || openai_api_key.is_some() || openai_model.is_some() {
+        if !obj.get("asrOpenai").map(|x| x.is_object()).unwrap_or(false) {
+            obj.insert("asrOpenai".into(), serde_json::json!({}));
+        }
+        if let Some(sec) = obj.get_mut("asrOpenai").and_then(|x| x.as_object_mut()) {
+            if let Some(b) = openai_base_url {
+                sec.insert(
+                    "baseUrl".into(),
+                    serde_json::json!(b.trim().trim_end_matches('/')),
+                );
+            }
+            if let Some(k) = openai_api_key {
+                let t = k.trim();
+                if !t.is_empty() {
+                    sec.insert("apiKey".into(), serde_json::json!(t));
+                }
+            }
+            if let Some(m) = openai_model {
+                sec.insert("model".into(), serde_json::json!(m.trim()));
+            }
         }
     }
     write_cfg(&v)?;
@@ -214,14 +270,14 @@ pub fn wrap_wav(pcm: &WavPcm, data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn sec_to_byte(pcm: &WavPcm, sec: f64) -> usize {
+pub(crate) fn sec_to_byte(pcm: &WavPcm, sec: f64) -> usize {
     let block = (pcm.channels as u32 * pcm.bits as u32 / 8).max(1) as usize;
     let per_sec = pcm.sample_rate as f64 * block as f64;
     let raw = (sec.max(0.0) * per_sec) as usize;
     (raw / block) * block
 }
 
-fn join_pieces(parts: &[String]) -> String {
+pub(crate) fn join_pieces(parts: &[String]) -> String {
     let mut out = String::new();
     for p in parts {
         let t = p.trim();
@@ -292,7 +348,7 @@ fn build_auth(secret_id: &str, secret_key: &str, body: &str, ts: u64, date: &str
 }
 
 /// 识别一段 WAV 字节（≤55 秒）→ 文字。参数名按腾讯云文档是 EngSerViceType（不是 EngineModelType）
-fn recognize_wav(cred: &CloudCred, wav: &[u8]) -> Result<String, String> {
+pub(crate) fn recognize_wav(cred: &CloudCred, wav: &[u8]) -> Result<String, String> {
     let data = base64::engine::general_purpose::STANDARD.encode(wav);
     let payload = serde_json::json!({
         "EngSerViceType": cred.engine_type,
@@ -444,6 +500,9 @@ mod tests {
         assert_eq!(resolve_engine_with(Some("".into()), "cloud"), resolve_engine_with(None, "cloud"));
         assert_eq!(resolve_engine_with(None, ""), "local");
         assert_eq!(resolve_engine_with(None, "cloud"), "cloud");
+        assert_eq!(resolve_engine_with(Some("openai".into()), "local"), "openai");
+        assert_eq!(resolve_engine_with(None, "openai"), "openai");
+        assert_eq!(resolve_engine_with(Some("garbage".into()), "cloud"), "local");
     }
 
     /// 真实联网冒烟（默认忽略）：验证本机密钥下 ASR 的 TC3 签名能被接受；cargo test live_asr -- --ignored --nocapture

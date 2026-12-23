@@ -1,7 +1,7 @@
 [package]
 name = "screen-annotator"
-version = "0.6.0"
-description = "截屏标注工具 - Windows 优先的截屏批注工具"
+version = "0.6.1"
+description = "截屏助手 - Windows 优先的截屏批注与录屏工具"
 authors = ["local"]
 edition = "2021"
 rust-version = "1.77.2"
@@ -37,6 +37,9 @@ sha2 = "0.10"
 hmac = "0.12"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 tauri-plugin-single-instance = "2"
+# 二维码/条形码解码：ZXing 纯 Rust 移植（Apache-2.0），只开解码+全格式+多码识别，
+# 不开编码/图片格式全家桶；首次编译需联网下载该依赖（约数 MB 源码）
+rxing = { version = "0.9", default-features = false, features = ["image", "encoding_rs", "decoders", "full_barcode_format_support", "multi_barcode_readers"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -50,6 +53,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Ole",
     "Win32_System_Memory",
+    "Win32_System_DataExchange",
     "Win32_System_SystemServices",
     "Win32_Graphics_Gdi",
     "Media_Ocr",

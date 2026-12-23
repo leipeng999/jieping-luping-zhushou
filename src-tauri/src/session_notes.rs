@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -17,6 +19,12 @@ pub struct MarkRecord {
     pub region: Option<[i32; 4]>,
     pub text: String,
     pub created_at_ms: i64,
+    /// 段标记（有头有尾）：true=新版段标记；旧版点标记缺此字段，默认 false 不丢
+    #[serde(default)]
+    pub segment: bool,
+    /// 段结尾（秒，录制时间轴）；段标记未标结尾时为 None
+    #[serde(default)]
+    pub end_sec: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -32,6 +40,8 @@ pub struct MarkItem {
     pub height: u32,
     pub region: Option<[i32; 4]>,
     pub text: String,
+    pub segment: bool,
+    pub end_sec: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -110,6 +120,8 @@ fn to_items(marks: &[MarkRecord]) -> Vec<MarkItem> {
             height: m.height,
             region: m.region,
             text: m.text,
+            segment: m.segment,
+            end_sec: m.end_sec,
         })
         .collect()
 }
@@ -122,8 +134,49 @@ fn add_mark_impl(
     text: Option<String>,
 ) -> Result<MarkItem, String> {
     let (dir, started_at_ms) = crate::recording::active_ctx(state)?;
+    create_mark(&dir, started_at_ms, rect, text, false, true)
+}
+
+/// 新建一条标记：segment=true 为段标记开头（end_sec=None 等下一次按标记补结尾）；
+/// screenshot=false（纯录音）不截屏，图路径留空
+fn create_mark(
+    dir: &Path,
+    started_at_ms: i64,
+    rect: Option<[i32; 4]>,
+    text: Option<String>,
+    segment: bool,
+    screenshot: bool,
+) -> Result<MarkItem, String> {
     let now_ms = chrono::Local::now().timestamp_millis();
     let time_sec = ((now_ms - started_at_ms).max(0) as f64) / 1000.0;
+    if !screenshot {
+        let mut marks = load_marks_raw(dir);
+        let seq = marks.len() + 1;
+        let mut id = format!("m_{:03}", seq);
+        let mut bump = 0;
+        while marks.iter().any(|m| m.id == id) {
+            bump += 1;
+            id = format!("m_{:03}_{}", seq, bump);
+        }
+        marks.push(MarkRecord {
+            id: id.clone(),
+            time_sec,
+            full_path: String::new(),
+            thumb_path: String::new(),
+            width: 0,
+            height: 0,
+            region: rect,
+            text: text.unwrap_or_default(),
+            created_at_ms: now_ms,
+            segment,
+            end_sec: None,
+        });
+        save_marks_raw(dir, &mut marks)?;
+        return to_items(&marks)
+            .into_iter()
+            .find(|m| m.id == id)
+            .ok_or_else(|| "标记保存后未找到".to_string());
+    }
 
     let monitors = xcap::Monitor::all().map_err(|e| format!("枚举显示器失败: {}", e))?;
     let monitor = monitors
@@ -134,7 +187,7 @@ fn add_mark_impl(
     let img = monitor.capture_image().map_err(|e| format!("截取标记画面失败: {}", e))?;
     let (w, h) = img.dimensions();
 
-    let mut marks = load_marks_raw(&dir);
+    let mut marks = load_marks_raw(dir);
     let seq = marks.len() + 1;
     let mut id = format!("m_{:03}", seq);
     let mut bump = 0;
@@ -176,9 +229,11 @@ fn add_mark_impl(
         region: rect,
         text: text.unwrap_or_default(),
         created_at_ms: now_ms,
+        segment,
+        end_sec: None,
     };
     marks.push(rec);
-    save_marks_raw(&dir, &mut marks)?;
+    save_marks_raw(dir, &mut marks)?;
     let item = to_items(&marks)
         .into_iter()
         .find(|m| m.id == id)
@@ -195,25 +250,138 @@ pub fn add_mark(
     add_mark_impl(&state, rect, text)
 }
 
-/// 托盘菜单「打标记（录制中）」：给当前主屏画面打一个无文字标记，并广播给托盘/主窗
-pub fn add_mark_from_tray(app: &tauri::AppHandle) {
-    use tauri::{Emitter, Manager};
-    let res = match app.try_state::<crate::recording::RecordingState>() {
-        Some(s) => add_mark_impl(&s, None, None),
-        None => Err("录屏状态不可用".to_string()),
+/// 轻提示音（不弹屏、不进录屏画面；注意开系统声录制时提示音会进系统声轨）
+/// kind: 0=标开头（MB_OK），1=标结尾（MB_ICONASTERISK，音色不同听得出），2=没录制提醒（MB_ICONEXCLAMATION）
+#[cfg(windows)]
+fn mark_beep(kind: u32) {
+    #[link(name = "user32")]
+    extern "system" {
+        #[link_name = "MessageBeep"]
+        fn message_beep(u_type: u32) -> i32;
+    }
+    let t = match kind {
+        1 => 0x0000_0040,
+        2 => 0x0000_0030,
+        _ => 0,
     };
-    match res {
-        Ok(item) => {
-            let _ = app.emit("mark-added", &item);
-            let _ = app.emit(
-                "tray-toast",
-                format!("已打标记 #{}（{:.1}s）", item.index, item.time_sec),
-            );
+    unsafe {
+        let _ = message_beep(t);
+    }
+}
+#[cfg(not(windows))]
+fn mark_beep(_kind: u32) {}
+
+/// 当前正在标记的段（段标记且未标结尾）：返回 (第几段, 开头秒)；录制悬浮条红点计时用
+pub fn open_segment(dir: &Path) -> Option<(usize, f64)> {
+    let items = to_items(&load_marks_raw(dir));
+    let segs: Vec<&MarkItem> = items.iter().filter(|m| m.segment).collect();
+    segs.iter()
+        .enumerate()
+        .find(|(_, m)| m.end_sec.is_none())
+        .map(|(i, m)| (i + 1, m.time_sec))
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkToggle {
+    pub item: MarkItem,
+    /// true=刚标了开头，false=刚标完结尾
+    pub opened: bool,
+    /// 第几段（只数段标记）
+    pub seg_index: usize,
+    pub duration_sec: Option<f64>,
+    pub message: String,
+}
+
+/// 按一次标记：没有未结尾的段就标开头，有就补结尾。录屏带截图，纯录音不截。
+fn toggle_segment(dir: &Path, started_at_ms: i64, screenshot: bool) -> Result<MarkToggle, String> {
+    let now_ms = chrono::Local::now().timestamp_millis();
+    let now_sec = ((now_ms - started_at_ms).max(0) as f64) / 1000.0;
+    let mut marks = load_marks_raw(dir);
+    if let Some(pos) = marks.iter().position(|m| m.segment && m.end_sec.is_none()) {
+        let start = marks[pos].time_sec;
+        let end = now_sec.max(start + 0.1);
+        marks[pos].end_sec = Some(end);
+        let id = marks[pos].id.clone();
+        save_marks_raw(dir, &mut marks)?;
+        let items = to_items(&marks);
+        let seg_index = items
+            .iter()
+            .filter(|m| m.segment)
+            .position(|m| m.id == id)
+            .map(|i| i + 1)
+            .unwrap_or(1);
+        let item = items
+            .into_iter()
+            .find(|m| m.id == id)
+            .ok_or_else(|| "标记保存后未找到".to_string())?;
+        let dur = end - start;
+        return Ok(MarkToggle {
+            item,
+            opened: false,
+            seg_index,
+            duration_sec: Some(dur),
+            message: format!("已标完第 {} 段，共 {:.0} 秒", seg_index, dur),
+        });
+    }
+    let item = create_mark(dir, started_at_ms, None, None, true, screenshot)?;
+    let items = to_items(&load_marks_raw(dir));
+    let seg_index = items
+        .iter()
+        .filter(|m| m.segment)
+        .position(|m| m.id == item.id)
+        .map(|i| i + 1)
+        .unwrap_or(1);
+    Ok(MarkToggle {
+        message: format!("正在标记第 {} 段，再按一次标结尾", seg_index),
+        item,
+        opened: true,
+        seg_index,
+        duration_sec: None,
+    })
+}
+
+fn add_mark_and_notify(app: &tauri::AppHandle) {
+    use tauri::{Emitter, Manager};
+    // 录屏优先，其次纯录音；都没录就明确提示，不静默
+    let ctx: Option<(PathBuf, i64, bool)> = app
+        .try_state::<crate::recording::RecordingState>()
+        .and_then(|s| crate::recording::active_ctx(&s).ok())
+        .map(|(d, t)| (d, t, true))
+        .or_else(|| {
+            app.try_state::<crate::recording::AudioRecordingState>()
+                .and_then(|s| crate::recording::active_audio_ctx(&s).ok())
+                .map(|(d, t)| (d, t, false))
+        });
+    let Some((dir, started_at_ms, screenshot)) = ctx else {
+        mark_beep(2);
+        crate::platform::show_main(app);
+        let _ = app.emit("tray-toast", "还没开始录制，先录制再标记");
+        return;
+    };
+    match toggle_segment(&dir, started_at_ms, screenshot) {
+        Ok(t) => {
+            mark_beep(if t.opened { 0 } else { 1 });
+            let _ = app.emit("mark-added", &t.item);
+            let _ = app.emit("mark-segment", &t);
+            let _ = app.emit("tray-toast", t.message.clone());
         }
         Err(e) => {
+            mark_beep(2);
             let _ = app.emit("tray-toast", format!("打标记失败：{}", e));
         }
     }
+}
+
+/// 托盘菜单「打标记」：与热键同一逻辑（标开头/标结尾+提示音）
+pub fn add_mark_from_tray(app: &tauri::AppHandle) {
+    add_mark_and_notify(app);
+}
+
+/// 全局热键打标记（默认 Alt+M）：录制中标开头/结尾并提示；
+/// 没在录制时明确弹一句「还没开始录制」，不静默
+pub fn add_mark_from_hotkey(app: &tauri::AppHandle) {
+    add_mark_and_notify(app);
 }
 
 #[tauri::command]
@@ -439,9 +607,11 @@ pub fn transcribe_session(
     let texts: Vec<String>;
     let transcript: String;
 
-    if eng == "cloud" {
-        // 云端引擎：按标记区间分别识别（每段内部再按 55 秒切分），时间轴直接用音轨时间
-        let cred = crate::voice::cloud_asr::cloud_cred()?;
+    if eng == "cloud" || eng == "openai" {
+        // 云端/通用接口引擎：按标记区间分别识别，时间轴直接用音轨时间
+        let cred = if eng == "cloud" { Some(crate::voice::cloud_asr::cloud_cred()?) } else { None };
+        let ocfg = crate::voice::cloud_asr::openai_cfg();
+        let lang_ref = language.as_deref();
         let bytes = fs::read(&audio).map_err(|e| format!("读取音频失败: {}", e))?;
         let pcm = crate::voice::cloud_asr::parse_wav(&bytes)?;
         let audio_dur = {
@@ -449,7 +619,7 @@ pub fn transcribe_session(
             if pcm.sample_rate == 0 || block <= 0.0 { 0.0 } else { pcm.data.len() as f64 / (pcm.sample_rate as f64 * block) }
         };
         if times.is_empty() {
-            let (full, _n) = crate::voice::cloud_asr::transcribe_wav_range(&pcm, 0.0, f64::MAX, &cred)?;
+            let (full, _n) = match &cred { Some(c) => crate::voice::cloud_asr::transcribe_wav_range(&pcm, 0.0, f64::MAX, c)?, None => crate::openai_compat::transcribe_wav_range(&ocfg, &pcm, 0.0, f64::MAX, lang_ref)? };
             intro = full.clone();
             texts = Vec::new();
             transcript = full;
@@ -458,13 +628,17 @@ pub fn transcribe_session(
             for t in &times {
                 bounds.push((t + lead_sec).clamp(0.0, audio_dur));
             }
-            let (i_text, _n) = crate::voice::cloud_asr::transcribe_wav_range(&pcm, 0.0, bounds[0], &cred)?;
+            let (i_text, _n) = match &cred { Some(c) => crate::voice::cloud_asr::transcribe_wav_range(&pcm, 0.0, bounds[0], c)?, None => crate::openai_compat::transcribe_wav_range(&ocfg, &pcm, 0.0, bounds[0], lang_ref)? };
             intro = i_text;
             let mut seg_texts: Vec<String> = Vec::with_capacity(times.len());
             for i in 0..times.len() {
                 let st = bounds[i];
-                let en = if i + 1 < times.len() { bounds[i + 1] } else { audio_dur };
-                let (t, _n) = crate::voice::cloud_asr::transcribe_wav_range(&pcm, st, en.max(st), &cred)?;
+                let en = match marks[i].end_sec {
+                    Some(e) if marks[i].segment => (e + lead_sec).clamp(st, audio_dur.max(st)),
+                    _ if i + 1 < times.len() => bounds[i + 1],
+                    _ => audio_dur,
+                };
+                let (t, _n) = match &cred { Some(c) => crate::voice::cloud_asr::transcribe_wav_range(&pcm, st, en.max(st), c)?, None => crate::openai_compat::transcribe_wav_range(&ocfg, &pcm, st, en.max(st), lang_ref)? };
                 seg_texts.push(t);
             }
             let mut parts: Vec<String> = vec![intro.clone()];
@@ -489,14 +663,17 @@ pub fn transcribe_session(
         }
         let lang = language.unwrap_or_else(|| "zh".into());
         let prefix = d.join("asr_notes");
-        let out = Command::new(&bin)
-            .arg("-m").arg(&mdl)
+        let mut cmd = Command::new(&bin);
+        cmd.arg("-m").arg(&mdl)
             .arg("-f").arg(&audio)
             .arg("-l").arg(&lang)
             .arg("-t").arg("4")
             .arg("-bs").arg("4")
             .arg("-ojf")
-            .arg("-of").arg(&prefix)
+            .arg("-of").arg(&prefix);
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW：转写时不弹黑窗口
+        let out = cmd
             .output()
             .map_err(|e| format!("启动 whisper.cpp 失败: {}", e))?;
         let json_path = prefix.with_extension("json");
@@ -529,7 +706,11 @@ pub fn transcribe_session(
     let mut notes = Vec::new();
     let mut withheld = 0usize;
     for (i, m) in marks.iter().enumerate() {
-        let end = if i + 1 < marks.len() { marks[i + 1].time_sec } else { duration.max(m.time_sec) };
+        let end = match m.end_sec {
+            Some(e) if m.segment => e,
+            _ if i + 1 < marks.len() => marks[i + 1].time_sec,
+            _ => duration.max(m.time_sec),
+        };
         let asr_text = texts.get(i).cloned().unwrap_or_default();
         let final_text = if m.text.trim().is_empty() { asr_text } else { m.text.clone() };
         if final_text.trim().is_empty() {
@@ -611,7 +792,11 @@ pub fn export_recording_notes(dir: String, include_video: Option<bool>) -> Resul
 
     let mut image_count = 0usize;
     for (i, m) in marks.iter().enumerate() {
-        let end = if i + 1 < marks.len() { marks[i + 1].time_sec } else { meta.duration_sec.max(m.time_sec) };
+        let end = match m.end_sec {
+            Some(e) if m.segment => e,
+            _ if i + 1 < marks.len() => marks[i + 1].time_sec,
+            _ => meta.duration_sec.max(m.time_sec),
+        };
         md.push_str(&format!("## 标记 {}（{} – {}）\n\n", i + 1, fmt_mmss(m.time_sec), fmt_mmss(end)));
         // 优先引用缩略图（带 region 上下文），否则全帧
         let src = if Path::new(&m.thumb_path).is_file() { &m.thumb_path } else { &m.full_path };
@@ -659,6 +844,259 @@ pub fn export_recording_notes(dir: String, include_video: Option<bool>) -> Resul
             image_count,
             if video_copied { "、附视频" } else { "" }
         ),
+    })
+}
+
+// ===== 按标记段切重点 =====
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CutSegmentFile {
+    pub index: usize,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub media_path: String,
+    pub text_path: String,
+    pub has_text: bool,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CutResult {
+    pub output_dir: String,
+    pub segments: Vec<CutSegmentFile>,
+    pub highlight_path: String,
+    pub message: String,
+}
+
+fn media_duration_sec(dir: &Path, media: &Path) -> f64 {
+    if let Some(d) = fs::read_to_string(dir.join("session.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("durationSec").and_then(|x| x.as_f64()))
+    {
+        if d > 0.0 {
+            return d;
+        }
+    }
+    // WAV 头估时长（纯录音旧会话没有 session.json 时）
+    if let Ok(bytes) = fs::read(media) {
+        if bytes.len() > 44 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+            let channels = u16::from_le_bytes([bytes[22], bytes[23]]) as f64;
+            let rate = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]) as f64;
+            let bits = u16::from_le_bytes([bytes[34], bytes[35]]) as f64;
+            let data_len = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) as f64;
+            let byte_rate = rate * channels * bits / 8.0;
+            if byte_rate > 0.0 {
+                return data_len / byte_rate;
+            }
+        }
+    }
+    0.0
+}
+
+fn run_ffmpeg_hidden(ffmpeg: &Path, args: &[String]) -> Result<(), String> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(args);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW：切段不闪黑窗口
+    let out = cmd.output().map_err(|e| format!("启动 ffmpeg 失败：{}", e))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let tail: String = err.chars().rev().take(400).collect::<String>().chars().rev().collect();
+        Err(format!("ffmpeg 切段失败：{}", tail.trim()))
+    }
+}
+
+/// 按标好的段（开头→结尾）切出每段媒体 + 文字，再拼重点合集。
+/// 只标了开头没标结尾的段：confirm_open_end=false 时返回 OPEN_SEGMENT: 前缀错误，
+/// 前端确认后带 true 再调，结尾按录制结束算。没有段标记不导空文件。
+#[tauri::command(async)]
+pub fn cut_mark_segments(
+    dir: String,
+    media_path: String,
+    confirm_open_end: Option<bool>,
+) -> Result<CutResult, String> {
+    let d = PathBuf::from(&dir);
+    if !d.is_dir() {
+        return Err("会话目录不存在".into());
+    }
+    let media = PathBuf::from(&media_path);
+    if !media.is_file() {
+        return Err("原文件不存在，无法切段".into());
+    }
+    let mut marks = load_marks_raw(&d);
+    marks.sort_by(|a, b| {
+        a.time_sec
+            .partial_cmp(&b.time_sec)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.created_at_ms.cmp(&b.created_at_ms))
+    });
+    let segs: Vec<&MarkRecord> = marks.iter().filter(|m| m.segment).collect();
+    if segs.is_empty() {
+        if marks.is_empty() {
+            return Err("还没有标记段：录制时按 Alt+M 标开头、再按一次标结尾，标好后再来切".into());
+        }
+        return Err("这条是旧版点标记（只有时间点、没有开头结尾），不能按段切；新录制时按 Alt+M 标开头、再按标结尾".into());
+    }
+    let duration = media_duration_sec(&d, &media);
+    // 组装每段起止；未结尾段需确认
+    let mut ranges: Vec<(f64, f64, &MarkRecord)> = Vec::new();
+    for (i, m) in segs.iter().enumerate() {
+        let start = m.time_sec.max(0.0);
+        let end = match m.end_sec {
+            Some(e) => e,
+            None => {
+                if !confirm_open_end.unwrap_or(false) {
+                    return Err(format!(
+                        "OPEN_SEGMENT:第 {} 段只标了开头、没标结尾。按录制结束（{}）当结尾切吗？",
+                        i + 1,
+                        fmt_mmss(duration.max(start))
+                    ));
+                }
+                if duration > start {
+                    duration
+                } else {
+                    return Err("读不到这条录制的总时长，无法给未结尾的段定结尾".into());
+                }
+            }
+        };
+        if end > start + 0.05 {
+            ranges.push((start, end, m));
+        }
+    }
+    if ranges.is_empty() {
+        return Err("标记段太短，没有可切的内容".into());
+    }
+    let ffmpeg = crate::recording::resolve_ffmpeg(None)
+        .ok_or_else(|| "未找到 ffmpeg.exe：请把 ffmpeg.exe 放到程序同目录后重试".to_string())?;
+    let is_video = media
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "mp4" | "mov" | "mkv" | "avi" | "webm"))
+        .unwrap_or(false);
+    let ext = if is_video { "mp4" } else { "wav" };
+    let id = d
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "session".into());
+    let mut out_dir = crate::app_info::export_dir().join(format!("重点段_{}", id));
+    let mut n = 1u32;
+    while out_dir.exists() {
+        out_dir = crate::app_info::export_dir().join(format!("重点段_{}_{}", id, n));
+        n += 1;
+    }
+    fs::create_dir_all(&out_dir).map_err(|e| format!("创建导出目录失败：{}", e))?;
+
+    let mut files: Vec<CutSegmentFile> = Vec::new();
+    let mut list_lines: Vec<String> = Vec::new();
+    for (i, (start, end, m)) in ranges.iter().enumerate() {
+        let idx = i + 1;
+        let name = format!(
+            "第{}段_{}-{}.{}",
+            idx,
+            fmt_mmss(*start).replace(':', "-"),
+            fmt_mmss(*end).replace(':', "-"),
+            ext
+        );
+        let dst = out_dir.join(&name);
+        let dur = end - start;
+        let mut args: Vec<String> = vec![
+            "-y".into(),
+            "-ss".into(),
+            format!("{:.3}", start),
+            "-i".into(),
+            media.to_string_lossy().to_string(),
+            "-t".into(),
+            format!("{:.3}", dur),
+        ];
+        if is_video {
+            // 重编码保证开头帧准确（流复制会从关键帧起、开头多带几秒）
+            args.extend([
+                "-c:v".into(), "libx264".into(),
+                "-preset".into(), "veryfast".into(),
+                "-crf".into(), "20".into(),
+                "-c:a".into(), "aac".into(),
+                "-movflags".into(), "+faststart".into(),
+            ]);
+        } else {
+            args.extend(["-c:a".into(), "pcm_s16le".into()]);
+        }
+        args.push(dst.to_string_lossy().to_string());
+        run_ffmpeg_hidden(&ffmpeg, &args)?;
+        if !dst.is_file() || fs::metadata(&dst).map(|x| x.len()).unwrap_or(0) == 0 {
+            return Err(format!("第 {} 段切出来是空文件，已停下", idx));
+        }
+        let text_name = format!("第{}段.txt", idx);
+        let text_path = out_dir.join(&text_name);
+        let has_text = !m.text.trim().is_empty();
+        let body = if has_text {
+            format!(
+                "第 {} 段（{} – {}，共 {:.0} 秒）\n\n{}\n",
+                idx,
+                fmt_mmss(*start),
+                fmt_mmss(*end),
+                dur,
+                m.text.trim()
+            )
+        } else {
+            format!(
+                "第 {} 段（{} – {}，共 {:.0} 秒）\n\n（未转写：先在历史里点「重新转写」或录屏讲解里点「分段转写」，再切段就会带上文字）\n",
+                idx,
+                fmt_mmss(*start),
+                fmt_mmss(*end),
+                dur
+            )
+        };
+        fs::write(&text_path, body).map_err(|e| format!("写入段文字失败：{}", e))?;
+        list_lines.push(format!(
+            "file '{}'",
+            dst.to_string_lossy().replace('\\', "/").replace('\'', "'\\''")
+        ));
+        files.push(CutSegmentFile {
+            index: idx,
+            start_sec: *start,
+            end_sec: *end,
+            media_path: dst.to_string_lossy().to_string(),
+            text_path: text_path.to_string_lossy().to_string(),
+            has_text,
+        });
+    }
+    // 重点合集：各段同编码参数，concat 流复制拼接
+    let highlight = out_dir.join(format!("重点合集.{}", ext));
+    if files.len() == 1 {
+        fs::copy(&files[0].media_path, &highlight).map_err(|e| format!("生成重点合集失败：{}", e))?;
+    } else {
+        let list_path = out_dir.join("concat.txt");
+        fs::write(&list_path, list_lines.join("\n")).map_err(|e| e.to_string())?;
+        let args: Vec<String> = vec![
+            "-y".into(),
+            "-f".into(), "concat".into(),
+            "-safe".into(), "0".into(),
+            "-i".into(), list_path.to_string_lossy().to_string(),
+            "-c".into(), "copy".into(),
+            highlight.to_string_lossy().to_string(),
+        ];
+        let r = run_ffmpeg_hidden(&ffmpeg, &args);
+        let _ = fs::remove_file(&list_path);
+        r?;
+    }
+    if !highlight.is_file() || fs::metadata(&highlight).map(|x| x.len()).unwrap_or(0) == 0 {
+        return Err("重点合集生成失败（空文件）".into());
+    }
+    let with_text = files.iter().filter(|f| f.has_text).count();
+    Ok(CutResult {
+        output_dir: out_dir.to_string_lossy().to_string(),
+        message: format!(
+            "已切 {} 段 + 重点合集（{} 段带文字），在导出目录「{}」",
+            files.len(),
+            with_text,
+            out_dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+        ),
+        segments: files,
+        highlight_path: highlight.to_string_lossy().to_string(),
     })
 }
 

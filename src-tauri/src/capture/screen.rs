@@ -309,10 +309,15 @@ pub fn copy_image_to_clipboard(data_url: String) -> Result<String, String> {
     ));
     fs::write(&tmp, &bytes).map_err(|e| format!("写临时 PNG 失败: {}", e))?;
     let script = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img=[System.Drawing.Image]::FromFile($env:ANNOT_IMG); [System.Windows.Forms.Clipboard]::SetImage($img); $img.Dispose()";
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-Command", script])
-        .env("ANNOT_IMG", &tmp)
-        .output();
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", script])
+        .env("ANNOT_IMG", &tmp);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW：复制图片不弹 PowerShell 黑窗口
+    }
+    let out = cmd.output();
     let _ = fs::remove_file(&tmp);
     match out {
         Ok(o) if o.status.success() => Ok("PNG 已写入系统剪贴板".into()),
