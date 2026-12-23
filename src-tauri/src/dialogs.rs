@@ -6,7 +6,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 选择一个或多个图片文件（PNG/JPG/WebP/GIF），返回绝对路径列表；取消返回空
+/// 选择一个或多个图片文件（PNG/JPG/WebP/BMP/GIF），返回绝对路径列表；取消返回空
 #[tauri::command(async)]
 pub fn pick_image_files(multi: bool) -> Result<Vec<String>, String> {
     #[cfg(windows)]
@@ -59,7 +59,7 @@ fn pick_files_win(multi: bool, any_file: bool) -> Result<Vec<String>, String> {
     let filter: Vec<u16> = if any_file {
         "所有文件\0*.*\0\0".encode_utf16().collect()
     } else {
-        "图片文件\0*.png;*.jpg;*.jpeg;*.webp;*.gif\0所有文件\0*.*\0\0"
+        "图片文件\0*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif\0所有文件\0*.*\0\0"
             .encode_utf16()
             .collect()
     };

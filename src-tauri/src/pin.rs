@@ -61,6 +61,11 @@ pub async fn pin_image(
         if h > mh * 0.88 { w *= (mh * 0.88) / h; h = mh * 0.88; }
         px = mx + ((mw - w) / 2.0).max(0.0);
         py = my + ((mh - h) / 2.0).max(0.0);
+        // 多张贴图按编号错开 28px：全叠在同一坐标时拖走上面一张，
+        // 下面还有一张一模一样的，看起来像拖不动（2026-12-23 真机）
+        let idx = label.strip_prefix("pin").and_then(|n| n.parse::<f64>().ok()).unwrap_or(1.0) - 1.0;
+        px = (px + idx * 28.0).min(mx + mw - w - 8.0).max(mx);
+        py = (py + idx * 28.0).min(my + mh - h - 8.0).max(my);
     }
     if let Ok(mut g) = state.0.lock() {
         g.insert(label.clone(), data_url);
@@ -138,7 +143,7 @@ fn lock_label(label: &str) -> Option<String> {
 
 /// 锁定一张贴图：贴图像壁纸贴死桌面，鼠标穿透点到下面的东西，
 /// 悬停不出工具条、不能移动/缩放/编辑。整窗穿透后窗内任何按钮都点不到，
-/// 所以解锁入口是独立小锁窗（28x28、置顶、半透明图标）贴在贴图右上角。
+/// 所以解锁入口是独立小锁窗（36x36、置顶、半透明图标）贴在贴图正中间，点它解锁。
 /// 必须 async：同步 command 里建窗会死锁主线程（同 pin_image）。
 #[tauri::command]
 pub async fn lock_pin(app: AppHandle, label: String) -> Result<(), String> {
@@ -149,7 +154,8 @@ pub async fn lock_pin(app: AppHandle, label: String) -> Result<(), String> {
     if let Some(old) = app.get_webview_window(&badge_label) {
         let _ = old.close();
     }
-    // 小锁贴在贴图右上角内侧（逻辑像素：28 大小 + 4 边距）
+    // 小锁贴在贴图正中间（逻辑像素 36x36）：锁定时贴图穿透不动，
+    // 小锁独立可点，点它解锁后才能移动；贴图本体其余区域照常穿透
     let sf = win.scale_factor().unwrap_or(1.0);
     let pos = win
         .outer_position()
@@ -157,8 +163,8 @@ pub async fn lock_pin(app: AppHandle, label: String) -> Result<(), String> {
     let size = win
         .outer_size()
         .map_err(|e| format!("读取贴图大小失败: {e}"))?;
-    let bx = (pos.x as f64 + size.width as f64) / sf - 32.0;
-    let by = pos.y as f64 / sf + 4.0;
+    let bx = (pos.x as f64 + size.width as f64 / 2.0) / sf - 18.0;
+    let by = (pos.y as f64 + size.height as f64 / 2.0) / sf - 18.0;
     let badge = WebviewWindowBuilder::new(&app, &badge_label, WebviewUrl::App("index.html".into()))
         .title("解锁贴图")
         .decorations(false)
@@ -170,7 +176,7 @@ pub async fn lock_pin(app: AppHandle, label: String) -> Result<(), String> {
         .focused(false)
         .visible(false)
         .content_protected(crate::settings::content_protection_enabled())
-        .inner_size(28.0, 28.0)
+        .inner_size(36.0, 36.0)
         .position(bx, by)
         .build()
         .map_err(|e| format!("创建小锁窗口失败: {e}"))?;

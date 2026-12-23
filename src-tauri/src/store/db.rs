@@ -542,8 +542,8 @@ fn import_asset_in(dir: &Path, src: &str) -> Result<AssetRecord, String> {
         .and_then(|s| s.to_str())
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
-    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
-        return Err("只支持导入 PNG / JPG / WebP / GIF 图片".into());
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif") {
+        return Err("只支持导入 PNG / JPG / WebP / BMP / GIF 图片".into());
     }
     let (w, h) = image::image_dimensions(p).map_err(|e| format!("不是有效图片: {}", e))?;
     if w == 0 || h == 0 {
@@ -552,15 +552,22 @@ fn import_asset_in(dir: &Path, src: &str) -> Result<AssetRecord, String> {
     let cap_dir = crate::app_info::capture_dir();
     fs::create_dir_all(&cap_dir).map_err(|e| format!("创建目录失败: {}", e))?;
     let ts = chrono::Local::now().format("%Y%m%d_%H%M%S_%3f");
-    let dest = cap_dir.join(format!("import_{}.{}", ts, ext));
+    // 重名避让：同一毫秒连导多张也不能互相覆盖
+    let mut dest = cap_dir.join(format!("import_{}.{}", ts, ext));
+    let mut n = 1;
+    while dest.exists() {
+        dest = cap_dir.join(format!("import_{}_{}.{}", ts, n, ext));
+        n += 1;
+    }
     fs::copy(p, &dest).map_err(|e| format!("复制导入文件失败: {}", e))?;
+    // 导入的是未编辑原图，和第一次截屏一样标「原」
     save_asset_full_in(
         dir,
         &dest.to_string_lossy(),
         w,
         h,
         "import",
-        "{}",
+        "{\"original\":true}",
     )
 }
 
@@ -621,6 +628,102 @@ pub fn delete_assets(
     use tauri::Emitter;
     let _ = app.emit("batch-changed", ());
     Ok(r)
+}
+
+/// 画布文件名改名：只改主名、保留扩展名、只在原目录内改；
+/// 同步历史库 path（thumb 若指向原文件一并改）与小窗批次 source，返回新完整路径。
+#[tauri::command(async)]
+pub fn rename_history_file(
+    app: tauri::AppHandle,
+    path: String,
+    new_name: String,
+) -> Result<String, String> {
+    let stem = new_name.trim();
+    if stem.is_empty() {
+        return Err("文件名不能为空".into());
+    }
+    if stem == "." || stem == ".." || stem.ends_with('.') || stem.ends_with(' ') {
+        return Err("文件名不能是 . 或 ..，也不能以点或空格结尾".into());
+    }
+    if stem
+        .chars()
+        .any(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || (c as u32) < 0x20)
+    {
+        return Err("文件名不能包含 \\ / : * ? \" < > |".into());
+    }
+    let upper = stem.to_ascii_uppercase();
+    let reserved = matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    if reserved {
+        return Err("这个名字是 Windows 保留名，换一个".into());
+    }
+    let old = Path::new(path.trim());
+    let canon = fs::canonicalize(old).map_err(|_| "原文件不存在，可能已被移动或删除".to_string())?;
+    if !canon.is_file() {
+        return Err("原文件不存在，可能已被移动或删除".into());
+    }
+    let root = crate::app_info::root_dir();
+    let root_canon = fs::canonicalize(&root).unwrap_or(root);
+    if !canon.starts_with(&root_canon) {
+        return Err("只能改应用保存目录里的图片名".into());
+    }
+    // 目标目录用前端传的原路径形式拼，避免 canonicalize 的 \\?\ 前缀带进新路径
+    let parent = match old.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => canon
+            .parent()
+            .ok_or_else(|| "找不到原文件所在目录".to_string())?
+            .to_path_buf(),
+    };
+    let ext = canon
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_string();
+    let file_name = if ext.is_empty() {
+        stem.to_string()
+    } else {
+        format!("{}.{}", stem, ext)
+    };
+    let dest = parent.join(&file_name);
+    if dest == canon {
+        return Ok(canon.to_string_lossy().to_string());
+    }
+    // 只改大小写时目标就是自己，Windows 允许，不当同名冲突
+    let case_only = canon
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase() == file_name.to_lowercase())
+        .unwrap_or(false);
+    if dest.exists() && !case_only {
+        return Err(format!("已有同名文件「{}」，换个名字", file_name));
+    }
+    fs::rename(&canon, &dest).map_err(|e| format!("改名失败: {}", e))?;
+    let old_s = path.trim().to_string();
+    let canon_s = canon.to_string_lossy().to_string();
+    let new_s = dest.to_string_lossy().to_string();
+    // 同步历史库：path 与原文件相同的记录改到新路径（前端传的路径与 canonical 形式都认）
+    let dir = store_dir();
+    if let Ok(conn) = open_db(&dir) {
+        let _ = conn.execute(
+            "UPDATE assets SET path=?1 WHERE path=?2 OR path=?3",
+            rusqlite::params![new_s, old_s, canon_s],
+        );
+        let _ = conn.execute(
+            "UPDATE assets SET thumb=?1 WHERE thumb=?2 OR thumb=?3",
+            rusqlite::params![new_s, old_s, canon_s],
+        );
+    }
+    crate::store::batch::rename_source(&old_s, &new_s);
+    if canon_s != old_s {
+        crate::store::batch::rename_source(&canon_s, &new_s);
+    }
+    use tauri::Emitter;
+    let _ = app.emit("batch-changed", ());
+    Ok(new_s)
 }
 
 #[tauri::command(async)]

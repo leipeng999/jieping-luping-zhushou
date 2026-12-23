@@ -8,7 +8,7 @@
 import { onMounted, onUnmounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow, LogicalPosition, LogicalSize } from "@tauri-apps/api/window";
+import { getCurrentWindow, currentMonitor, LogicalPosition, LogicalSize } from "@tauri-apps/api/window";
 import { feedbackKind, feedbackIcon, feedbackDuration, type FeedbackKind } from "../feedback";
 
 const win = getCurrentWindow();
@@ -47,7 +47,7 @@ async function closePin() {
     await win.close().catch(() => { /* ignore */ });
   }
 }
-// 锁定：后端把贴图窗设为鼠标穿透，并在右上角放独立小锁窗（整窗穿透时
+// 锁定：后端把贴图窗设为鼠标穿透，并在贴图正中间放独立小锁窗（整窗穿透时
 // 小锁若在贴图窗内也点不到，必须独立）。锁定后悬停不出工具条、不能拖/缩/关，
 // 点小锁解锁，后端发 pin-unlocked 事件恢复。
 async function lockPin() {
@@ -56,7 +56,7 @@ async function lockPin() {
     await invoke("lock_pin", { label });
     locked.value = true;
     showBar.value = false;
-    say("已锁定贴图，点右上角小锁解锁");
+    say("已锁定贴图，点正中间小锁解锁");
   } catch (e) { say("锁定失败：" + e); }
 }
 async function savePin() {
@@ -81,10 +81,32 @@ async function refreshPos() {
     posKnown = true;
   } catch { /* 拿不到位置时拖西/北边退化为只改尺寸 */ }
 }
+// 所在显示器工作区（逻辑像素）：拖动/缩放都钳制在里面，整个贴图不能出桌面。
+// 以贴图当前所在屏为准（currentMonitor），不拽回主屏；拿不到时退化为不钳制。
+let bounds: { x: number; y: number; w: number; h: number } | null = null;
+async function refreshBounds() {
+  try {
+    const mon = await currentMonitor();
+    if (!mon) return;
+    const sf = mon.scaleFactor || 1;
+    bounds = {
+      x: mon.workArea.position.x / sf,
+      y: mon.workArea.position.y / sf,
+      w: mon.workArea.size.width / sf,
+      h: mon.workArea.size.height / sf,
+    };
+  } catch { /* 拿不到工作区时不钳制，不挡正常拖动 */ }
+}
+function clampPos(x: number, y: number, w: number, h: number): [number, number] {
+  if (!bounds) return [x, y];
+  const cx = w >= bounds.w ? bounds.x : Math.min(Math.max(x, bounds.x), bounds.x + bounds.w - w);
+  const cy = h >= bounds.h ? bounds.y : Math.min(Math.max(y, bounds.y), bounds.y + bounds.h - h);
+  return [cx, cy];
+}
 // 按图片比例钳制目标宽高，返回 [w, h]
 function clampSize(w: number): [number, number] {
-  const maxW = Math.max(320, (window.screen?.availWidth || 1920) - 16);
-  const maxH = Math.max(240, (window.screen?.availHeight || 1080) - 16);
+  const maxW = bounds ? bounds.w : Math.max(320, (window.screen?.availWidth || 1920) - 16);
+  const maxH = bounds ? bounds.h : Math.max(240, (window.screen?.availHeight || 1080) - 16);
   let cw = Math.min(maxW, Math.max(80, w));
   let ch = cw * imgH / imgW;
   if (ch > maxH) { ch = maxH; cw = ch * imgW / imgH; }
@@ -96,6 +118,9 @@ function clampSize(w: number): [number, number] {
 let applyBusy = false;
 let applyPending: { w: number; h: number; x: number | null; y: number | null } | null = null;
 function applyWindow(w: number, h: number, x: number | null, y: number | null) {
+  // 没给位置但知道当前位置时也钳制：缩放变大不能把右边/下边推出桌面
+  if ((x === null || y === null) && posKnown) { x = posX; y = posY; }
+  if (x !== null && y !== null) [x, y] = clampPos(x, y, w, h);
   // 位置缓存同步更新到目标值，连滚/快拉时锚点计算不漂移
   if (x !== null && y !== null) {
     posX = x;
@@ -190,7 +215,16 @@ function onHandleMove(e: PointerEvent) {
       candW = candWFromH;
     }
   }
-  const [w, h] = clampSize(candW);
+  let [w, h] = clampSize(candW);
+  if (bounds) {
+    // 拖边放大不能出界：按拖的方向算还能长多宽，超了就停在边上（不滑动窗口）
+    let maxW = Infinity;
+    if (drag.dir.includes("e")) maxW = Math.min(maxW, bounds.x + bounds.w - drag.startPosX);
+    if (drag.dir.includes("w")) maxW = Math.min(maxW, drag.startPosX + drag.startW - bounds.x);
+    if (drag.dir.includes("s")) maxW = Math.min(maxW, (bounds.y + bounds.h - drag.startPosY) * imgW / imgH);
+    if (drag.dir.includes("n")) maxW = Math.min(maxW, (drag.startPosY + drag.startH - bounds.y) * imgW / imgH);
+    if (w > maxW) [w, h] = clampSize(Math.max(80, maxW));
+  }
   // 图片先行：直接改像素尺寸逐帧跟手，不等窗口 resize 重绘；
   // 拖西/北边时图片在窗内反向偏移，对边保持不动
   const img = imgEl.value;
@@ -217,16 +251,59 @@ function onHandleUp(e: PointerEvent) {
   }
   void refreshPos();
 }
+// 手动拖动（不用原生 startDragging：原生拖动钳制不了，贴图能被拖出桌面）。
+// pointermove 里先钳制到工作区再 setPosition，拖到边上就停住、整个留在桌面内。
+interface MoveDrag { startScreenX: number; startScreenY: number; startPosX: number; startPosY: number; ready: boolean }
+let moveDrag: MoveDrag | null = null;
+let movePending: { x: number; y: number } | null = null;
+let moveBusy = false;
+function applyMove(x: number, y: number) {
+  posX = x; posY = y; posKnown = true;
+  movePending = { x, y };
+  if (moveBusy) return;
+  moveBusy = true;
+  const step = () => {
+    const t = movePending;
+    movePending = null;
+    if (!t) { moveBusy = false; return; }
+    void win.setPosition(new LogicalPosition(Math.round(t.x), Math.round(t.y)))
+      .catch(() => { /* ignore */ })
+      .then(() => requestAnimationFrame(step));
+  };
+  requestAnimationFrame(step);
+}
 function onDown(e: PointerEvent) {
   if (locked.value) return;
   if ((e.target as HTMLElement).closest(".pin-bar, .pin-handle")) return;
   if (e.button !== 0) return;
+  e.preventDefault();
+  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   void win.setFocus().catch(() => { /* ignore */ });
-  void win.startDragging().catch(() => { /* ignore */ });
+  moveDrag = {
+    startScreenX: e.screenX, startScreenY: e.screenY,
+    startPosX: posX, startPosY: posY, ready: posKnown,
+  };
+  if (!posKnown || !bounds) {
+    const md = moveDrag;
+    void Promise.all([refreshPos(), refreshBounds()]).then(() => {
+      if (moveDrag === md) { md.startPosX = posX; md.startPosY = posY; md.ready = true; }
+    });
+  }
+}
+function onMove(e: PointerEvent) {
+  if (!moveDrag || !moveDrag.ready) return;
+  const [x, y] = clampPos(
+    moveDrag.startPosX + (e.screenX - moveDrag.startScreenX),
+    moveDrag.startPosY + (e.screenY - moveDrag.startScreenY),
+    window.innerWidth, window.innerHeight,
+  );
+  applyMove(x, y);
 }
 function onUp() {
-  // 拖动移动后位置变了，刷新缓存供拖边/滚轮锚点用
+  moveDrag = null;
+  // 拖动移动后位置变了，刷新缓存供拖边/滚轮锚点用（也更新所在屏工作区）
   void refreshPos();
+  void refreshBounds();
 }
 function onDblClick(e: MouseEvent) {
   if (locked.value) return;
@@ -251,11 +328,13 @@ onMounted(async () => {
     unlistenUnlock = await listen("pin-unlocked", () => {
       locked.value = false;
       void refreshPos();
+      void refreshBounds();
       say("已解锁贴图，可移动缩放");
     });
   } catch { /* ignore */ }
   void win.setFocus().catch(() => { /* ignore */ });
   void refreshPos();
+  void refreshBounds();
   // 取图：状态在建窗前已写入，正常一次拿到；拿不到重试几次后明确报错可关
   for (let attempt = 0; attempt < 5 && !src.value; attempt++) {
     try {
@@ -278,12 +357,14 @@ onUnmounted(() => {
   <div
     class="pin"
     @pointerdown="onDown"
+    @pointermove="onMove"
     @pointerup="onUp"
+    @pointercancel="onUp"
     @wheel="onWheel"
     @mouseenter="showBar = !locked"
     @mouseleave="showBar = false"
     @dblclick="onDblClick"
-    :title="locked ? '已锁定：鼠标穿透，点右上角小锁解锁' : '拖动移动 · 拖边/滚轮缩放（保持比例） · 双击或 Esc 关闭'"
+    :title="locked ? '已锁定：鼠标穿透，点正中间小锁解锁' : '拖动移动 · 拖边/滚轮缩放（保持比例） · 双击或 Esc 关闭'"
   >
     <img
       v-if="src"
@@ -322,7 +403,7 @@ onUnmounted(() => {
           title="最低 5%，几乎看不见；鼠标悬停贴图可调回"
           aria-label="贴图透明度"
         />
-        <button type="button" class="pin-lock" title="锁定贴图：贴死桌面、鼠标穿透，点右上角小锁解锁" @click="lockPin">
+        <button type="button" class="pin-lock" title="锁定贴图：贴死桌面、鼠标穿透，点正中间小锁解锁" @click="lockPin">
           <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2" fill="currentColor" stroke="none"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
           锁定
         </button>

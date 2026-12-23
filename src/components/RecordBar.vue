@@ -19,9 +19,6 @@ interface BarStatus {
   micOn: boolean;
   systemAvailable: boolean;
   micAvailable: boolean;
-  marking?: boolean;
-  markIndex?: number;
-  markElapsedSec?: number;
 }
 interface AudioResult {
   status: BarStatus;
@@ -38,7 +35,6 @@ const status = ref<BarStatus>({
 const expanded = ref(false);
 let collapseTimer: ReturnType<typeof setTimeout> | null = null;
 const SMALL = { w: 124, h: 42 };
-const MARK_W = 252; // 正在标记时胶囊加宽露「正在标记第 N 段 mm:ss」
 const BIG = { w: 380, h: 48 };
 let curW = SMALL.w;
 
@@ -66,16 +62,12 @@ function scheduleCollapse() {
   if (collapseTimer) clearTimeout(collapseTimer);
   collapseTimer = setTimeout(() => {
     expanded.value = false;
-    void setBarSize(status.value.marking ? MARK_W : SMALL.w, SMALL.h);
+    void setBarSize(SMALL.w, SMALL.h);
   }, 400);
 }
 const markFlash = ref("");
 let markFlashTimer: ReturnType<typeof setTimeout> | null = null;
-let unlistenMarkSeg: (() => void) | null = null;
-const markTimeText = computed(() => {
-  const sec = Math.max(0, Math.floor(status.value.markElapsedSec || 0));
-  return `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
-});
+let unlistenMarkFlash: (() => void) | null = null;
 const busy = ref(false);
 const errMsg = ref("");
 let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -106,11 +98,7 @@ function applyStatus(next: BarStatus) {
   if (next.stopping && next.elapsedSec < status.value.elapsedSec) {
     next = { ...next, elapsedSec: status.value.elapsedSec };
   }
-  const wasMarking = !!status.value.marking;
   status.value = next;
-  if (!expanded.value && !!next.marking !== wasMarking) {
-    void setBarSize(next.marking ? MARK_W : SMALL.w, SMALL.h);
-  }
 }
 
 async function refresh() {
@@ -184,7 +172,8 @@ onMounted(async () => {
       applyStatus(ev.payload);
     });
     unlistenShow = await listen("recording-bar-show", () => { void refresh(); });
-    unlistenMarkSeg = await listen<{ opened: boolean; message: string }>("mark-segment", (ev) => {
+    // 打标记点后短暂闪一句「已标记第 N 处 mm:ss」，不常驻
+    unlistenMarkFlash = await listen<{ message: string }>("mark-flash", (ev) => {
       markFlash.value = ev.payload.message;
       expand();
       if (markFlashTimer) clearTimeout(markFlashTimer);
@@ -200,7 +189,7 @@ onUnmounted(() => {
   if (collapseTimer) clearTimeout(collapseTimer);
   if (unlistenState) { try { unlistenState(); } catch { /* ignore */ } }
   if (unlistenShow) { try { unlistenShow(); } catch { /* ignore */ } }
-  if (unlistenMarkSeg) { try { unlistenMarkSeg(); } catch { /* ignore */ } }
+  if (unlistenMarkFlash) { try { unlistenMarkFlash(); } catch { /* ignore */ } }
   if (markFlashTimer) clearTimeout(markFlashTimer);
 });
 </script>
@@ -215,8 +204,7 @@ onUnmounted(() => {
     @mouseenter="expand"
     @mouseleave="scheduleCollapse"
   >
-    <span class="rb-dot" :class="{ marking: status.marking }" aria-hidden="true"></span>
-    <span v-if="status.marking" class="rb-mark" role="status">正在标记第 {{ status.markIndex }} 段 {{ markTimeText }}</span>
+    <span class="rb-dot" :class="{ flash: !!markFlash }" aria-hidden="true"></span>
     <span class="rb-time" :title="status.stopping ? '正在保存' : status.paused ? '已暂停' : '录屏中'">{{ timeText }}</span>
     <span v-if="status.stopping" class="rb-saving" role="status">正在保存…</span>
     <button
@@ -324,9 +312,8 @@ onUnmounted(() => {
   letter-spacing: 0.4px;
 }
 .rb-saving { flex: 0 0 auto; font-size: 13px; font-weight: 600; color: #ffd479; }
-.rb-dot.marking { animation: rb-mark-blink 0.7s ease-in-out infinite; box-shadow: 0 0 0 5px rgba(255, 77, 79, 0.35); }
+.rb-dot.flash { animation: rb-mark-blink 0.45s ease-in-out 3; box-shadow: 0 0 0 5px rgba(255, 77, 79, 0.35); }
 @keyframes rb-mark-blink { 0%, 100% { opacity: 1; transform: scale(1.25); } 50% { opacity: 0.35; transform: scale(0.9); } }
-.rb-mark { flex: 0 0 auto; font-size: 13px; font-weight: 700; color: #ffb3b5; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .rb.stopping .rb-dot { background: #ffb020; animation: none; }
 .rb-btn {
   flex: 0 0 auto;

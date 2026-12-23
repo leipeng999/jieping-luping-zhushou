@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 锁定贴图的小锁入口：贴图本体锁定后整窗鼠标穿透，小锁必须是独立小窗
-// （label = pinlock1..pinlock8，对应 pin1..pin8），贴在贴图右上角，
+// （label = pinlock1..pinlock8，对应 pin1..pin8），贴在贴图正中间，
 // 半透明不抢眼，点它解锁（后端关小锁窗、贴图恢复接收鼠标）。
 import { ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
@@ -30,7 +30,7 @@ async function unlock() {
     aria-label="解锁贴图"
     @click="unlock"
   >
-    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
       <rect x="5" y="11" width="14" height="9" rx="2" fill="currentColor" stroke="none" />
       <path d="M8 11V8a4 4 0 0 1 8 0v3" />
     </svg>
@@ -47,10 +47,10 @@ async function unlock() {
   padding: 0;
   border: 0;
   border-radius: 50%;
-  background: rgba(13, 21, 34, 0.45);
+  background: rgba(13, 21, 34, 0.55);
   color: rgba(255, 255, 255, 0.85);
   cursor: pointer;
-  opacity: 0.55;
+  opacity: 0.8;
   transition: opacity 0.15s ease, background 0.15s ease;
 }
 .pin-lock-badge:hover {

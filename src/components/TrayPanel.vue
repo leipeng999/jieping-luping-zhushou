@@ -28,15 +28,15 @@ const previewId = ref<string | null>(null);
 const previewSrc = ref("");
 const msg = ref("");
 const msgKind = ref<FeedbackKind>("info");
-const playing = ref(false);
 const checked = ref<string[]>([]);
-// 删除撤销条：60 秒倒计时，点撤销恢复；点 × 只关提示，文件仍保留到到期真删（防误点）
-interface UndoEntry { trashId: string; count: number; left: number }
+// 删除撤销条：60 秒倒计时，点撤销恢复，点「确认」立刻真删；点 × 只关提示，文件仍保留到到期真删（防误点）
+interface UndoEntry { trashId: string; count: number; left: number; total: number }
 const undoList = ref<UndoEntry[]>([]);
 let undoTimer: ReturnType<typeof setInterval> | null = null;
-function pushUndo(trashId: string | null, count: number) {
+function pushUndo(trashId: string | null, count: number, expiresInSec = 60) {
   if (!trashId) return;
-  undoList.value = [...undoList.value, { trashId, count, left: 60 }];
+  const total = Math.max(1, Math.round(expiresInSec) || 60);
+  undoList.value = [...undoList.value, { trashId, count, left: total, total }];
   if (!undoTimer) {
     undoTimer = setInterval(() => {
       undoList.value = undoList.value
@@ -58,6 +58,16 @@ async function doUndo(u: UndoEntry) {
 function dismissUndo(u: UndoEntry) {
   // 只关提示不真删：暂存保留到 60 秒到期由后台真删，防误点 × 丢撤销机会
   undoList.value = undoList.value.filter((x) => x.trashId !== u.trashId);
+}
+/** 删除提示点「确认」：不等倒计时，立刻真删暂存文件并关提示条 */
+async function confirmDelete(u: UndoEntry) {
+  undoList.value = undoList.value.filter((x) => x.trashId !== u.trashId);
+  try {
+    const r = await invoke<{ ok: boolean; message: string }>("confirm_trash", { trashId: u.trashId });
+    say(r.message);
+    await refresh();
+    void emit("assets-changed").catch(() => {});
+  } catch (e) { say("确认删除失败：" + e); }
 }
 function toggleCheck(id: string) {
   checked.value = checked.value.includes(id)
@@ -120,7 +130,6 @@ function onCheckPointerDown(e: PointerEvent, id: string) {
   window.addEventListener("pointercancel", up);
   window.addEventListener("blur", up);
 }
-let playTimer: ReturnType<typeof setInterval> | null = null;
 let msgTimer: ReturnType<typeof setTimeout> | null = null;
 let unlistenBatch: (() => void) | null = null;
 
@@ -136,6 +145,39 @@ function fmtTime(iso: string) {
   if (isNaN(d.getTime())) return "";
   const p = (n: number) => String(n).padStart(2, "0");
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function itemFileName(path: string) {
+  const i = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
+  return i >= 0 ? path.slice(i + 1) : path;
+}
+/** 预览时间：优先记录时间，解析不到再从文件名时间戳解析，都不行返回 null（不显示假时间） */
+function itemDate(it: BatchItem): Date | null {
+  const d = new Date(it.createdAt || "");
+  if (!isNaN(d.getTime())) return d;
+  const m = itemFileName(it.path || "").match(/(20\d{2})[-_]?(\d{2})[-_]?(\d{2})[-_ T]?(\d{2})[:_-]?(\d{2})(?:[:_-]?(\d{2}))?/);
+  if (m) {
+    const dd = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0));
+    if (!isNaN(dd.getTime())) return dd;
+  }
+  return null;
+}
+const pad2 = (n: number) => String(n).padStart(2, "0");
+/** 左下角时间徽标：今天只显示时分，往天显示月-日 时:分 */
+function itemTimeBadge(it: BatchItem): string {
+  const d = itemDate(it);
+  if (!d) return "";
+  const now = new Date();
+  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()
+    ? hm
+    : `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm}`;
+}
+/** 悬停提示：只显示几月几号几时几分 + 图片名称 */
+function itemHoverTitle(it: BatchItem): string {
+  const name = itemFileName(it.path || "");
+  const d = itemDate(it);
+  if (!d) return name;
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${pad2(d.getHours())}:${pad2(d.getMinutes())} · ${name}`;
 }
 const sorted = computed(() =>
   [...items.value].sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || "")),
@@ -237,7 +279,6 @@ watch(() => preview.value?.id, async (id) => {
 }, { immediate: true });
 
 watch(filter, () => {
-  stopPlay();
   previewId.value = filtered.value[0]?.id ?? null;
 });
 
@@ -274,7 +315,6 @@ async function collapseToDock() {
   if (dockTransition) { pendingTrayAction = "collapse"; return; }
   if (dockedEdge.value) return;
   quickMenu.value = "";
-  stopPlay();
   if (edgeDropTimer) { clearTimeout(edgeDropTimer); edgeDropTimer = null; }
   if (expandTimer) { clearTimeout(expandTimer); expandTimer = null; }
   lastInsideAt = Date.now();
@@ -284,16 +324,6 @@ async function collapseToDock() {
   if (!dockedEdge.value) say("收起失败，请再点一次收起");
 }
 
-function stopPlay() {
-  playing.value = false;
-  if (playTimer) { clearInterval(playTimer); playTimer = null; }
-}
-function togglePlay() {
-  if (playing.value) { stopPlay(); return; }
-  if (filtered.value.length < 2) { say("至少 2 项才能连播"); return; }
-  playing.value = true;
-  playTimer = setInterval(() => stepPreview(1), 2000);
-}
 function stepPreview(delta: number) {
   const n = filtered.value.length;
   if (!n) return;
@@ -355,7 +385,7 @@ async function removeItem(id: string) {
   try {
     const r = await invoke<TrashResult>("remove_batch_item", { id });
     if (!r.trashId) say(r.message);
-    pushUndo(r.trashId, r.count);
+    pushUndo(r.trashId, r.count, r.expiresInSec);
     if (previewId.value === id) previewId.value = null;
     await refresh();
     void emit("assets-changed").catch(() => {});
@@ -371,7 +401,7 @@ async function removeChecked() {
   try {
     const r = await invoke<TrashResult>("remove_batch_items", { ids });
     if (!r.trashId) say(r.message);
-    pushUndo(r.trashId, r.count);
+    pushUndo(r.trashId, r.count, r.expiresInSec);
     checked.value = [];
     await refresh();
     void emit("assets-changed").catch(() => {});
@@ -385,8 +415,7 @@ async function clearAll() {
   try {
     const r = await invoke<{ ok: boolean; message: string }>("clear_batch");
     say(r.message);
-    stopPlay();
-    previewId.value = null;
+      previewId.value = null;
     await refresh();
     void emit("assets-changed").catch(() => {});
   } catch (e) {
@@ -942,12 +971,14 @@ function onKeydown(e: KeyboardEvent) {
   else if (e.key === "ArrowRight") stepPreview(1);
 }
 
-// ===== 快捷操作区（克制版）：只留框选 / 整屏 / 录屏 / 长截图四个 +「更多」一排 =====
-// 固定区域 / 延时截图收进「更多」展开菜单，功能保留可达，固定区域悬停预览不变 
+// ===== 快捷操作区（定版）：一排 框选截屏 / 贴图 / 录屏 / 更多 =====
+// 整屏 / 长截图 / 延时 / 固定区域 / 区域录屏 / 按标记切段收进「更多」，固定区域悬停预览不变
 // 全部经 tray-quick-action 事件通知主窗走现有流程；除「截取整屏」外点完隐藏小窗不挡画面，
 // 「截取整屏」截当前画面原样，小窗保持显示、会出现在截图里
 const recording = ref(false);
 const recStopping = ref(false);
+const recElapsedSec = ref(0);
+function fmtRecElapsed(sec: number) { const t = Math.max(0, Math.floor(sec)); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`; }
 const quickMenu = ref<"" | "more">("");
 // 固定区域右键菜单：微调 / 删除（都交主窗走现有流程，删除在主窗弹确认卡）
 const presetMenu = ref<{ x: number; y: number; id: string; name: string } | null>(null);
@@ -974,9 +1005,11 @@ let unlistenAssets: (() => void) | null = null;
 
 async function refreshRecording() {
   try {
-    const st = await invoke<{ recording: boolean; stopping: boolean }>("recording_bar_status");
+    const st = await invoke<{ recording: boolean; stopping: boolean; elapsedSec?: number }>("recording_bar_status");
     recording.value = st.recording || st.stopping;
     recStopping.value = st.stopping;
+    if (recording.value && st.elapsedSec) recElapsedSec.value = st.elapsedSec;
+    if (!recording.value) recElapsedSec.value = 0;
   } catch { /* ignore */ }
 }
 async function loadPresets() {
@@ -991,7 +1024,8 @@ async function loadPresets() {
 //   直接 invoke show_main_window（Rust unminimize+show+focus）兜底，不只靠事件，
 //   主窗最小化/隐藏时也能弹出来。主窗编辑/双击/「主窗」按钮同理已走该命令。
 // - 截屏/录屏类（overlay/full/fixed/fixed-rec/record/long）：隐藏小窗不打扰，截完不弹主窗。
-// - 小窗内完成（收起贴边/图片视频切换/连播/复制/定位/删除/批量删/清空/拖出/撤销）：不弹主窗。
+// - 小窗内完成（收起贴边/图片视频切换/贴图/复制/删除/批量删/清空/拖出/撤销）：不弹主窗。
+// - 打包给 AI / 按标记切段：交主窗走现有流程，未配置打包直达设置六步卡。
 // 多选拼接：勾选的图片送主窗自由拼接画布（需主窗界面，弹主窗）
 const checkedImages = computed(() => items.value.filter((i) => checked.value.includes(i.id) && !isVideo(i)));
 async function openCollage() {
@@ -1002,6 +1036,36 @@ async function openCollage() {
     await invoke("show_main_window").catch(() => {});
     await hide();
   } catch (e) { say("打开拼接失败：" + e); }
+}
+// 底部「打包给 AI」：勾选了打勾选的，没勾打当前预览；交主窗走链接包流程，
+/// 未配置时主窗弹到前面直达设置→AI 链接包六步卡（不虚）
+const packSending = ref(false);
+async function packForAi() {
+  const targets = checked.value.length
+    ? items.value.filter((i) => checked.value.includes(i.id))
+    : preview.value ? [preview.value] : [];
+  if (!targets.length) { say("先截一张图，或勾选要打包的项"); return; }
+  if (packSending.value) return;
+  packSending.value = true;
+  try {
+    await emitTo("main", "tray-pack", { paths: targets.map((i) => i.path) });
+    await invoke("show_main_window").catch(() => {});
+    say("已交主窗打包，看主窗提示");
+  } catch (e) { say("打包失败：" + e); }
+  finally { packSending.value = false; }
+}
+// 更多→按标记切段：勾选的视频优先，没勾用当前预览视频；交主窗按录屏目录切
+async function cutSegments() {
+  hideRegionPreview();
+  quickMenu.value = "";
+  const checkedVideos = items.value.filter((i) => checked.value.includes(i.id) && isVideo(i));
+  const targets = checkedVideos.length ? checkedVideos : preview.value && isVideo(preview.value) ? [preview.value] : [];
+  if (!targets.length) { say("先切到视频，选一条录屏再按标记切段"); return; }
+  try {
+    await emitTo("main", "tray-cut-segments", { paths: targets.map((i) => i.path) });
+    await invoke("show_main_window").catch(() => {});
+    say("已交主窗切段，看主窗提示");
+  } catch (e) { say("切段失败：" + e); }
 }
 let regionPreviewTimer: ReturnType<typeof setTimeout> | null = null;
 function showRegionPreview(pr: (typeof presets.value)[number]) {
@@ -1080,13 +1144,15 @@ onMounted(async () => {
   batchTimer = setInterval(() => { void refresh(); void loadPresets(); }, 3000);
   try {
     unlistenBatch = await listen("batch-changed", () => { void refresh(); });
-    unlistenRecStop = await listen("recording-stopped", () => { recording.value = false; recStopping.value = false; void refresh(); });
-    await listen<{ recording: boolean; stopping: boolean }>("recording-bar-state", (ev) => {
+    unlistenRecStop = await listen("recording-stopped", () => { recording.value = false; recStopping.value = false; recElapsedSec.value = 0; void refresh(); });
+    await listen<{ recording: boolean; stopping: boolean; elapsedSec?: number }>("recording-bar-state", (ev) => {
       recording.value = ev.payload.recording || ev.payload.stopping;
       recStopping.value = ev.payload.stopping;
+      if (recording.value && ev.payload.elapsedSec) recElapsedSec.value = ev.payload.elapsedSec;
+      if (!recording.value) recElapsedSec.value = 0;
     });
     await listen<string>("recording-stop-error", (ev) => {
-      recording.value = false; recStopping.value = false;
+      recording.value = false; recStopping.value = false; recElapsedSec.value = 0;
       say("录屏保存失败：" + ev.payload);
     });
     unlistenAssets = await listen("assets-changed", () => { void refresh(); });
@@ -1117,7 +1183,6 @@ onUnmounted(() => {
   if (batchTimer) clearInterval(batchTimer);
   if (msgTimer) clearTimeout(msgTimer);
   if (undoTimer) clearInterval(undoTimer);
-  stopPlay();
 });
 </script>
 
@@ -1153,15 +1218,17 @@ onUnmounted(() => {
 
     <div class="quick">
       <button :title="keyTitle('overlay')" @click="quick('overlay')">框选截屏</button>
-      <button :title="keyTitle('fullShot')" @click="quick('full')">截取整屏</button>
+      <button title="把当前预览图贴到桌面置顶" @click="pinItem(preview)">贴图</button>
       <button :class="{ rec: recording }" :disabled="recStopping" :title="keyTitle('recordToggle')" @click="quick('record')">
-        {{ recStopping ? '正在保存…' : recording ? '■ 停止录屏' : '● 开始录屏' }}
+        {{ recStopping ? '正在保存…' : recording ? `■ 停止 ${fmtRecElapsed(recElapsedSec)}` : '● 录屏' }}
       </button>
-      <button :title="keyTitle('longShot')" @click="quick('long')">长截图</button>
       <span class="qwrap">
-        <button title="固定区域 / 延时截图" @click="quickMenu = quickMenu === 'more' ? '' : 'more'; if (!quickMenu) hideRegionPreview(); loadPresets()">更多 ▾</button>
+        <button title="整屏 / 长截图 / 延时 / 固定区域 / 按标记切段" @click="quickMenu = quickMenu === 'more' ? '' : 'more'; if (!quickMenu) hideRegionPreview(); loadPresets()">更多 ▾</button>
         <span v-if="quickMenu === 'more'" class="qmenu right more" @mouseleave="hideRegionPreview">
+          <button :title="keyTitle('fullShot')" @click="quick('full')">截取整屏</button>
+          <button :title="keyTitle('longShot')" @click="quick('long')">长截图</button>
           <button :title="keyTitle('delayShot')" @click="quick('delay')">延时截图</button>
+          <button title="选一条录屏，按标记点切段切出重点（一个点到下一个点，最后一段到录制结束）" @click="cutSegments">按标记切段</button>
           <span class="qlabel" :title="fixedTitle()">固定区域</span>
           <template v-for="pr in presets" :key="pr.id">
             <button title="左键截取 · 右键微调/删除" @mouseenter="showRegionPreview(pr)" @mouseleave="hideRegionPreview" @click="quick('fixed', { presetId: pr.id })" @contextmenu="openPresetMenu($event, pr)">截取：{{ pr.name || '未命名区域' }}</button>
@@ -1193,30 +1260,28 @@ onUnmounted(() => {
       <div
         v-if="preview"
         class="pv" :class="{ dragging: preview && draggingIds.includes(preview.id) }"
-        title="按住拖出文件 · 双击主窗打开编辑"
+        :title="itemHoverTitle(preview)"
         @pointerdown="onCardPointerDown($event, preview)"
         @dblclick="openInMain(preview)"
       >
         <img v-if="previewSrc" :src="previewSrc" class="pv-img" draggable="false" alt="预览" />
         <div v-else-if="isVideo(preview)" class="video-ph">▶ 视频<br /><span>双击定位播放 · 按住拖出</span></div>
         <span v-if="preview.original && !isVideo(preview)" class="orig-badge" title="原图：第一次截屏、未编辑">原</span>
-        <span v-if="isVideo(preview)" class="vbadge">▶<template v-if="fmtDur(preview.durationSec)"> {{ fmtDur(preview.durationSec) }}</template><template v-if="fmtTime(preview.createdAt)"> · {{ fmtTime(preview.createdAt) }}</template></span>
+        <span v-if="isVideo(preview)" class="vbadge">▶<template v-if="fmtDur(preview.durationSec)"> {{ fmtDur(preview.durationSec) }}</template><template v-if="itemTimeBadge(preview)"> · {{ itemTimeBadge(preview) }}</template></span>
+        <span v-else-if="itemTimeBadge(preview)" class="time-badge">{{ itemTimeBadge(preview) }}</span>
         <div v-else class="pv-loading">加载中…</div>
       </div>
       <div v-else class="empty">
         还没有{{ filter === 'video' ? '视频' : '图片' }}。<br />
-        {{ filter === 'video' ? '点上方「开始录屏」，录完会出现在这里。' : '点上方「框选截屏」截一张，就会出现在这里。' }}
+        {{ filter === 'video' ? '点上方「录屏」，录完会出现在这里。' : '点上方「框选截屏」截一张，就会出现在这里。' }}
       </div>
 
       <div v-if="preview" class="pvnav">
         <button @click="stepPreview(-1)">‹</button>
         <span>{{ previewIndex + 1 }} / {{ filtered.length }}<template v-if="isVideo(preview) && fmtDur(preview.durationSec)"> · {{ fmtDur(preview.durationSec) }}</template><template v-if="isVideo(preview) && fmtTime(preview.createdAt)"> · {{ fmtTime(preview.createdAt) }}</template><template v-else-if="preview.width"> · {{ preview.width }}×{{ preview.height }}</template></span>
         <button @click="stepPreview(1)">›</button>
-        <button v-if="filter === 'image'" :title="playing ? '暂停连播' : '每 2 秒自动下一张'" @click="togglePlay">{{ playing ? '暂停' : '连播' }}</button>
         <button class="pri" @click="openInMain(preview)">{{ isVideo(preview) ? '定位播放' : '主窗编辑' }}</button>
         <button v-if="!isVideo(preview)" @click="copyItem(preview)">复制</button>
-        <button v-if="!isVideo(preview)" title="把这张图贴到桌面置顶" @click="pinItem(preview)">贴图</button>
-        <button v-if="!isVideo(preview)" @click="locateItem(preview)">定位</button>
         <button class="danger" @click="removeItem(preview.id)">删除</button>
       </div>
 
@@ -1226,7 +1291,7 @@ onUnmounted(() => {
           :key="it.id"
           class="card"
           :class="{ sel: preview && it.id === preview.id, checked: checked.includes(it.id), dragging: draggingIds.includes(it.id) }"
-          title="单击预览 · 按住拖出文件 · 双击主窗打开 · 右键删除"
+          :title="itemHoverTitle(it)"
           @pointerdown="onCardPointerDown($event, it)"
           @pointerup="onCardPointerUp(it)"
           :data-tray-id="it.id"
@@ -1237,8 +1302,8 @@ onUnmounted(() => {
           <div v-else-if="isVideo(it)" class="video-mini">▶</div>
           <div v-else class="mini-loading">…</div>
           <span v-if="it.original && !isVideo(it)" class="orig-badge small" title="原图：第一次截屏、未编辑">原</span>
-          <span v-if="isVideo(it)" class="vbadge small">▶<template v-if="fmtDur(it.durationSec)"> {{ fmtDur(it.durationSec) }}</template></span>
-          <span v-else-if="it.width" class="dim">{{ it.width }}×{{ it.height }}</span>
+          <span v-if="isVideo(it)" class="vbadge small">▶<template v-if="fmtDur(it.durationSec)"> {{ fmtDur(it.durationSec) }}</template><template v-if="itemTimeBadge(it)"> · {{ itemTimeBadge(it) }}</template></span>
+          <span v-else-if="itemTimeBadge(it)" class="time-badge small">{{ itemTimeBadge(it) }}</span>
           <label class="card-check" title="勾选后点下方删除直接生效；按住下拉扫过可一键多选" @pointerdown="onCheckPointerDown($event, it.id)" @click.stop.prevent @dblclick.stop>
             <input type="checkbox" :checked="checked.includes(it.id)" @change="toggleCheck(it.id)" />
           </label>
@@ -1248,21 +1313,21 @@ onUnmounted(() => {
       <div class="foot">
         <span class="hint" title="勾选框按住扫选 · 按住已勾选图片拖出全部">已勾选 {{ checked.length }} 项</span>
         <span class="foot-btns">
-          <button v-if="checked.length" title="一键取消全部勾选" @click="checked = []">取消勾选({{ checked.length }})</button>
-          <button v-if="checkedImages.length >= 2" class="pri" title="把勾选图片放上画布自由拖动拼接" @click="openCollage">拼接({{ checkedImages.length }})</button>
+          <button title="勾选至少 2 张图片，放上画布自由拖动拼接" @click="openCollage">拼接{{ checkedImages.length >= 2 ? `(${checkedImages.length})` : '' }}</button>
+          <button class="pri" :disabled="packSending" title="勾选了打包勾选的，没勾打包当前预览，生成链接发给 AI" @click="packForAi">{{ packSending ? '打包中…' : '打包给 AI' }}</button>
           <button class="danger" title="删除勾选项的原文件（60 秒内可撤销）" @click="removeChecked">删除{{ checked.length ? `(${checked.length})` : '' }}</button>
-          <button :disabled="!items.length" title="按住拖到资源管理器 / 聊天窗口，一次拖出全部文件" @mousedown.left.prevent="dragOut()">拖出整批</button>
           <button class="danger" :disabled="!items.length" @click="clearAll">清空</button>
         </span>
       </div>
 
     <div v-if="undoList.length || msg" class="feedback-stack in-flow">
-      <div v-for="u in undoList" :key="u.trashId" class="feedback-toast undo" :class="{ urgent: u.left <= 10 }" role="alert">
+      <div v-for="u in undoList" :key="u.trashId" class="feedback-toast undo" :class="{ urgent: u.left <= 3 }" role="alert">
         <span class="feedback-icon" aria-hidden="true">↩</span>
-        <span class="feedback-text">已删除 {{ u.count }} 项 · <b class="undo-count">{{ u.left }}</b> 秒后真删</span>
+        <span class="feedback-text">已删除 {{ u.count }} 项 · <b class="undo-count">{{ u.left }}</b> 秒后删除</span>
         <button class="undo-btn" @click="doUndo(u)">撤销</button>
+        <button class="undo-btn undo-confirm" title="不等倒计时，立刻真删" @click="confirmDelete(u)">确认</button>
         <button class="feedback-close" title="关闭提示（文件仍保留到倒计时结束）" @click="dismissUndo(u)">×</button>
-        <span class="undo-progress" :style="{ width: (u.left / 60 * 100) + '%' }"></span>
+        <span class="undo-progress" :style="{ width: (u.left / u.total * 100) + '%' }"></span>
       </div>
       <div v-if="msg" class="feedback-toast" :class="msgKind" :role="msgKind === 'err' ? 'alert' : 'status'" aria-live="polite">
         <span class="feedback-icon" aria-hidden="true">{{ feedbackIcon(msgKind) }}</span>
@@ -1374,6 +1439,8 @@ button:disabled { opacity: .42; cursor: default; }
 .video-ph span { font-size: 10.5px; font-weight: 400; color: var(--ink-3, #7f8da0); }
 .vbadge { position: absolute; left: 6px; bottom: 6px; font-size: 10.5px; font-weight: 600; background: rgba(24,39,58,.78); color: #fff; padding: 2px 7px; border-radius: 6px; font-variant-numeric: tabular-nums; pointer-events: none; }
 .vbadge.small { left: 4px; bottom: 4px; font-size: 9.5px; padding: 1px 5px; }
+.time-badge { position: absolute; left: 6px; bottom: 6px; font-size: 10px; font-weight: 600; background: rgba(24,39,58,.72); color: #fff; padding: 1px 6px; border-radius: 6px; font-variant-numeric: tabular-nums; pointer-events: none; }
+.time-badge.small { left: 4px; bottom: 4px; font-size: 9.5px; padding: 1px 5px; }
 .video-mini { font-size: 20px; color: var(--blue-deep, #1f5fd0); pointer-events: none; }
 .pvnav { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 5px; font-size: 11px; color: var(--ink-2, #4d5d70); font-variant-numeric: tabular-nums; }
 .pvnav .pri, .foot .pri {

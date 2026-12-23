@@ -19,7 +19,9 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
+# protocol-asset：tauri.conf.json 开了 assetProtocol（录屏 convertFileSrc 播放），
+# 缺这个特性 build.rs 直接报错（2026-12-23 编译失败实证）
+tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 截屏：Apache-2.0，非 GPL，与 MIT 项目兼容

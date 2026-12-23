@@ -320,3 +320,29 @@ pub fn purge_expired_trash() -> Result<String, String> {
     purge_expired();
     Ok("已清理到期暂存".into())
 }
+
+/// 确认删除：不等倒计时，立刻真删暂存目录（文件彻底删除，不可撤销）
+pub fn confirm(id: &str) -> Result<TrashResult, String> {
+    if !valid_id(id) {
+        return Err("删除编号无效".into());
+    }
+    let dir = trash_root().join(id);
+    if !dir.is_dir() {
+        return Ok(result(false, "已删除或已过期".into(), None, 0));
+    }
+    let count = fs::read_to_string(dir.join("manifest.json"))
+        .ok()
+        .and_then(|txt| serde_json::from_str::<Manifest>(&txt).ok())
+        .map(|m| m.count)
+        .unwrap_or(0);
+    fs::remove_dir_all(&dir).map_err(|e| format!("确认删除失败: {}", e))?;
+    Ok(result(true, "已确认删除".into(), None, count))
+}
+
+#[tauri::command]
+pub fn confirm_trash(app: tauri::AppHandle, trash_id: String) -> Result<TrashResult, String> {
+    let r = confirm(&trash_id)?;
+    use tauri::Emitter;
+    let _ = app.emit("batch-changed", ());
+    Ok(r)
+}

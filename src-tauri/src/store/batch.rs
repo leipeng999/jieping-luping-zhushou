@@ -289,6 +289,26 @@ pub(crate) fn items_by_sources(paths: &[String]) -> Vec<BatchItem> {
 }
 
 /// 只从索引移除不动文件（文件已进暂存区）
+/// 改名后同步批次索引：source（及 path 若恰为原文件）指向新路径，小窗不指向旧名
+pub(crate) fn rename_source(old_path: &str, new_path: &str) {
+    let dir = batch_dir();
+    let mut items = load_in(&dir);
+    let mut changed = false;
+    for it in items.iter_mut() {
+        if it.source == old_path {
+            it.source = new_path.to_string();
+            changed = true;
+        }
+        if it.path == old_path {
+            it.path = new_path.to_string();
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = save_in(&dir, &items);
+    }
+}
+
 pub(crate) fn remove_items_from_index(ids: &[String]) {
     if ids.is_empty() { return; }
     let dir = batch_dir();

@@ -19,10 +19,10 @@ pub struct MarkRecord {
     pub region: Option<[i32; 4]>,
     pub text: String,
     pub created_at_ms: i64,
-    /// 段标记（有头有尾）：true=新版段标记；旧版点标记缺此字段，默认 false 不丢
+    /// 旧版段标记（有头有尾）兼容字段：新标记一律点标记 segment=false；旧数据 true 保留能看能切
     #[serde(default)]
     pub segment: bool,
-    /// 段结尾（秒，录制时间轴）；段标记未标结尾时为 None
+    /// 旧版段标记的结尾（秒，录制时间轴）；点标记为 None，只标开头没结尾的旧段也为 None
     #[serde(default)]
     pub end_sec: Option<f64>,
 }
@@ -134,17 +134,16 @@ fn add_mark_impl(
     text: Option<String>,
 ) -> Result<MarkItem, String> {
     let (dir, started_at_ms) = crate::recording::active_ctx(state)?;
-    create_mark(&dir, started_at_ms, rect, text, false, true)
+    create_mark(&dir, started_at_ms, rect, text, true)
 }
 
-/// 新建一条标记：segment=true 为段标记开头（end_sec=None 等下一次按标记补结尾）；
+/// 新建一条点标记：按一次记一个时间点，不用再按结尾。
 /// screenshot=false（纯录音）不截屏，图路径留空
 fn create_mark(
     dir: &Path,
     started_at_ms: i64,
     rect: Option<[i32; 4]>,
     text: Option<String>,
-    segment: bool,
     screenshot: bool,
 ) -> Result<MarkItem, String> {
     let now_ms = chrono::Local::now().timestamp_millis();
@@ -168,7 +167,7 @@ fn create_mark(
             region: rect,
             text: text.unwrap_or_default(),
             created_at_ms: now_ms,
-            segment,
+            segment: false,
             end_sec: None,
         });
         save_marks_raw(dir, &mut marks)?;
@@ -229,7 +228,7 @@ fn create_mark(
         region: rect,
         text: text.unwrap_or_default(),
         created_at_ms: now_ms,
-        segment,
+        segment: false,
         end_sec: None,
     };
     marks.push(rec);
@@ -251,7 +250,7 @@ pub fn add_mark(
 }
 
 /// 轻提示音（不弹屏、不进录屏画面；注意开系统声录制时提示音会进系统声轨）
-/// kind: 0=标开头（MB_OK），1=标结尾（MB_ICONASTERISK，音色不同听得出），2=没录制提醒（MB_ICONEXCLAMATION）
+/// kind: 0=已打标记（MB_OK），2=没录制/失败提醒（MB_ICONEXCLAMATION）
 #[cfg(windows)]
 fn mark_beep(kind: u32) {
     #[link(name = "user32")]
@@ -271,78 +270,36 @@ fn mark_beep(kind: u32) {
 #[cfg(not(windows))]
 fn mark_beep(_kind: u32) {}
 
-/// 当前正在标记的段（段标记且未标结尾）：返回 (第几段, 开头秒)；录制悬浮条红点计时用
-pub fn open_segment(dir: &Path) -> Option<(usize, f64)> {
-    let items = to_items(&load_marks_raw(dir));
-    let segs: Vec<&MarkItem> = items.iter().filter(|m| m.segment).collect();
-    segs.iter()
-        .enumerate()
-        .find(|(_, m)| m.end_sec.is_none())
-        .map(|(i, m)| (i + 1, m.time_sec))
-}
-
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
-pub struct MarkToggle {
+pub struct MarkAdded {
     pub item: MarkItem,
-    /// true=刚标了开头，false=刚标完结尾
-    pub opened: bool,
-    /// 第几段（只数段标记）
-    pub seg_index: usize,
-    pub duration_sec: Option<f64>,
+    /// 第几处标记（全部标记按时间顺序数）
+    pub index: usize,
     pub message: String,
 }
 
-/// 按一次标记：没有未结尾的段就标开头，有就补结尾。录屏带截图，纯录音不截。
-fn toggle_segment(dir: &Path, started_at_ms: i64, screenshot: bool) -> Result<MarkToggle, String> {
-    let now_ms = chrono::Local::now().timestamp_millis();
-    let now_sec = ((now_ms - started_at_ms).max(0) as f64) / 1000.0;
-    let mut marks = load_marks_raw(dir);
-    if let Some(pos) = marks.iter().position(|m| m.segment && m.end_sec.is_none()) {
-        let start = marks[pos].time_sec;
-        let end = now_sec.max(start + 0.1);
-        marks[pos].end_sec = Some(end);
-        let id = marks[pos].id.clone();
-        save_marks_raw(dir, &mut marks)?;
-        let items = to_items(&marks);
-        let seg_index = items
-            .iter()
-            .filter(|m| m.segment)
-            .position(|m| m.id == id)
-            .map(|i| i + 1)
-            .unwrap_or(1);
-        let item = items
-            .into_iter()
-            .find(|m| m.id == id)
-            .ok_or_else(|| "标记保存后未找到".to_string())?;
-        let dur = end - start;
-        return Ok(MarkToggle {
-            item,
-            opened: false,
-            seg_index,
-            duration_sec: Some(dur),
-            message: format!("已标完第 {} 段，共 {:.0} 秒", seg_index, dur),
-        });
-    }
-    let item = create_mark(dir, started_at_ms, None, None, true, screenshot)?;
-    let items = to_items(&load_marks_raw(dir));
-    let seg_index = items
-        .iter()
-        .filter(|m| m.segment)
-        .position(|m| m.id == item.id)
-        .map(|i| i + 1)
-        .unwrap_or(1);
-    Ok(MarkToggle {
-        message: format!("正在标记第 {} 段，再按一次标结尾", seg_index),
+/// 按一次标记 = 新增一个标记点（录屏带截图，纯录音不截），不用再按结尾。
+fn add_point_mark(dir: &Path, started_at_ms: i64, screenshot: bool) -> Result<MarkAdded, String> {
+    let item = create_mark(dir, started_at_ms, None, None, screenshot)?;
+    let index = item.index;
+    Ok(MarkAdded {
+        message: format!("已标记第 {} 处 {}", index, fmt_mmss(item.time_sec)),
         item,
-        opened: true,
-        seg_index,
-        duration_sec: None,
+        index,
     })
 }
 
+/// 上次打标记时刻（毫秒）：300ms 内重复按下视为误触连按，忽略不重复记点
+static LAST_MARK_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
 fn add_mark_and_notify(app: &tauri::AppHandle) {
     use tauri::{Emitter, Manager};
+    let now_ms = chrono::Local::now().timestamp_millis();
+    let prev = LAST_MARK_MS.swap(now_ms, std::sync::atomic::Ordering::SeqCst);
+    if now_ms - prev < 300 {
+        return;
+    }
     // 录屏优先，其次纯录音；都没录就明确提示，不静默
     let ctx: Option<(PathBuf, i64, bool)> = app
         .try_state::<crate::recording::RecordingState>()
@@ -359,11 +316,11 @@ fn add_mark_and_notify(app: &tauri::AppHandle) {
         let _ = app.emit("tray-toast", "还没开始录制，先录制再标记");
         return;
     };
-    match toggle_segment(&dir, started_at_ms, screenshot) {
+    match add_point_mark(&dir, started_at_ms, screenshot) {
         Ok(t) => {
-            mark_beep(if t.opened { 0 } else { 1 });
+            mark_beep(0);
             let _ = app.emit("mark-added", &t.item);
-            let _ = app.emit("mark-segment", &t);
+            let _ = app.emit("mark-flash", &t);
             let _ = app.emit("tray-toast", t.message.clone());
         }
         Err(e) => {
@@ -373,12 +330,12 @@ fn add_mark_and_notify(app: &tauri::AppHandle) {
     }
 }
 
-/// 托盘菜单「打标记」：与热键同一逻辑（标开头/标结尾+提示音）
+/// 托盘菜单「打标记」：与热键同一逻辑（记一个标记点+提示音）
 pub fn add_mark_from_tray(app: &tauri::AppHandle) {
     add_mark_and_notify(app);
 }
 
-/// 全局热键打标记（默认 Alt+M）：录制中标开头/结尾并提示；
+/// 全局热键打标记（默认 Alt+M）：录制中按一次记一个标记点并提示；
 /// 没在录制时明确弹一句「还没开始录制」，不静默
 pub fn add_mark_from_hotkey(app: &tauri::AppHandle) {
     add_mark_and_notify(app);
@@ -847,7 +804,7 @@ pub fn export_recording_notes(dir: String, include_video: Option<bool>) -> Resul
     })
 }
 
-// ===== 按标记段切重点 =====
+// ===== 按标记切重点 =====
 
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -910,9 +867,54 @@ fn run_ffmpeg_hidden(ffmpeg: &Path, args: &[String]) -> Result<(), String> {
     }
 }
 
-/// 按标好的段（开头→结尾）切出每段媒体 + 文字，再拼重点合集。
-/// 只标了开头没标结尾的段：confirm_open_end=false 时返回 OPEN_SEGMENT: 前缀错误，
-/// 前端确认后带 true 再调，结尾按录制结束算。没有段标记不导空文件。
+/// 组装切段区间（起, 止, 标记下标）：点标记到下一个标记点、最后到录制结束；
+/// 旧段标记按自己的起止；只标开头没结尾的旧段需确认后按录制结束算。
+/// marks 须已按 time_sec 排序。太短的区间（<=0.05s）跳过。
+fn cut_ranges(
+    marks: &[MarkRecord],
+    duration: f64,
+    confirm_open_end: bool,
+) -> Result<Vec<(f64, f64, usize)>, String> {
+    let mut ranges: Vec<(f64, f64, usize)> = Vec::new();
+    for (i, m) in marks.iter().enumerate() {
+        let start = m.time_sec.max(0.0);
+        let end = if m.segment {
+            match m.end_sec {
+                Some(e) => e,
+                None => {
+                    if !confirm_open_end {
+                        return Err(format!(
+                            "OPEN_SEGMENT:第 {} 处旧标记只标了开头、没标结尾。按录制结束（{}）当结尾切吗？",
+                            i + 1,
+                            fmt_mmss(duration.max(start))
+                        ));
+                    }
+                    if duration > start {
+                        duration
+                    } else {
+                        return Err("读不到这条录制的总时长，无法给未结尾的旧标记定结尾".into());
+                    }
+                }
+            }
+        } else if i + 1 < marks.len() {
+            marks[i + 1].time_sec
+        } else if duration > start {
+            duration
+        } else {
+            return Err("读不到这条录制的总时长，无法给最后一个标记点定结尾".into());
+        };
+        if end > start + 0.05 {
+            ranges.push((start, end, i));
+        }
+    }
+    Ok(ranges)
+}
+
+/// 按标记切出每段媒体 + 文字，再拼重点合集。
+/// 点标记：一个标记点到下一个标记点算一段，最后一段到录制结束，第一个标记点之前不切。
+/// 旧版段标记（segment+endSec）照旧按起止切；只标开头没结尾的旧段：
+/// confirm_open_end=false 时返回 OPEN_SEGMENT: 前缀错误，前端确认后带 true 再调，
+/// 结尾按录制结束算。点标记和旧段标记混合也能切。没有标记不导空文件。
 #[tauri::command(async)]
 pub fn cut_mark_segments(
     dir: String,
@@ -934,41 +936,17 @@ pub fn cut_mark_segments(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.created_at_ms.cmp(&b.created_at_ms))
     });
-    let segs: Vec<&MarkRecord> = marks.iter().filter(|m| m.segment).collect();
-    if segs.is_empty() {
-        if marks.is_empty() {
-            return Err("还没有标记段：录制时按 Alt+M 标开头、再按一次标结尾，标好后再来切".into());
-        }
-        return Err("这条是旧版点标记（只有时间点、没有开头结尾），不能按段切；新录制时按 Alt+M 标开头、再按标结尾".into());
+    if marks.is_empty() {
+        return Err("还没有标记：录制时按 Alt+M 打标记点，标好后再来切".into());
     }
     let duration = media_duration_sec(&d, &media);
-    // 组装每段起止；未结尾段需确认
-    let mut ranges: Vec<(f64, f64, &MarkRecord)> = Vec::new();
-    for (i, m) in segs.iter().enumerate() {
-        let start = m.time_sec.max(0.0);
-        let end = match m.end_sec {
-            Some(e) => e,
-            None => {
-                if !confirm_open_end.unwrap_or(false) {
-                    return Err(format!(
-                        "OPEN_SEGMENT:第 {} 段只标了开头、没标结尾。按录制结束（{}）当结尾切吗？",
-                        i + 1,
-                        fmt_mmss(duration.max(start))
-                    ));
-                }
-                if duration > start {
-                    duration
-                } else {
-                    return Err("读不到这条录制的总时长，无法给未结尾的段定结尾".into());
-                }
-            }
-        };
-        if end > start + 0.05 {
-            ranges.push((start, end, m));
-        }
-    }
+    let ranges: Vec<(f64, f64, &MarkRecord)> =
+        cut_ranges(&marks, duration, confirm_open_end.unwrap_or(false))?
+            .into_iter()
+            .map(|(st, en, i)| (st, en, &marks[i]))
+            .collect();
     if ranges.is_empty() {
-        return Err("标记段太短，没有可切的内容".into());
+        return Err("标记间隔太短，没有可切的内容".into());
     }
     let ffmpeg = crate::recording::resolve_ffmpeg(None)
         .ok_or_else(|| "未找到 ffmpeg.exe：请把 ffmpeg.exe 放到程序同目录后重试".to_string())?;
@@ -1149,4 +1127,39 @@ mod tests {
         assert_eq!(chunks[3].text.trim(), "回退段");
         assert!((chunks[3].end - 4.0).abs() < 1e-6);
     }
+    fn mk(time_sec: f64, segment: bool, end_sec: Option<f64>) -> MarkRecord {
+        MarkRecord {
+            id: format!("m_{}", time_sec),
+            time_sec,
+            full_path: String::new(),
+            thumb_path: String::new(),
+            width: 0,
+            height: 0,
+            region: None,
+            text: String::new(),
+            created_at_ms: 0,
+            segment,
+            end_sec,
+        }
+    }
+
+    #[test]
+    fn cut_ranges_points_to_next_and_end() {
+        let marks = vec![mk(5.0, false, None), mk(12.0, false, None), mk(20.0, false, None)];
+        let r = cut_ranges(&marks, 30.0, false).unwrap();
+        assert_eq!(r, vec![(5.0, 12.0, 0), (12.0, 20.0, 1), (20.0, 30.0, 2)]);
+    }
+
+    #[test]
+    fn cut_ranges_mixed_old_segment_and_points() {
+        // 旧段 3-8、点 10、点 15，总长 25：旧段按起止，点到下一点/结尾
+        let marks = vec![mk(3.0, true, Some(8.0)), mk(10.0, false, None), mk(15.0, false, None)];
+        let r = cut_ranges(&marks, 25.0, false).unwrap();
+        assert_eq!(r, vec![(3.0, 8.0, 0), (10.0, 15.0, 1), (15.0, 25.0, 2)]);
+        // 只标开头没结尾的旧段：未确认报错带 OPEN_SEGMENT 前缀，确认后到录制结束
+        let open = vec![mk(4.0, true, None)];
+        assert!(cut_ranges(&open, 25.0, false).unwrap_err().starts_with("OPEN_SEGMENT:"));
+        assert_eq!(cut_ranges(&open, 25.0, true).unwrap(), vec![(4.0, 25.0, 0)]);
+    }
+
 }

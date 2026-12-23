@@ -46,7 +46,13 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": [
+          "$PICTURE/截屏标注工具/recordings/**"
+        ]
+      }
     }
   },
   "bundle": {

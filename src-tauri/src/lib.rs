@@ -36,6 +36,7 @@ use store::{
     import_asset, list_assets, list_batch, remove_batch_item, remove_batch_items, save_asset,
     save_asset_as,
     set_asset_pinned,
+    rename_history_file,
 };
 use voice::transcribe::{check_whisper, save_audio_wav, save_audio_wav_in, transcribe_audio};
 use voice::cloud_asr::{get_asr_config, set_asr_config};
@@ -144,6 +145,7 @@ pub fn run() {
             remove_batch_item,
             remove_batch_items,
             store::trash::undo_trash,
+            store::trash::confirm_trash,
             store::trash::purge_expired_trash,
             clear_batch,
             show_tray,
@@ -208,6 +210,7 @@ pub fn run() {
             region_preview_payload,
             set_asset_pinned,
             delete_assets,
+            rename_history_file,
             save_asset_as,
             import_asset,
             get_action_hotkeys,

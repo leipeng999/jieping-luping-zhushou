@@ -170,10 +170,6 @@ pub struct RecordingBarStatus {
     /// 悬浮条点开只能记为下次生效，不能假装本次已录上）
     pub system_available: bool,
     pub mic_available: bool,
-    /// 正在标记段（Alt+M 已标开头未标结尾）：悬浮条红点闪烁+计时
-    pub marking: bool,
-    pub mark_index: usize,
-    pub mark_elapsed_sec: f64,
 }
 
 impl ActiveRecording {
@@ -189,11 +185,6 @@ impl ActiveRecording {
     }
     fn bar_status(&self) -> RecordingBarStatus {
         let elapsed_sec = self.elapsed().as_secs_f64();
-        let (marking, mark_index, mark_elapsed_sec) =
-            match crate::session_notes::open_segment(&self.dir) {
-                Some((idx, start)) => (true, idx, (elapsed_sec - start).max(0.0)),
-                None => (false, 0, 0.0),
-            };
         let track = |kind: CaptureKind| {
             self.captures
                 .iter()
@@ -211,9 +202,6 @@ impl ActiveRecording {
             mic_on: mic.unwrap_or(false),
             system_available: system.is_some(),
             mic_available: mic.is_some(),
-            marking,
-            mark_index,
-            mark_elapsed_sec,
         }
     }
 }
@@ -235,7 +223,7 @@ pub struct ActiveAudioRecording {
     started_at_ms: i64,
 }
 
-/// 取当前纯录音会话目录与开始时间；未在录音返回 Err（Alt+M 标记段用）
+/// 取当前纯录音会话目录与开始时间；未在录音返回 Err（Alt+M 打标记点用）
 pub fn active_audio_ctx(state: &AudioRecordingState) -> Result<(PathBuf, i64), String> {
     let guard = state.0.lock().map_err(|_| "录音状态异常".to_string())?;
     let active = guard
@@ -948,9 +936,6 @@ fn bar_status_of(state: &RecordingState) -> RecordingBarStatus {
             mic_on: false,
             system_available: false,
             mic_available: false,
-            marking: false,
-            mark_index: 0,
-            mark_elapsed_sec: 0.0,
         })
 }
 

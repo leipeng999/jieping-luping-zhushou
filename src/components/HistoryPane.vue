@@ -136,6 +136,18 @@ function fileName(p: string) {
   const i = Math.max(p.lastIndexOf("\\"), p.lastIndexOf("/"));
   return i >= 0 ? p.slice(i + 1) : p;
 }
+/** 悬停提示：只显示几月几号几时几分 + 图片名称；时间解析不到只显示名称，不显示假时间 */
+function hoverTitle(a: AssetRecord): string {
+  const name = fileName(a.path || "");
+  let d = new Date(a.createdAt || "");
+  if (isNaN(d.getTime())) {
+    const m = name.match(/(20\d{2})[-_]?(\d{2})[-_]?(\d{2})[-_ T]?(\d{2})[:_-]?(\d{2})(?:[:_-]?(\d{2}))?/);
+    if (m) d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0));
+  }
+  if (isNaN(d.getTime())) return name;
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${p(d.getHours())}:${p(d.getMinutes())} · ${name}`;
+}
 
 async function loadThumb(id: string) {
   if (thumbs.value[id]) return;
@@ -598,7 +610,7 @@ defineExpose({ reload, selectedId });
           :key="a.id"
           class="hist-row"
           :class="{ on: selectedId === a.id, checked: checked.includes(a.id), pinned: a.pinned }"
-          title="单击预览 · 按住拖出文件（勾选多张时拖出全部勾选）· 双击编辑"
+          :title="hoverTitle(a)"
           :data-hist-id="a.id"
           @pointerdown="onHistRowPointerDown($event, a)"
           @click="onHistRowClick(a)"
