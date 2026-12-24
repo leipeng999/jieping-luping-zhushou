@@ -104,6 +104,27 @@ struct PhysRegion {
     y: u32,
     width: u32,
     height: u32,
+    /// 显示器缩放与物理尺寸：区域框定位/悬浮条对齐用
+    scale: f64,
+    monitor_width: u32,
+    monitor_height: u32,
+}
+
+impl PhysRegion {
+    /// 区域框/悬浮条定位用的绝对物理矩形
+    fn frame_rect(&self) -> crate::aux_windows::RegionFrameRect {
+        crate::aux_windows::RegionFrameRect {
+            x: self.origin_x + self.x as i32,
+            y: self.origin_y + self.y as i32,
+            width: self.width,
+            height: self.height,
+            scale: self.scale,
+            monitor_x: self.origin_x,
+            monitor_y: self.origin_y,
+            monitor_width: self.monitor_width,
+            monitor_height: self.monitor_height,
+        }
+    }
 }
 
 fn phys_region(r: &RecordRegion) -> Result<PhysRegion, String> {
@@ -133,6 +154,9 @@ fn phys_region(r: &RecordRegion) -> Result<PhysRegion, String> {
         y,
         width,
         height,
+        scale: sf,
+        monitor_width: mw,
+        monitor_height: mh,
     })
 }
 
@@ -151,6 +175,8 @@ pub struct ActiveRecording {
     pause_started: Option<Instant>,
     paused_total: Duration,
     pause_flag: Arc<AtomicBool>,
+    /// 区域录屏范围（全屏为 None）：区域框显隐/恢复以此为准
+    region: Option<PhysRegion>,
 }
 
 /// 录屏悬浮条状态（暂停/继续/计时显示 + 事件 payload）
@@ -942,9 +968,7 @@ fn bar_status_of(state: &RecordingState) -> RecordingBarStatus {
 fn emit_bar_state(app: &tauri::AppHandle, state: &RecordingState) {
     use tauri::Emitter;
     let st = bar_status_of(state);
-    let _ = app.emit_to("recordbar", "recording-bar-state", st);
-    let _ = app.emit_to("main", "recording-bar-state", st);
-    let _ = app.emit_to("tray", "recording-bar-state", st);
+    let _ = app.emit("recording-bar-state", st);
 }
 
 /// 点停止瞬间调用：冻结最后时长进快照并广播，保存期间三处都显示正在保存
@@ -967,8 +991,10 @@ fn clear_stopping() {
 
 /// 悬浮条计时/状态轮询（窗口刚建时事件可能错过，轮询兜底）
 #[tauri::command]
-pub fn recording_bar_status(state: tauri::State<'_, RecordingState>) -> RecordingBarStatus {
-    bar_status_of(&state)
+pub async fn recording_bar_status(
+    state: tauri::State<'_, RecordingState>,
+) -> Result<RecordingBarStatus, String> {
+    Ok(bar_status_of(&state))
 }
 
 /// 录制中切换声音开关的结果：applied=false 表示这一路本次没在采集，
@@ -1108,8 +1134,22 @@ pub fn start_recording(
     if res.is_ok() {
         clear_stopping();
         // 所有入口（主窗/小窗/托盘/热键/区域录屏）最终都走 start_recording，
-        // 在这里统一出悬浮条；显示失败不推翻已开始的录屏，提示改用托盘/热键停
-        if let Err(e) = crate::aux_windows::show_record_bar(&app) {
+        // 在这里统一出悬浮条；区域录屏另出区域框、悬浮条对齐区域上边，
+        // 全屏录屏不显示区域框。显示失败不推翻已开始的录屏，提示改用托盘/热键停
+        let frame = active_region_frame(&app);
+        match frame {
+            Some(r) => {
+                if let Err(e) = crate::aux_windows::show_region_frame(&app, r) {
+                    use tauri::Emitter;
+                    let _ = app.emit(
+                        "tray-toast",
+                        format!("区域录屏框显示失败：{}，录屏本身不受影响", e),
+                    );
+                }
+            }
+            None => crate::aux_windows::hide_region_frame(&app),
+        }
+        if let Err(e) = crate::aux_windows::show_record_bar(&app, frame) {
             use tauri::Emitter;
             let _ = app.emit(
                 "tray-toast",
@@ -1119,6 +1159,7 @@ pub fn start_recording(
             emit_bar_state(&app, &state);
         }
     } else if !is_recording(&app) {
+        // hide_record_bar 一并收区域框
         crate::aux_windows::hide_record_bar(&app);
     }
     res
@@ -1204,6 +1245,7 @@ fn start_recording_impl(
         pause_started: None,
         paused_total: Duration::ZERO,
         pause_flag,
+        region: phys,
     });
     // 写日志便于排查黑框/坐标问题：抓屏方式 + 区域物理坐标
     let region_desc = match &phys {
@@ -1261,12 +1303,12 @@ pub fn stop_recording_bar(
     match &res {
         Ok(stop) => {
             let _ = app.emit("recording-stopped", stop.clone());
-            let _ = app.emit_to("main", "recording-finished", stop.clone());
-            crate::platform::show_main(&app);
+            let _ = app.emit("recording-finished", stop.clone());
+            crate::platform::show_main_if_exists(&app);
         }
         Err(e) => {
             let _ = app.emit("recording-stop-error", e.clone());
-            crate::platform::show_main(&app);
+            crate::platform::show_main_if_exists(&app);
         }
     }
     res
@@ -1291,6 +1333,7 @@ fn stop_recording_impl(state: &RecordingState) -> Result<RecordingStop, String> 
         pause_started,
         paused_total,
         pause_flag,
+        region: _,
     } = active;
     // 暂停中停止：先恢复 ffmpeg，否则它读不到下面发的 q、只能超时强杀，
     // mp4 的 moov 写不完会损坏。音频 pause_flag 保持 true，尾巴段仍丢弃。
@@ -1405,6 +1448,23 @@ fn stop_recording_impl(state: &RecordingState) -> Result<RecordingStop, String> 
             duration_sec, saved_note
         )
     };
+    // 成品后端直接入小窗批次：此前只靠前端 recording-finished 事件入批，
+    // 停止时小窗关着、主窗不存在就没人接事件，文件落了盘小窗却看不到，
+    // 用户以为没保存。入批失败不推翻保存结果，日志与提示里说清。
+    let mut batch_note = String::new();
+    if video_bytes > 0 {
+        let vp = saved_path.clone().unwrap_or_else(|| video_path.clone());
+        match crate::store::batch::add_batch_item_backend(&vp.to_string_lossy(), "video") {
+            Ok(_) => batch_note = "，已进小窗视频".to_string(),
+            Err(e) => batch_note = format!("（进小窗失败：{}，文件已保存）", e),
+        }
+    }
+    let message = format!("{}{}", message, batch_note);
+    crate::app_info::write_log(
+        if video_bytes > 0 { "信息" } else { "错误" },
+        "录屏",
+        &format!("已停止 id={} {}", id, message),
+    );
     Ok(RecordingStop {
         id,
         dir: dir.to_string_lossy().to_string(),
@@ -1567,6 +1627,8 @@ pub struct RecordingItem {
     pub size_bytes: u64,
     pub modified_ms: i64,
     pub duration_sec: Option<f64>,
+    /// 该会话标记数（marks.json 数组长度）；前端有标记才在行内显示「切段」按钮
+    pub mark_count: usize,
 }
 
 fn wav_duration_sec(path: &Path) -> Option<f64> {
@@ -1638,6 +1700,11 @@ pub fn list_recordings() -> Vec<RecordingItem> {
             .trim_start_matches("audio_")
             .trim_start_matches("rec_")
             .replace('_', " ");
+        let mark_count = fs::read_to_string(dir.join("marks.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.as_array().map(|a| a.len()))
+            .unwrap_or(0);
         out.push(RecordingItem {
             name: format!("{} {}", if kind == "audio" { "录音" } else { "录屏" }, stamp),
             id,
@@ -1647,6 +1714,7 @@ pub fn list_recordings() -> Vec<RecordingItem> {
             size_bytes: meta.len(),
             modified_ms: modified_ms(&file),
             duration_sec,
+            mark_count,
         });
     }
     out.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then(b.id.cmp(&a.id)));
@@ -1753,16 +1821,16 @@ pub fn stop_recording_and_emit(app: &tauri::AppHandle) {
         Ok(res) => {
             crate::aux_windows::hide_record_bar(app);
             let _ = app.emit("recording-stopped", res.clone());
-            let _ = app.emit_to("main", "recording-finished", res.clone());
+            let _ = app.emit("recording-finished", res.clone());
             // show_main 做 unminimize+show+focus：主窗最小化在任务栏时也能恢复
-            crate::platform::show_main(app);
+            crate::platform::show_main_if_exists(app);
         }
         Err(e) => {
             if !is_recording(app) {
                 crate::aux_windows::hide_record_bar(app);
             }
             let _ = app.emit("recording-stop-error", e);
-            crate::platform::show_main(app);
+            crate::platform::show_main_if_exists(app);
         }
     }
     // 托盘停止后（含异常）按真实状态刷新菜单，避免残留「停止录屏」
@@ -1773,6 +1841,19 @@ pub fn stop_recording_and_emit(app: &tauri::AppHandle) {
 pub fn recording_status(state: tauri::State<'_, RecordingState>) -> Result<bool, String> {
     let guard = state.0.lock().map_err(|_| "录屏状态异常".to_string())?;
     Ok(guard.is_some())
+}
+
+/// 当前区域录屏的物理矩形（全屏录屏/没在录返回 None），
+/// 区域框恢复与悬浮条对齐以此为准，不凭前端记忆。
+pub fn active_region_frame(
+    app: &tauri::AppHandle,
+) -> Option<crate::aux_windows::RegionFrameRect> {
+    use tauri::Manager;
+    app.try_state::<RecordingState>().and_then(|s| {
+        s.0.lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|a| a.region.map(|r| r.frame_rect())))
+    })
 }
 
 /// 当前是否正在录屏（不需要 state 时给托盘用）

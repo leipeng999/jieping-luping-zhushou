@@ -10,41 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [
-      {
-        "label": "main",
-        "title": "截屏助手",
-        "width": 1400,
-        "height": 780,
-        "resizable": true,
-        "center": true,
-        "skipTaskbar": false,
-        "minWidth": 960,
-        "minHeight": 600
-      },
-      {
-        "label": "editor",
-        "title": "批注编辑器",
-        "width": 1200,
-        "height": 800,
-        "resizable": true,
-        "visible": false,
-        "skipTaskbar": true,
-        "center": true
-      },
-      {
-        "label": "tray",
-        "title": "批次托盘",
-        "width": 340,
-        "height": 300,
-        "resizable": false,
-        "visible": false,
-        "decorations": false,
-        "transparent": true,
-        "skipTaskbar": true,
-        "alwaysOnTop": true
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": null,
       "assetProtocol": {

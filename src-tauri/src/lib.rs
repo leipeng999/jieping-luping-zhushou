@@ -28,7 +28,7 @@ use app_info::{
 use capture::{
     capture_full, capture_full_base64, capture_region, capture_region_base64, close_overlay,
     copy_image_to_clipboard, auto_scroll_step, crop_frozen, files_same, list_monitors,
-    open_overlay, overlay_payload, overlay_ready, overlay_status, read_image_base64, save_canvas_png,
+    open_overlay, overlay_payload, overlay_ready, overlay_status, read_image_base64, read_thumb_base64, save_canvas_png,
     stitch_files, OverlayState,
 };
 use store::{
@@ -43,25 +43,30 @@ use voice::cloud_asr::{get_asr_config, set_asr_config};
 use voice::media::transcribe_media;
 use export::{export_session, pack_for_ai};
 use session_notes::{
-    add_mark, cut_mark_segments, delete_mark, export_recording_notes, list_marks, merge_mark,
+    add_mark, copy_cut_segment, cut_mark_segments, delete_cut_segment, delete_mark,
+    export_recording_notes, list_cut_segments, list_marks, merge_mark, update_cut_segment,
     transcribe_session,
     update_mark_text,
 };
 use platform::{
-    capture_full_hidden, capture_region_preset, hide_region_preview, region_preview_payload,
+    capture_full_hidden, capture_region_preset, hide_region_preview, region_preview_heartbeat, region_preview_payload,
     show_region_preview, get_action_hotkeys, get_hotkey_info,
-    close_tray, get_hotkey_status, hide_tray,
-    refresh_hotkeys_and_tray, save_tray_position, set_action_hotkey, set_hotkey, show_main_window,
-    show_tray, tray_visible,
+    close_main_window, close_tray, get_hotkey_status, hide_tray, load_editor_draft,
+    main_window_exists, queue_main_intent, refresh_hotkeys_and_tray, save_editor_draft,
+    save_tray_position, set_action_hotkey, set_hotkey, show_main_window,
+    show_tray, take_main_intents, tray_visible,
 };
 use tauri::Manager as _;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        // 单实例：重复启动时新进程直接退出，并把已运行的主窗口唤到前台
+        // 单实例：重复启动时新进程直接退出，并把已运行的预览小窗唤到前台（低内存：不建主窗）
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            platform::show_main(app);
+            let app2 = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = platform::show_tray(app2, Some(true)).await;
+            });
         }))
         .manage(OverlayState(std::sync::Mutex::new(None)))
         .manage(recording::RecordingState(std::sync::Mutex::new(None)))
@@ -78,24 +83,39 @@ pub fn run() {
             platform::start_hotkey_listener(app.handle().clone());
             // 删除暂存区：启动清过期 + 后台每 15 秒清，60 秒到期真删
             store::trash::start_purge_thread();
+            // 低内存流程：启动只开预览小窗+托盘，主窗不存在，用时再建
+            let app2 = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = platform::show_tray(app2, Some(true)).await;
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
-            // 主窗口点关闭时隐藏到托盘，托盘菜单「退出」才真正退出
+            // 窗口真销毁后再刷托盘菜单：关小窗时菜单若在销毁前重建，文案会停在
+            // 「关闭小窗」与真实状态不符（2026-12-24 真机）；销毁完成刷一次兜底。
+            if matches!(window.label(), "tray" | "main")
+                && matches!(event, tauri::WindowEvent::Destroyed)
+            {
+                platform::refresh_tray_menu(window.app_handle());
+            }
+            // 主窗点右上角关闭：先拦下通知前端存标注草稿，前端随后调
+            // close_main_window("icon") 真销毁主窗+小窗、只留托盘；
+            // 程序主动关（回小窗/只留托盘）已放行则直接关。3 秒没回音强制关，防卡死。
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
-                    // 小窗还开着时主窗转最小化留在任务栏，点图标能恢复；
-                    // 小窗没开则维持原样：隐藏到系统托盘
-                    let app = window.app_handle();
-                    let tray_visible = app
-                        .get_webview_window("tray")
-                        .and_then(|w| w.is_visible().ok())
-                        .unwrap_or(false);
-                    if tray_visible {
-                        platform::ensure_main_taskbar(app);
+                    if platform::allow_main_close() {
+                        return;
                     }
+                    api.prevent_close();
+                    let app = window.app_handle().clone();
+                    use tauri::Emitter as _;
+                    let _ = app.emit_to("main", "main-close-requested", ());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                        if app.get_webview_window("main").is_some() {
+                            platform::close_main_window(app, "icon".into());
+                        }
+                    });
                 }
             }
         })
@@ -115,6 +135,7 @@ pub fn run() {
             capture_full_base64,
             capture_full_hidden,
             read_image_base64,
+            read_thumb_base64,
             copy_image_to_clipboard,
             save_canvas_png,
             stitch_files,
@@ -172,6 +193,10 @@ pub fn run() {
             recording::set_mic_offset,
             add_mark,
             cut_mark_segments,
+            list_cut_segments,
+            update_cut_segment,
+            delete_cut_segment,
+            copy_cut_segment,
             list_marks,
             update_mark_text,
             merge_mark,
@@ -207,6 +232,7 @@ pub fn run() {
             capture_region_preset,
             show_region_preview,
             hide_region_preview,
+            region_preview_heartbeat,
             region_preview_payload,
             set_asset_pinned,
             delete_assets,
@@ -219,7 +245,17 @@ pub fn run() {
             ai_link::ai_link_status,
             ai_link::ai_link_test,
             ai_link::upload_ai_link_pack,
+            ai_link::pack_transcript_info,
+            queue_main_intent,
+            take_main_intents,
+            main_window_exists,
+            close_main_window,
+            save_editor_draft,
+            load_editor_draft,
             ai_link::cancel_ai_link_upload,
+            ai_link::list_pack_history,
+            ai_link::delete_pack_history,
+            ai_link::clear_pack_history,
             dialogs::pick_any_file,
             openai_compat::test_openai_compat,
             api_test::test_api_sample,
@@ -231,6 +267,14 @@ pub fn run() {
             pin::unlock_pin,
             pin::pin_clipboard_image,
         ])
-        .run(tauri::generate_context!())
-        .expect("截屏助手启动失败");
+        .build(tauri::generate_context!())
+        .expect("截屏助手启动失败")
+        .run(|_app, event| {
+            // 低内存流程：窗口全关（只剩托盘）不退出；托盘「退出」走 app.exit(0) 带 code 放行
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                if code.is_none() {
+                    api.prevent_exit();
+                }
+            }
+        });
 }

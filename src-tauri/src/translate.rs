@@ -116,6 +116,136 @@ fn detect_lang(text: &str) -> &'static str {
     }
 }
 
+/// 常用词兜底词典（英文小写 -> 中文）：免费翻译对 Cash/Alipay/Bank 这类
+/// 专有名词/短词常原样返回，前端会误报「译文与原文相同，无需翻译」。
+/// 只在译文与原文逐行相同（服务没译）时逐词转换，不覆盖正常译文。
+const COMMON_WORDS_EN_ZH: &[(&str, &str)] = &[
+    ("cash", "现金"), ("bank", "银行"), ("card", "卡"), ("alipay", "支付宝"),
+    ("wechat", "微信"), ("credit card", "信用卡"), ("bank card", "银行卡"),
+    ("payment", "付款"), ("payment method", "支付方式"), ("paid", "已支付"),
+    ("unpaid", "未支付"), ("pending", "待处理"), ("approved", "已批准"),
+    ("rejected", "已拒绝"), ("status", "状态"), ("total", "合计"),
+    ("amount", "金额"), ("total amount", "总金额"), ("date", "日期"),
+    ("time", "时间"), ("name", "姓名"), ("note", "备注"), ("notes", "备注"),
+    ("invoice", "发票"), ("account", "账户"), ("voucher", "凭证"),
+    ("category", "类别"), ("department", "部门"), ("approver", "审批人"),
+    ("expense", "费用"), ("expenses", "费用"), ("travel", "差旅"),
+    ("office", "办公"), ("operation", "运营"), ("operations", "运营"),
+    ("sales", "销售"), ("marketing", "市场"), ("finance", "财务"),
+    ("price", "价格"), ("quantity", "数量"), ("unit", "单位"),
+    ("address", "地址"), ("phone", "电话"), ("email", "邮箱"),
+    ("yes", "是"), ("no", "否"), ("ok", "确定"), ("cancel", "取消"),
+    ("save", "保存"), ("delete", "删除"), ("edit", "编辑"), ("add", "添加"),
+    ("search", "搜索"), ("settings", "设置"), ("home", "首页"),
+    ("back", "返回"), ("next", "下一步"), ("finish", "完成"),
+    ("success", "成功"), ("failed", "失败"), ("error", "错误"),
+    ("warning", "警告"), ("loading", "加载中"), ("download", "下载"),
+    ("upload", "上传"), ("file", "文件"), ("image", "图片"),
+    ("video", "视频"), ("text", "文字"), ("language", "语言"),
+    ("chinese", "中文"), ("english", "英文"), ("today", "今天"),
+    ("yesterday", "昨天"), ("tomorrow", "明天"), ("morning", "上午"),
+    ("afternoon", "下午"), ("evening", "晚上"), ("monday", "星期一"),
+    ("tuesday", "星期二"), ("wednesday", "星期三"), ("thursday", "星期四"),
+    ("friday", "星期五"), ("saturday", "星期六"), ("sunday", "星期日"),
+];
+
+fn dict_lookup_en_zh(word: &str) -> Option<&'static str> {
+    let key = word.trim().trim_matches(|c: char| "：:，,。.；;、".contains(c)).to_lowercase();
+    COMMON_WORDS_EN_ZH.iter().find(|(en, _)| *en == key).map(|(_, zh)| *zh)
+}
+
+/// 单行常用词转换：整行短语优先，否则逐词（全部词都在词典里才转，防半截乱拼）
+fn dict_translate_line(line: &str, src_lang: &str, to: &str) -> Option<String> {
+    let t = line.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if src_lang == "en" && to == "zh" {
+        if let Some(zh) = dict_lookup_en_zh(t) {
+            return Some(zh.to_string());
+        }
+        let words: Vec<&str> = t.split_whitespace().collect();
+        if words.len() > 1 && words.len() <= 4 {
+            let mut parts: Vec<&str> = Vec::new();
+            for w in &words {
+                parts.push(dict_lookup_en_zh(w)?);
+            }
+            return Some(parts.join(""));
+        }
+        None
+    } else if src_lang == "zh" && to == "en" {
+        // 中文只认整词条目（无分词不硬拆），英文首字母大写
+        let (en, _) = COMMON_WORDS_EN_ZH.iter().find(|(_, zh)| *zh == t)?;
+        let mut chars = en.chars();
+        let first = chars.next()?.to_uppercase().collect::<String>();
+        Some(first + chars.as_str())
+    } else {
+        None
+    }
+}
+
+fn src_lang_of(text: &str, from: &str) -> &'static str {
+    if from.is_empty() || from == "auto" {
+        detect_lang(text)
+    } else {
+        norm_lang(from)
+    }
+}
+
+/// 译文逐行与原文相同（翻译服务没译短词）时，用常用词词典逐行转换。
+/// 原文已是目标语言时不动。返回 (文本, 是否用了词典)。
+fn dict_fallback_unchanged(src: &str, out: &str, from: &str, to: &str) -> (String, bool) {
+    let src_lang = src_lang_of(src, from);
+    if src_lang == to {
+        return (out.to_string(), false);
+    }
+    let src_lines: Vec<&str> = src.lines().collect();
+    let out_lines: Vec<&str> = out.lines().collect();
+    if !src_lines.is_empty() && src_lines.len() == out_lines.len() {
+        let mut changed = false;
+        let fixed: Vec<String> = src_lines
+            .iter()
+            .zip(out_lines.iter())
+            .map(|(s, o)| {
+                if o.trim().eq_ignore_ascii_case(s.trim()) {
+                    if let Some(zh) = dict_translate_line(s, src_lang, to) {
+                        changed = true;
+                        return zh;
+                    }
+                }
+                o.to_string()
+            })
+            .collect();
+        return (fixed.join("\n"), changed);
+    }
+    if out.trim().eq_ignore_ascii_case(src.trim()) {
+        if let Some(zh) = dict_translate_line(src, src_lang, to) {
+            return (zh, true);
+        }
+    }
+    (out.to_string(), false)
+}
+
+/// 全部行都能用常用词词典转时整段转换（免费接口限流/失败时的本地兜底，不联网）
+fn dict_translate_all(src: &str, from: &str, to: &str) -> Option<String> {
+    let src_lang = src_lang_of(src, from);
+    if src_lang == to {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for line in src.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        parts.push(dict_translate_line(line, src_lang, to)?);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
 fn url_encode(s: &str) -> String {
     let mut out = String::new();
     for &b in s.as_bytes() {
@@ -337,11 +467,16 @@ pub fn translate_text(
         // 用户明确选了通用接口：失败直接报错，不悄悄把文本发给备用第三方接口
         let ocfg = crate::settings::get_settings_in(&cfg_path()).translate_openai;
         let out = crate::openai_compat::translate_text(&ocfg, &text, lang_display(to_norm))?;
+        let (out, dicted) = dict_fallback_unchanged(&text, &out, from_norm, to_norm);
         return Ok(TranslateResult {
             text: out,
             engine: "openai".into(),
             to: to_norm.into(),
-            note: format!("通用接口翻译（模型 {}）", ocfg.model.trim()),
+            note: format!(
+                "通用接口翻译（模型 {}）{}",
+                ocfg.model.trim(),
+                if dicted { "；翻译服务没译的短词已按常用词转换" } else { "" }
+            ),
         });
     }
 
@@ -349,12 +484,17 @@ pub fn translate_text(
     if prefer != "mymemory" && has_key && !TENCENT_TMT_UNAVAILABLE.load(Ordering::Relaxed) {
         match tencent_translate(&text, from_norm, to_norm) {
             Ok(t) => {
+                let (t, dicted) = dict_fallback_unchanged(&text, &t, from_norm, to_norm);
                 return Ok(TranslateResult {
                     text: t,
                     engine: "tencent-tmt".into(),
                     to: to_norm.into(),
-                    note: "腾讯云机器翻译".into(),
-                })
+                    note: if dicted {
+                        "腾讯云机器翻译；翻译服务没译的短词已按常用词转换".into()
+                    } else {
+                        "腾讯云机器翻译".into()
+                    },
+                });
             }
             Err(e) => {
                 // 账号未开通机器翻译：记住，本次运行不再优先试，直接走备用
@@ -369,11 +509,32 @@ pub fn translate_text(
         note = "已使用备用免费接口 MyMemory（文本会发送到第三方）".into();
     }
 
-    // 全部失败只给用户一句人话，英文错误码进日志不甩界面
-    let out = mymemory_translate(&text, from_norm, to_norm).map_err(|e| {
-        eprintln!("[translate] 备用翻译接口失败：{}（{}）", e, note);
-        "翻译暂时不可用，稍后再试".to_string()
-    })?;
+    // 全部失败只给用户一句人话，英文错误码进日志不甩界面；
+    // 但整段都是常用短词时本地词典直接转，不因免费接口限流报失败
+    let out = match mymemory_translate(&text, from_norm, to_norm) {
+        Ok(out) => {
+            let (out, dicted) = dict_fallback_unchanged(&text, &out, from_norm, to_norm);
+            if dicted {
+                if note.is_empty() {
+                    note = "翻译服务没译的短词已按常用词转换".into();
+                } else {
+                    note.push_str("；翻译服务没译的短词已按常用词转换");
+                }
+            }
+            out
+        }
+        Err(e) => match dict_translate_all(&text, from_norm, to_norm) {
+            Some(local) => {
+                eprintln!("[translate] 备用翻译接口失败，常用词本地转换：{}（{}）", e, note);
+                note = "翻译服务没译，已按常用词转换".into();
+                local
+            }
+            None => {
+                eprintln!("[translate] 备用翻译接口失败：{}（{}）", e, note);
+                return Err("翻译暂时不可用，稍后再试".to_string());
+            }
+        },
+    };
     Ok(TranslateResult {
         text: out,
         engine: "mymemory".into(),
@@ -495,6 +656,26 @@ mod tests {
     #[test]
     fn html_entities_decoded() {
         assert_eq!(decode_entities("It&#39;s &quot;ok&quot; &amp; fine"), "It's \"ok\" & fine");
+    }
+
+    #[test]
+    fn dict_fallback_converts_unchanged_english_column() {
+        // 费用表支付方式列：免费翻译整列原样返回时逐词转中文
+        let src = "Cash\nAlipay\nBank\nWeChat\nCard";
+        let (out, dicted) = dict_fallback_unchanged(src, src, "auto", "zh");
+        assert!(dicted);
+        assert_eq!(out, "现金\n支付宝\n银行\n微信\n卡");
+        // 部分行已译、部分行原样：只补没译的行
+        let (out2, d2) = dict_fallback_unchanged(src, "现金\nAlipay\n银行\nWeChat\n卡", "auto", "zh");
+        assert!(d2);
+        assert_eq!(out2, "现金\n支付宝\n银行\n微信\n卡");
+        // 原文已是中文译中文：不动
+        let (out3, d3) = dict_fallback_unchanged("现金", "现金", "auto", "zh");
+        assert!(!d3);
+        assert_eq!(out3, "现金");
+        // 词典外短词不乱转；整段全常用词可本地转
+        assert_eq!(dict_translate_all("Cash\nBank", "auto", "zh").as_deref(), Some("现金\n银行"));
+        assert!(dict_translate_all("Cash\nXyzzy", "auto", "zh").is_none());
     }
 
     /// 真实联网测试（默认忽略）：cargo test live_translate -- --ignored --nocapture

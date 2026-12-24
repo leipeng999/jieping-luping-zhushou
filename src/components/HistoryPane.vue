@@ -31,13 +31,31 @@ const previewLoading = ref(false);
 const playing = ref(false);
 const playIntervalSec = ref(2);
 let playTimer: ReturnType<typeof setInterval> | null = null;
-// 批量合并：勾选多张后纵向/横向合并，可统一尺寸、每张统一裁边
-const mergeDir = ref<"vertical" | "horizontal">("vertical");
-const mergeUnify = ref(true);
-const mergeCropPct = ref(0);
-const mergeBusy = ref(false);
+// 多选合并：勾选多张直接进画图合并（自由拼接），不再摆纵/横合并排
+function collageChecked() {
+  const paths=list.value.filter((a)=>checked.value.includes(a.id)).map((a)=>a.path);
+  if(paths.length<2){emit("toast","先勾选至少 2 张图再合并");return;}
+  emit("collage",paths);
+}
 // AI 链接包：把当前历史图上传生成直链
 const aiPackBusy = ref(false);
+interface PackProgress { stage: string; file: string; uploadedBytes: number; totalBytes: number; percent: number }
+const aiPackProgress = ref<PackProgress | null>(null);
+let unlistenAiPack: (() => void) | null = null;
+function aiPackPct(): number {
+  const p = aiPackProgress.value;
+  if (!p) return 5;
+  if (p.stage === "verify") return 96;
+  if (p.stage === "done") return 100;
+  return Math.max(0, Math.min(100, p.percent || 0));
+}
+function aiPackBtnText(): string {
+  const p = aiPackProgress.value;
+  if (!p) return "打包中…";
+  if (p.stage === "verify") return "验证链接…";
+  if (p.stage === "done") return "打包完成";
+  return `打包中 ${p.percent}%`;
+}
 async function pinToDesktop(it: AssetRecord) {
   emit("toast", "正在贴图置顶…");
   try {
@@ -52,6 +70,8 @@ async function pinToDesktop(it: AssetRecord) {
 async function packCurrentForAi(a: AssetRecord) {
   if (aiPackBusy.value) return;
   aiPackBusy.value = true;
+  aiPackProgress.value = null;
+  if (!unlistenAiPack) unlistenAiPack = await listen<PackProgress>("ai-link-progress", (e) => { if (aiPackBusy.value) aiPackProgress.value = e.payload; }).catch(() => null);
   try {
     const st = await invoke<{ configured: boolean; missing: string[] }>("ai_link_status");
     if (!st.configured) {
@@ -63,12 +83,24 @@ async function packCurrentForAi(a: AssetRecord) {
     });
     try { await navigator.clipboard.writeText(res.promptText); } catch { /* 剪贴板失败仍提示 */ }
     emit("toast", `AI 链接包已生成并复制提示文本（${res.expireAt} 过期）`);
+    void loadPackHistory();
   } catch (e) {
     emit("toast", "生成链接包失败：" + (e instanceof Error ? e.message : String(e)));
   } finally {
     aiPackBusy.value = false;
+    aiPackProgress.value = null;
   }
 }
+
+// 打包给 AI 历史：本机持久化（链接含桶名只存本机，不外发）
+interface PackHistoryEntry { id: string; createdAt: string; title: string; summary: string; noteUrl: string; promptText: string; expireAt: string; uploadedBytes: number }
+const packHistory = ref<PackHistoryEntry[]>([]);
+async function loadPackHistory() { try { packHistory.value = await invoke<PackHistoryEntry[]>("list_pack_history"); } catch { /* 读不到不挡历史库 */ } }
+function packExpired(e: PackHistoryEntry): boolean { const x = Date.parse(e.expireAt.replace(" ", "T")); return !Number.isNaN(x) && x < Date.now(); }
+async function copyPackHistory(e: PackHistoryEntry) { try { await navigator.clipboard.writeText(e.promptText); emit("toast", "提示文本已复制"); } catch { emit("toast", "复制失败"); } }
+async function openPackHistory(e: PackHistoryEntry) { try { emit("toast", await invoke<string>("open_url", { url: e.noteUrl })); } catch (err) { emit("toast", "打开链接失败：" + err); } }
+async function deletePackHistory(id: string) { try { packHistory.value = await invoke<PackHistoryEntry[]>("delete_pack_history", { id }); } catch (e) { emit("toast", "删除失败：" + e); } }
+async function clearPackHistory() { try { packHistory.value = await invoke<PackHistoryEntry[]>("clear_pack_history"); emit("toast", "打包历史已清空（云端文件不动）"); } catch (e) { emit("toast", "清空失败：" + e); } }
 
 // 应用内确认（替代系统 confirm 大弹窗）
 const confirmMsg = ref("");
@@ -149,17 +181,28 @@ function hoverTitle(a: AssetRecord): string {
   return `${d.getMonth() + 1}月${d.getDate()}日 ${p(d.getHours())}:${p(d.getMinutes())} · ${name}`;
 }
 
+// 内存优化（借鉴竞品缓存上限）：缩略图缓存最多留 120 张，超出删最旧的，
+// 滚回去时懒加载会重新读，不影响功能。
+const THUMB_CACHE_MAX = 120;
+function setThumb(id: string, url: string) {
+  const next = { ...thumbs.value, [id]: url };
+  const keys = Object.keys(next);
+  if (keys.length > THUMB_CACHE_MAX) {
+    for (const k of keys.slice(0, keys.length - THUMB_CACHE_MAX)) delete next[k];
+  }
+  thumbs.value = next;
+}
 async function loadThumb(id: string) {
   if (thumbs.value[id]) return;
   const a = list.value.find((x) => x.id === id);
   if (!a) return;
   try {
-    const url = await invoke<string>("read_image_base64", { path: a.thumb || a.path });
-    thumbs.value = { ...thumbs.value, [id]: url };
+    const url = await invoke<string>("read_thumb_base64", { path: a.thumb || a.path, maxDim: 360 });
+    setThumb(id, url);
   } catch {
     try {
-      const url = await invoke<string>("read_image_base64", { path: a.path });
-      thumbs.value = { ...thumbs.value, [id]: url };
+      const url = await invoke<string>("read_thumb_base64", { path: a.path, maxDim: 360 });
+      setThumb(id, url);
     } catch { /* 文件已丢失：留占位 */ }
   }
 }
@@ -213,6 +256,12 @@ async function loadPreview(a: AssetRecord) {
   try {
     const url = await invoke<string>("read_image_base64", { path: a.path });
     previewCache.set(a.id, url);
+    // 原图预览缓存最多 4 张（原图 dataURL 很大），超出删最旧的
+    while (previewCache.size > 4) {
+      const first = previewCache.keys().next().value;
+      if (first === undefined) break;
+      previewCache.delete(first);
+    }
     if (selectedId.value === a.id) previewUrl.value = url;
   } catch (e) {
     emit("toast", "读取原图失败：" + e);
@@ -247,71 +296,6 @@ function startPlay() {
 function togglePlay() { if (playing.value) stopPlay(); else startPlay(); }
 watch(playIntervalSec, () => { if (playing.value) startPlay(); });
 watch(() => props.active, (v) => { if (!v) stopPlay(); });
-
-function loadImg(dataUrl: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error("图片解码失败"));
-    img.src = dataUrl;
-  });
-}
-async function mergeChecked() {
-  const arr = list.value.filter((a) => checked.value.includes(a.id));
-  if (arr.length < 2) { emit("toast", "先勾选至少 2 张图再合并"); return; }
-  if (mergeBusy.value) return;
-  mergeBusy.value = true;
-  stopPlay();
-  try {
-    const crop = Math.min(40, Math.max(0, mergeCropPct.value || 0)) / 100;
-    const imgs: { img: HTMLImageElement; sx: number; sy: number; sw: number; sh: number }[] = [];
-    for (const a of arr) {
-      const url = await invoke<string>("read_image_base64", { path: a.path });
-      const img = await loadImg(url);
-      const sx = Math.round(img.naturalWidth * crop), sy = Math.round(img.naturalHeight * crop);
-      const sw = Math.max(1, img.naturalWidth - sx * 2), sh = Math.max(1, img.naturalHeight - sy * 2);
-      imgs.push({ img, sx, sy, sw, sh });
-    }
-    const vertical = mergeDir.value === "vertical";
-    const targetW = vertical ? Math.max(...imgs.map((i) => i.sw)) : 0;
-    const targetH = vertical ? 0 : Math.max(...imgs.map((i) => i.sh));
-    const sizes = imgs.map((i) => {
-      if (!mergeUnify.value) return { w: i.sw, h: i.sh };
-      if (vertical) return { w: targetW, h: Math.max(1, Math.round((i.sh * targetW) / i.sw)) };
-      return { w: Math.max(1, Math.round((i.sw * targetH) / i.sh)), h: targetH };
-    });
-    const W = vertical ? Math.max(...sizes.map((x) => x.w)) : sizes.reduce((n, x) => n + x.w, 0);
-    const H = vertical ? sizes.reduce((n, x) => n + x.h, 0) : Math.max(...sizes.map((x) => x.h));
-    if (W > 30000 || H > 30000 || W * H > 120_000_000) {
-      emit("toast", `合并后 ${W}×${H} 太大了，请减少张数或先裁边`);
-      return;
-    }
-    const canvas = document.createElement("canvas");
-    canvas.width = W; canvas.height = H;
-    const ctx = canvas.getContext("2d")!;
-    ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, W, H);
-    let x = 0, y = 0;
-    imgs.forEach((it, idx) => {
-      ctx.drawImage(it.img, it.sx, it.sy, it.sw, it.sh, x, y, sizes[idx].w, sizes[idx].h);
-      if (vertical) y += sizes[idx].h; else x += sizes[idx].w;
-    });
-    const dataUrl = canvas.toDataURL("image/png");
-    const path = await invoke<string>("save_canvas_png", { dataUrl });
-    await invoke("save_asset", {
-      path, thumb: path, width: W, height: H, source: "merge",
-      meta: JSON.stringify({ count: arr.length, direction: mergeDir.value, cropPct: mergeCropPct.value || 0 }),
-    });
-    emit("toast", `已合并 ${arr.length} 张为 ${W}×${H} 并入库：${path}`);
-    checked.value = [];
-    await reload(false);
-    const merged = list.value.find((a) => a.path === path);
-    if (merged) select(merged);
-  } catch (e) {
-    emit("toast", "合并失败：" + e);
-  } finally {
-    mergeBusy.value = false;
-  }
-}
 
 function toggleCheck(id: string) {
   const i = checked.value.indexOf(id);
@@ -470,7 +454,6 @@ async function deleteChecked(ids: string[]) {
   }
 }
 function deleteSelected() { void deleteChecked(checked.value.length ? [...checked.value] : (selectedId.value ? [selectedId.value] : [])); }
-async function deleteOne(a: AssetRecord) { await deleteChecked([a.id]); }
 
 async function togglePin(a: AssetRecord) {
   try {
@@ -479,19 +462,6 @@ async function togglePin(a: AssetRecord) {
     await reload(true);
   } catch (e) {
     emit("toast", "置顶失败：" + e);
-  }
-}
-
-async function saveAs(a: AssetRecord) {
-  try {
-    const defaultName = fileName(a.path);
-    const ext = (defaultName.split(".").pop() || "png").toLowerCase();
-    const dest = await invoke<string | null>("pick_save_path", { defaultName, extension: ext });
-    if (!dest) return;
-    const out = await invoke<string>("save_asset_as", { id: a.id, dest });
-    emit("toast", `已另存副本：${out}`);
-  } catch (e) {
-    emit("toast", "另存失败：" + e);
   }
 }
 
@@ -533,15 +503,6 @@ async function clearAll() {
   }
 }
 
-async function openDir() {
-  try {
-    const dir = props.rootDir || (await invoke<{ root: string }>("get_app_paths")).root;
-    const msg = await invoke<string>("open_folder", { path: dir });
-    emit("toast", msg);
-  } catch (e) {
-    emit("toast", "打开目录失败：" + e);
-  }
-}
 async function locateCurrent() {
   if (!current.value) return;
   try {
@@ -569,6 +530,7 @@ let syncTimer: ReturnType<typeof setInterval> | null = null;
 onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
   void reload(false);
+  void loadPackHistory();
   // 三处同步：截屏/录屏/删除/撤销后小窗与右侧预览刷新时，历史库跟着刷新
   try {
     unlistenSync.push(await listen("batch-changed", () => { void reload(true); }));
@@ -601,6 +563,12 @@ defineExpose({ reload, selectedId });
         <label class="hist-chk"><input type="checkbox" :checked="allChecked" @change="toggleAll" /> 全选</label>
         <span class="hist-count">共 {{ list.length }} 张 · 已选 {{ checked.length }} 项</span>
         <button v-if="checked.length" class="btn sm" title="一键取消全部勾选" @click="checked = []">取消勾选({{ checked.length }})</button>
+      </div>
+      <div class="hist-list-ops">
+        <button class="liquid sm" :disabled="checked.length < 2" title="勾选多张直接进画图合并，任意拖动缩放调层级" @click="collageChecked">画图合并{{ checked.length >= 2 ? '（' + checked.length + '）' : '' }}</button>
+        <button class="btn sm" title="把本机图片复制进历史库" @click="importLocal">从本地添加</button>
+        <button class="btn sm danger" title="删除已勾选项；未勾选时删除当前项，60 秒内可撤销" :disabled="!checked.length && !selectedId" @click="deleteSelected">删除{{ checked.length ? '（' + checked.length + '）' : '' }}</button>
+        <button class="btn sm danger" :disabled="!list.length" @click="clearAll">清空全部</button>
       </div>
       <div v-if="loading && !list.length" class="h-empty sm">正在读取历史库…</div>
       <div v-else-if="!list.length" class="h-empty sm">还没有历史截图。截屏保存入库后会出现在这里。</div>
@@ -671,35 +639,29 @@ defineExpose({ reload, selectedId });
           <div v-for="p in metaPairs(current)" :key="p.k"><b>{{ p.k }}</b><span>{{ p.v }}</span></div>
         </div>
         <div class="hist-actions">
-          <button class="btn sm" title="置顶后排在列表最前" @click="togglePin(current)">{{ current.pinned ? '取消置顶' : '置顶' }}</button>
-          <button class="btn sm" title="另存副本到任意位置（不影响历史）" @click="saveAs(current)">另存</button>
           <button class="liquid sm" title="载入画布继续用标注工具编辑" @click="emit('edit', current)">重新编辑</button>
+          <button class="btn sm" title="置顶后排在列表最前" @click="togglePin(current)">{{ current.pinned ? '取消置顶' : '置顶' }}</button>
           <button class="btn sm" title="把这张图贴到桌面置顶，边看边对照" @click="pinToDesktop(current)">贴图桌面</button>
-          <button class="btn sm" :disabled="aiPackBusy" title="把这张图上传生成直链，复制提示文本发给 AI" @click="packCurrentForAi(current)">{{ aiPackBusy ? '上传中…' : 'AI 链接包' }}</button>
-          <button class="btn sm danger" @click="deleteOne(current)">删除</button>
-          <span class="spacer"></span>
-          <button class="btn sm" title="把本机图片复制进 captures 并入历史库" @click="importLocal">从本地添加</button>
-          <button class="btn sm danger" title="清空已勾选项；未勾选时清空当前项" :disabled="!checked.length && !selectedId" @click="deleteSelected">删除所选{{ checked.length ? '（' + checked.length + '）' : '' }}</button>
+          <button class="btn sm" :class="{ 'pack-progress-btn': aiPackBusy }" :style="aiPackBusy ? { '--pack-pct': aiPackPct() + '%' } : undefined" :disabled="aiPackBusy" title="把这张图上传生成直链，复制提示文本发给 AI" @click="packCurrentForAi(current)"><span>{{ aiPackBusy ? aiPackBtnText() : 'AI 链接包' }}</span></button>
           <button class="btn sm" title="在资源管理器中定位当前文件" @click="locateCurrent">定位文件</button>
-          <button class="btn sm" title="打开保存目录" @click="openDir">打开目录</button>
-          <button class="btn sm danger" :disabled="!list.length" @click="clearAll">清空全部</button>
         </div>
       </template>
       <div v-else class="h-empty" title="双击缩略图进入画布编辑；Delete 删除勾选项">{{ list.length ? '点左侧任意一张看大图，双击进画布继续编辑。' : '左侧还没有图可选。先截一张保存入库，再回来点图看大图。' }}</div>
-      <div class="hist-merge" aria-label="合并">
-        <b>合并</b>
-        <span>已勾选 {{ checked.length }} 张（至少 2 张）</span>
-        <div class="seg seg-inline" role="group" aria-label="合并方向">
-          <button class="seg-btn" :class="{ on: mergeDir === 'vertical' }" @click="mergeDir = 'vertical'">纵向 ↓</button>
-          <button class="seg-btn" :class="{ on: mergeDir === 'horizontal' }" @click="mergeDir = 'horizontal'">横向 →</button>
+      <div class="hist-pack" aria-label="打包给 AI 历史">
+        <div class="hist-pack-head"><b>打包给 AI 历史</b><span>共 {{ packHistory.length }} 条 · 只存本机</span><span class="spacer"></span>
+          <button class="btn sm" @click="loadPackHistory">刷新</button>
+          <button v-if="packHistory.length" class="btn sm danger" @click="clearPackHistory">清空历史</button>
         </div>
-        <label class="hist-chk"><input type="checkbox" v-model="mergeUnify" /> {{ mergeDir === 'vertical' ? '统一宽度' : '统一高度' }}</label>
-        <label class="hist-crop">每张裁边
-          <input type="number" min="0" max="40" step="1" v-model.number="mergeCropPct" /> %
-        </label>
-        <button class="liquid sm" :disabled="checked.length < 2 || mergeBusy" @click="mergeChecked">{{ mergeBusy ? '合并中…' : '合并勾选图' }}</button>
-        <button class="btn sm" :disabled="checked.length < 2" title="打开画布自由拖动、缩放、调层级拼接" @click="emit('collage', list.filter((a) => checked.includes(a.id)).map((a) => a.path))">自由拼接</button>
-        <span class="hist-merge-tip" title="纵/横合并是快速选项；「自由拼接」可任意拖动摆放">合并后自动入库。</span>
+        <div v-if="!packHistory.length" class="h-empty sm">还没有打包记录。打包给 AI 一次后，这里会记下时间、内容构成和链接。</div>
+        <div v-for="e in packHistory" :key="e.id" class="pack-hist-row">
+          <div class="pack-hist-main">
+            <div class="pack-hist-title">{{ e.summary }}<span v-if="e.title" class="dim"> · {{ e.title }}</span></div>
+            <div class="pack-hist-meta">{{ e.createdAt }} 打包 · {{ packExpired(e) ? '已过期（' + e.expireAt + '）' : e.expireAt + ' 过期' }}</div>
+          </div>
+          <button class="btn sm" title="复制可粘贴给 AI 的提示文本（含链接）" @click="copyPackHistory(e)">复制链接</button>
+          <button class="btn sm" title="在浏览器打开说明链接" @click="openPackHistory(e)">打开</button>
+          <button class="btn sm danger" title="只删这条历史记录，云端文件不动" @click="deletePackHistory(e.id)">删除</button>
+        </div>
       </div>
     </section>
     <AppConfirm v-if="confirmMsg" :message="confirmMsg" @confirm="settleConfirm(true)" @cancel="settleConfirm(false)" />

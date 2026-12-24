@@ -42,8 +42,11 @@ pub fn endpoint_url(base_url: &str, suffix: &str) -> Result<String, String> {
             return endpoint_url(stripped, suffix);
         }
     }
-    if lower.ends_with("/v1") {
-        Ok(format!("{}/{}", raw, suffix))
+    // 已带版本段（/v1、智谱 /api/paas/v4）或 DeepSeek 官方地址（https://api.deepseek.com，不带 /v1）直接拼端点，不再多拼 /v1
+    let has_version = lower.ends_with("/v1") || lower.ends_with("/v4") || lower == "https://api.deepseek.com" || lower == "https://api.deepseek.com/v1";
+    if has_version {
+        let base = if lower == "https://api.deepseek.com/v1" { "https://api.deepseek.com" } else { raw };
+        Ok(format!("{}/{}", base, suffix))
     } else {
         Ok(format!("{}/v1/{}", raw, suffix))
     }
@@ -54,9 +57,33 @@ fn check_cfg(cfg: &OpenAiCompatSettings) -> Result<(), String> {
         return Err("未填写通用接口地址：请到「设置」填写接口地址（baseUrl），如 https://api.openai.com/v1".into());
     }
     if cfg.model.trim().is_empty() {
-        return Err("未填写模型名：请到「设置」填写该接口的模型名（如 gpt-4o-mini / whisper-1）".into());
+        return Err("未填写模型名：请到「设置」填写该接口的模型名（如 deepseek-flash / gpt-transcribe）".into());
     }
     Ok(())
+}
+
+/// 测试前类型兜底：明显填错类型直接人话拦住（与前端预检同口径）；名字看不出的不拦，照常真发小样本。
+fn check_model_kind(kind: &str, model: &str) -> Result<(), String> {
+    let m = model.trim().to_lowercase();
+    if m.is_empty() { return Ok(()); }
+    // 2026-12-24 官方核查：已下线型号直接说清换现行型号
+    if m == "deepseek-chat" || m == "deepseek-reasoner" || m.starts_with("moonshot-v1") || m == "kimi-k2" || m.starts_with("kimi-k2-") {
+        return Err(format!("「{}」已下线不能调用了。DeepSeek 现行填 deepseek-flash，Kimi 现行填 kimi-k3", model.trim()));
+    }
+    let speech = ["whisper", "paraformer", "sensevoice", "funasr", "fun-asr", "-asr", "transcribe", "speech"].iter().any(|k| m.contains(k));
+    let vision = ["vision", "-vl", "vl-", "deepseek-flash", "qwen4-max", "kimi-k3", "gpt-4o", "gpt-4.1", "gpt-5", "gemini", "claude", "llava", "pixtral"].iter().any(|k| m.contains(k))
+        || (m.starts_with("glm-") && m.contains('v'))
+        || ["qwen3.5-", "qwen3.6-", "qwen3.7-", "qwen3.8-"].iter().any(|k| m.starts_with(k));
+    let text_only = ["deepseek-v4-pro", "glm-4-flash", "glm-4-air", "glm-4.5-flash", "glm-4.5-air", "glm-4.7-flash", "gpt-3.5"].iter().any(|k| m.contains(k))
+        || ["qwen-turbo", "qwen-plus", "qwen-max"].iter().any(|k| m == *k || m.starts_with(&format!("{}-", k)));
+    match kind {
+        "asr" if !speech && (vision || text_only || ["deepseek-", "kimi-", "qwen", "glm-", "gpt-", "claude", "gemini"].iter().any(|k| m.starts_with(k))) =>
+            Err(format!("「{}」不是语音转写模型，听不了录音。转写要填语音模型（如 gpt-transcribe、glm-asr-2512）；DeepSeek/通义/Kimi 的转写不走这个通用接口", model.trim())),
+        "translate" if speech => Err(format!("「{}」是语音模型，翻不了文字。翻译填文字模型即可（如 deepseek-flash、qwen-mt-flash、glm-4.7-flash）", model.trim())),
+        "ocr" if speech => Err(format!("「{}」是语音模型，看不了图。识别要填能看图的 vision 模型（如 deepseek-flash、qwen3-vl-flash、glm-4.6v-flash）", model.trim())),
+        "ocr" if text_only && !vision => Err(format!("「{}」是纯文字模型，看不了图。识别要填能看图的 vision 模型（如 deepseek-flash、qwen3-vl-flash、glm-4.6v-flash）", model.trim())),
+        _ => Ok(()),
+    }
 }
 
 fn agent(read_timeout_secs: u64) -> ureq::Agent {
@@ -207,7 +234,7 @@ pub fn ocr_png(cfg: &OpenAiCompatSettings, png_bytes: &[u8]) -> Result<String, S
         serde_json::json!([
             {"role": "system", "content": "你是 OCR 文字提取工具，只输出提取到的文字本身。"},
             {"role": "user", "content": [
-                {"type": "text", "text": "请提取这张图片中的全部文字，按原有阅读顺序逐行输出，保留换行。只输出文字本身，不要解释、不要加 Markdown 代码块或标题；看不清的字用 □ 代替；图片中没有文字时什么都不要输出。"},
+                {"type": "text", "text": "请提取这张图片中的全部文字，按原有阅读顺序逐行输出，保留换行。如果是表格：每一行输出一行，同一行不同列之间用制表符分隔，不要把相邻列粘连在一起，也不要把一行拆成多行。保留繁体/简体原文，不要繁简转换。数字与字母仔细区分：0 与 O、1 与 l 与 I 不要混淆。只输出文字本身，不要解释、不要加 Markdown 代码块或标题；看不清的字用 □ 代替；图片中没有文字时什么都不要输出。"},
                 {"type": "image_url", "image_url": {"url": data_url}}
             ]}
         ]),
@@ -267,7 +294,7 @@ fn build_multipart(
     file_bytes: &[u8],
 ) -> Vec<u8> {
     let mut body: Vec<u8> = Vec::with_capacity(file_bytes.len() + 512);
-    let mut field = |body: &mut Vec<u8>, name: &str, value: &str| {
+    let field = |body: &mut Vec<u8>, name: &str, value: &str| {
         body.extend_from_slice(
             format!(
                 "--{}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n",
@@ -281,7 +308,9 @@ fn build_multipart(
     if let Some(lang) = language {
         let l = lang.trim();
         if !l.is_empty() && !l.eq_ignore_ascii_case("auto") {
-            field(&mut body, "language", l);
+            // OpenAI gpt-transcribe 官方用 languages（复数），其余转写模型用 language
+            let name = if model.trim().eq_ignore_ascii_case("gpt-transcribe") { "languages" } else { "language" };
+            field(&mut body, name, l);
         }
     }
     // 文件名去掉引号/换行，防止拼包被破坏
@@ -349,7 +378,7 @@ pub fn transcribe_file(
         if let Some(t) = v.get("text").and_then(|x| x.as_str()) {
             return Ok(t.trim().to_string());
         }
-        return Err("通用接口转写返回缺少 text 字段，请确认该模型是语音转写模型（如 whisper-1）".into());
+        return Err("通用接口转写返回缺少 text 字段，请确认该模型是语音转写模型（如 gpt-transcribe、glm-asr-2512）".into());
     }
     Ok(trimmed.to_string())
 }
@@ -384,7 +413,9 @@ pub fn transcribe_wav_chunks(
     if e <= s {
         return Ok(Vec::new());
     }
-    let by_secs = (ASR_CHUNK_MAX_SECS * bytes_per_sec) as usize;
+    // 智谱 glm-asr-2512 官方单段上限 30 秒，切 28 秒一段；其余按通用上限
+    let max_secs = if cfg.model.trim().to_lowercase().starts_with("glm-asr") { 28.0 } else { ASR_CHUNK_MAX_SECS };
+    let by_secs = (max_secs * bytes_per_sec) as usize;
     let mut step = ASR_CHUNK_MAX_BYTES.min(by_secs);
     step = (step / block) * block;
     if step == 0 {
@@ -441,6 +472,7 @@ pub fn test_openai_compat(
         model: model.unwrap_or(saved.model),
     };
     check_cfg(&cfg)?;
+    check_model_kind(&kind_s, &cfg.model)?;
     let t0 = std::time::Instant::now();
     let brief60 = |s: &str| s.chars().take(60).collect::<String>().replace('\n', " ");
     match kind_s.as_str() {
@@ -498,6 +530,22 @@ mod tests {
         assert_eq!(
             endpoint_url("http://127.0.0.1:11434/v1", "models").unwrap(),
             "http://127.0.0.1:11434/v1/models"
+        );
+        assert_eq!(
+            endpoint_url("https://open.bigmodel.cn/api/paas/v4", "chat/completions").unwrap(),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+        assert_eq!(
+            endpoint_url("https://open.bigmodel.cn/api/paas/v4", "audio/transcriptions").unwrap(),
+            "https://open.bigmodel.cn/api/paas/v4/audio/transcriptions"
+        );
+        assert_eq!(
+            endpoint_url("https://api.deepseek.com", "chat/completions").unwrap(),
+            "https://api.deepseek.com/chat/completions"
+        );
+        assert_eq!(
+            endpoint_url("https://api.deepseek.com/v1", "chat/completions").unwrap(),
+            "https://api.deepseek.com/chat/completions"
         );
         assert!(endpoint_url("", "models").is_err());
         assert!(endpoint_url("api.openai.com/v1", "models").is_err());

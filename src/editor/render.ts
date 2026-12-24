@@ -272,11 +272,16 @@ function segDist(px: number, py: number, x1: number, y1: number, x2: number, y2:
   return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
 }
 
-/** 命中对象本体（从上层对象往下找时调用） */
-export function hitObject(o: EditorObj, px: number, py: number): boolean {
+/**
+ * 命中对象本体（从上层对象往下找时调用）。
+ * 框类（矩形/椭圆）只认边线：点框内空白不命中、穿透到下层；重叠时点哪条边选中哪个。
+ * tol 为调用方按显示缩放换算的容差（原图坐标，约等于屏幕 6px），线宽粗时再放宽半线宽。
+ */
+export function hitObject(o: EditorObj, px: number, py: number, tol = 6): boolean {
   const b = bboxOf(o);
+  const edgeTol = Math.max(tol, o.width / 2 + 3);
   const nearSeg = (x1: number, y1: number, x2: number, y2: number) =>
-    segDist(px, py, x1, y1, x2, y2) <= Math.max(HIT_PAD, o.width + 4);
+    segDist(px, py, x1, y1, x2, y2) <= edgeTol;
   if (o.kind === "line" || o.kind === "arrow") return nearSeg(o.x, o.y, o.x + o.w, o.y + o.h);
   if (o.kind === "pen") {
     const pts = o.points || [];
@@ -285,18 +290,36 @@ export function hitObject(o: EditorObj, px: number, py: number): boolean {
     }
     return false;
   }
+  if (o.kind === "rect") {
+    return (
+      nearSeg(b.x, b.y, b.x + b.w, b.y) ||
+      nearSeg(b.x + b.w, b.y, b.x + b.w, b.y + b.h) ||
+      nearSeg(b.x + b.w, b.y + b.h, b.x, b.y + b.h) ||
+      nearSeg(b.x, b.y + b.h, b.x, b.y)
+    );
+  }
   if (o.kind === "ellipse") {
     const rx = Math.max(1, b.w / 2), ry = Math.max(1, b.h / 2);
-    const nx = (px - (b.x + rx)) / rx, ny = (py - (b.y + ry)) / ry;
-    const d = nx * nx + ny * ny;
-    return d <= 1.18 && d >= 0.55;
+    const dx = px - (b.x + rx), dy = py - (b.y + ry);
+    const nx = dx / rx, ny = dy / ry;
+    const f = nx * nx + ny * ny - 1;
+    // 点到椭圆曲线的近似距离 |f|/|∇f|，只认边线一圈，圈内空白不命中
+    const grad = 2 * Math.hypot(dx / (rx * rx), dy / (ry * ry));
+    if (grad < 1e-9) return false;
+    return Math.abs(f) / grad <= edgeTol;
   }
+  if (o.kind === "seq") {
+    const rx = Math.max(1, b.w / 2), ry = Math.max(1, b.h / 2);
+    const nx = (px - (b.x + rx)) / rx, ny = (py - (b.y + ry)) / ry;
+    return nx * nx + ny * ny <= 1.1;
+  }
+  // 文字/贴纸：点本体（包围盒）命中，留小边距方便点选
   return px >= b.x - HIT_PAD && px <= b.x + b.w + HIT_PAD && py >= b.y - HIT_PAD && py <= b.y + b.h + HIT_PAD;
 }
 
-export function topObjectAt(list: EditorObj[], px: number, py: number): EditorObj | null {
+export function topObjectAt(list: EditorObj[], px: number, py: number, tol = 6): EditorObj | null {
   for (let i = list.length - 1; i >= 0; i--) {
-    if (hitObject(list[i], px, py)) return list[i];
+    if (hitObject(list[i], px, py, tol)) return list[i];
   }
   return null;
 }

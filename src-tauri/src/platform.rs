@@ -3,7 +3,7 @@
 //   录屏两项按后端 RecordingState 真实状态动态显示，开始/停止后由 recording 模块刷新菜单
 // - 热键：配置存 config.json（shortcuts + regionPresets），冲突/占用时明确报错并回滚
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Mutex;
 use tauri::{
@@ -11,6 +11,13 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, Wry,
 };
+
+/// 全软件所有 WebView 窗口共用的浏览器参数，必须一字不差。
+/// WebView2 同一数据目录下，第一个窗口定下环境参数，后建窗口参数不一致
+/// 直接报 0x8007139F（组或资源的状态不是执行请求操作的正确状态）。
+/// 低内存流程小窗先建、主窗后建，曾因此打不开主窗（2026-12-24 真机）。
+/// 新增任何窗口都必须带上这一串（已含 wry 默认三项 disable-features）。
+pub const WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,CalculateNativeWinOcclusion --enable-low-end-device-mode --disable-background-networking --disable-component-update --js-flags=--max-old-space-size=384";
 
 static HOTKEY_OK: AtomicBool = AtomicBool::new(false);
 static HOTKEY_TID: AtomicU32 = AtomicU32::new(0);
@@ -21,6 +28,90 @@ type ReregisterSender = mpsc::Sender<Result<Vec<ActionHotkeyInfo>, String>>;
 static HOTKEY_REPLY: Mutex<Option<ReregisterSender>> = Mutex::new(None);
 static HOTKEY_CMD_LOCK: Mutex<()> = Mutex::new(());
 static ACTION_STATUS: Mutex<Vec<ActionHotkeyInfo>> = Mutex::new(Vec::new());
+// 低内存流程：主窗不存在时的待办意图队列（小窗/托盘动作先排队，主窗建好后自己取）
+static MAIN_INTENTS: Mutex<Vec<serde_json::Value>> = Mutex::new(Vec::new());
+// 程序主动关主窗时放行 CloseRequested（用户点 X 则先通知前端存草稿）
+static ALLOW_MAIN_CLOSE: AtomicBool = AtomicBool::new(false);
+// 小窗关闭看门狗代次：close_tray 记一代，show_tray 推进一代作废看门狗，
+// 防关后 800ms 内用户又打开、看门狗误杀新建的同 label 窗口
+static TRAY_CLOSE_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[tauri::command(async)]
+pub fn queue_main_intent(intent: serde_json::Value) {
+    if let Ok(mut g) = MAIN_INTENTS.lock() {
+        g.push(intent);
+        if g.len() > 20 { let excess = g.len() - 20; g.drain(0..excess); }
+    }
+}
+#[tauri::command(async)]
+pub fn take_main_intents() -> Vec<serde_json::Value> {
+    MAIN_INTENTS.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
+}
+#[tauri::command(async)]
+pub fn main_window_exists(app: AppHandle) -> bool {
+    app.get_webview_window("main").is_some()
+}
+pub fn allow_main_close() -> bool {
+    ALLOW_MAIN_CLOSE.swap(false, Ordering::SeqCst)
+}
+/// 关主窗真销毁：mode="tray" 回小窗；mode="icon" 主窗小窗都收只留托盘图标
+#[tauri::command(async)]
+pub fn close_main_window(app: AppHandle, mode: String) {
+    ALLOW_MAIN_CLOSE.store(true, Ordering::SeqCst);
+    if let Some(w) = app.get_webview_window("main") {
+        // 先藏后关：销毁 WebView 慢，先让主窗从屏幕消失，体感秒关
+        let _ = w.hide();
+        let _ = w.close();
+    }
+    if mode == "icon" {
+        let _ = close_tray(app.clone());
+    } else {
+        let app2 = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = show_tray(app2, Some(true)).await;
+        });
+    }
+    refresh_tray_menu(&app);
+}
+fn editor_draft_path() -> std::path::PathBuf {
+    crate::app_info::root_dir().join("editor-draft.json")
+}
+/// 未保存标注草稿存盘（主窗销毁前前端写入，下次建主窗读回；损坏降级为空）
+#[tauri::command(async)]
+pub fn save_editor_draft(draft: String) -> Result<(), String> {
+    let path = editor_draft_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, draft).map_err(|e| e.to_string())
+}
+#[tauri::command(async)]
+pub fn load_editor_draft() -> String {
+    std::fs::read_to_string(editor_draft_path()).unwrap_or_default()
+}
+/// 动作事件广播：主窗在时主窗处理，主窗不在时常驻小窗处理；
+/// 两个都不在（只剩托盘图标）先静默建小窗，等它挂载好再发，不丢动作。
+pub fn emit_action<T: Serialize + Clone + Send + 'static>(app: &AppHandle, event: &str, payload: T) {
+    let has_main = app.get_webview_window("main").is_some();
+    let has_tray = app.get_webview_window("tray").is_some();
+    if has_main || has_tray {
+        let _ = app.emit(event, payload);
+        return;
+    }
+    let app2 = app.clone();
+    let event = event.to_string();
+    tauri::async_runtime::spawn(async move {
+        let _ = show_tray(app2.clone(), Some(false)).await;
+        tokio_sleep_ms(700).await;
+        let _ = app2.emit(&event, payload);
+    });
+}
+async fn tokio_sleep_ms(ms: u64) {
+    // 不引新依赖：用 std 线程睡眠包一层（只在无窗冷启动路径用）
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }).await;
+}
 
 const HOTKEY_ID: i32 = 0x5A01;
 const MSG_REREGISTER: u32 = 0x8001;
@@ -360,8 +451,15 @@ pub fn set_action_hotkey(action: String, hotkey: String) -> Result<Vec<ActionHot
     }
 }
 
+/// 主窗已存在才唤起（录屏停止等后台事件用，不为它新建主窗）
+pub fn show_main_if_exists(app: &AppHandle) {
+    if app.get_webview_window("main").is_some() {
+        show_main(app);
+    }
+}
+
 /// 显示/唤起主窗口（供托盘小窗按钮调用）
-#[tauri::command]
+#[tauri::command(async)]
 pub fn show_main_window(app: AppHandle) {
     show_main(&app);
 }
@@ -448,13 +546,13 @@ fn save_tray_pos(app: &AppHandle) {
     write_tray_pos(&p);
 }
 /// 前端标题区拖动小窗结束后调用：记住当前位置
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_tray_position(app: AppHandle) {
     save_tray_pos(&app);
 }
 
 /// 预览小窗当前是否打开（主窗左侧「预览小窗」开关的初始状态；关闭=窗口已销毁）
-#[tauri::command]
+#[tauri::command(async)]
 pub fn tray_visible(app: AppHandle) -> bool {
     tray_panel_visible(&app)
 }
@@ -478,10 +576,21 @@ fn clamp_tray_on_screen(win: &tauri::WebviewWindow) {
 pub async fn show_tray(app: AppHandle, expand: Option<bool>) -> Result<String, String> {
     // expand=true 手动打开完整小窗；false/缺省=截屏后静默唤起，只以右侧悬浮标形态出现更新徽标
     let expand = expand.unwrap_or(false);
+    TRAY_CLOSE_GEN.fetch_add(1, Ordering::SeqCst);
+    crate::app_info::write_log(
+        "信息", "预览小窗",
+        &format!(
+            "show_tray expand={} existed={} visible={}",
+            expand,
+            app.get_webview_window("tray").is_some(),
+            tray_panel_visible(&app),
+        ),
+    );
     use tauri::{LogicalSize, PhysicalPosition, Position, Size, WebviewUrl, WebviewWindowBuilder};
     let win = match app.get_webview_window("tray") {
         Some(w) => w,
         None => WebviewWindowBuilder::new(&app, "tray", WebviewUrl::App("index.html".into()))
+            .additional_browser_args(WEBVIEW_BROWSER_ARGS)
             .title("批次托盘")
             .inner_size(340.0, 528.0)
             .resizable(false)
@@ -585,8 +694,9 @@ pub async fn show_tray(app: AppHandle, expand: Option<bool>) -> Result<String, S
 }
 
 /// 截屏等流程临时收起小窗让开画面（不销毁，截完 show_tray 重新打开；素材保留）
-#[tauri::command]
+#[tauri::command(async)]
 pub fn hide_tray(app: AppHandle) -> Result<(), String> {
+    crate::app_info::write_log("信息", "预览小窗", "hide_tray 临时收起");
     save_tray_pos(&app);
     if let Some(w) = app.get_webview_window("tray") {
         let _ = w.hide();
@@ -598,15 +708,49 @@ pub fn hide_tray(app: AppHandle) -> Result<(), String> {
 
 /// 用户关闭小窗（主窗开关 / 小窗 × / Esc / 托盘菜单）：真关闭、销毁窗口，
 /// 不留悬浮标、不在后台启用；再点打开时 show_tray 按原配置重建，素材保留。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn close_tray(app: AppHandle) -> Result<(), String> {
+    crate::app_info::write_log(
+        "信息", "预览小窗",
+        &format!("close_tray 收到关闭 existed={}", app.get_webview_window("tray").is_some()),
+    );
+    // 先存位置再藏：藏了之后再读 outer_position/size 在部分状态下拿不到，
+    // 旧版顺序是先 hide 后 save，位置可能存成旧值/存不上
     save_tray_pos(&app);
     if let Some(w) = app.get_webview_window("tray") {
-        let _ = w.close();
+        // 先藏后关：屏幕立刻消失、菜单文案立刻按不可见切「打开小窗」，
+        // 不等 WebView 真销毁完（销毁完成事件里还会再刷一次菜单兜底）
+        if let Err(e) = w.hide() {
+            crate::app_info::write_log("错误", "预览小窗", &format!("close_tray hide 失败: {e}"));
+        }
     }
     let _ = app.emit("tray-visibility", false);
-    // 小窗已关闭：托盘菜单文案切回「打开小窗」
     refresh_tray_menu(&app);
+    if let Some(w) = app.get_webview_window("tray") {
+        if let Err(e) = w.close() {
+            crate::app_info::write_log("错误", "预览小窗", &format!("close_tray close 失败: {e}，强制 destroy"));
+            let _ = w.destroy();
+        }
+    }
+    // 看门狗：close() 返回成功但窗口还赖着（CloseRequested 被拦/WebView
+    // 销毁卡住）时，800ms 后强制 destroy，不让用户点关闭没反应。
+    // 若这期间用户又主动打开了小窗（show_tray），窗口是新建的同 label，
+    // 靠关闭代次号区分，绝不误杀新窗。
+    let gen = TRAY_CLOSE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let app2 = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        if TRAY_CLOSE_GEN.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        if let Some(w) = app2.get_webview_window("tray") {
+            if w.is_visible().unwrap_or(false) {
+                crate::app_info::write_log("警告", "预览小窗", "close_tray 后窗口仍可见，强制 destroy");
+                let _ = w.destroy();
+                refresh_tray_menu(&app2);
+            }
+        }
+    });
     crate::app_info::write_log("信息", "预览小窗", "已关闭");
     Ok(())
 }
@@ -621,7 +765,37 @@ pub fn show_main(app: &AppHandle) {
         let _ = w.set_always_on_top(true);
         let _ = w.set_focus();
         let _ = w.set_always_on_top(false);
+        return;
     }
+    // 低内存流程：主窗平时不存在，用时临时建（参数与原 tauri.conf 主窗一致）
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if app2.get_webview_window("main").is_some() { return; }
+        let built = tauri::WebviewWindowBuilder::new(&app2, "main", tauri::WebviewUrl::App("index.html".into()))
+            .title("截屏助手")
+            // 标题栏初始浅色与默认浅色内容一致（系统深色时不再黑标题栏）；
+            // 前端 theme.ts 启动后按用户存的深浅 setTheme 同步标题栏。
+            .theme(Some(tauri::Theme::Light))
+            .inner_size(1400.0, 780.0)
+            .min_inner_size(960.0, 600.0)
+            .resizable(true)
+            .center()
+            .skip_taskbar(false)
+            // 主窗不设防截屏保护（恢复旧版行为）：截取整屏要截当前画面原样含主窗，
+            // 远程也要能看见主窗；防截屏开关只管贴图/小锁/录屏条/长截图条/区域预览。
+            .additional_browser_args(WEBVIEW_BROWSER_ARGS)
+            .build();
+        match built {
+            Ok(w) => {
+                let _ = w.set_focus();
+                refresh_tray_menu(&app2);
+            }
+            Err(e) => {
+                crate::app_info::write_log("错误", "主窗", &format!("创建主窗口失败: {e}"));
+                let _ = app2.emit("tray-toast", "打开主窗失败，请再点一次；还不行就托盘右键退出后重开".to_string());
+            }
+        }
+    });
 }
 
 /// 主窗被 hide() 后任务栏按钮随之消失，用户点任务栏图标只能碰到小窗
@@ -644,7 +818,7 @@ pub fn ensure_main_taskbar(app: &AppHandle) {
 
 pub fn hide_own_windows(app: &AppHandle) {
     save_tray_pos(app);
-    for label in ["main", "tray", "countdown", "flash", "recordbar", "longbar", "regionpreview"] {
+    for label in ["main", "tray", "countdown", "flash", "recordbar", "longbar", "regionpreview", "regionframe"] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.hide();
         }
@@ -665,7 +839,7 @@ pub fn capture_full_hidden(app: AppHandle, monitor: Option<i32>) -> Result<Strin
     // 轮询确认 main/tray/countdown/flash/recordbar 全部不可见（最多等 2 秒，超时也继续抓，避免卡死）
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
     loop {
-        let any_visible = ["main", "tray", "countdown", "flash", "recordbar", "longbar", "regionpreview"].iter().any(|label| {
+        let any_visible = ["main", "tray", "countdown", "flash", "recordbar", "longbar", "regionpreview", "regionframe"].iter().any(|label| {
             app.get_webview_window(label)
                 .and_then(|w| w.is_visible().ok())
                 .unwrap_or(false)
@@ -691,12 +865,12 @@ pub fn trigger_shot(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.hide();
     }
-    let _ = app.emit("global-hotkey-shot", ());
+    emit_action(app, "global-hotkey-shot", ());
 }
 
 /// 固定区域一键快截（后端链路：隐藏自身窗口 → 按预设截取 → 推送主窗）
 pub fn capture_preset_and_emit(app: &AppHandle, id: &str) -> Result<RegionCaptured, String> {
-    hide_region_preview(app.clone());
+    let _ = hide_region_preview(app.clone());
     let s = crate::settings::get_settings_in(&config_path());
     let p = s
         .region_presets
@@ -722,13 +896,12 @@ pub fn capture_preset_and_emit(app: &AppHandle, id: &str) -> Result<RegionCaptur
                 width: shot.width,
                 height: shot.height,
             };
-            let _ = app.emit_to("main", "region-captured", payload.clone());
-            show_main(app);
+            // 截完只进小窗不弹主窗：主窗在时主窗同步画布，不在时小窗落盘入批次
+            emit_action(app, "region-captured", payload.clone());
             Ok(payload)
         }
         Err(e) => {
-            show_main(app);
-            let _ = app.emit("tray-toast", format!("固定区域截取失败：{}", e));
+            emit_action(app, "tray-toast", format!("固定区域截取失败：{}", e));
             Err(e)
         }
     }
@@ -751,6 +924,26 @@ pub fn refresh_hotkeys_and_tray(app: AppHandle) -> Vec<ActionHotkeyInfo> {
 // 独立透明置顶窗，只画框线+区域名标签；鼠标穿透不挡点击，内容保护不进截屏。
 // 托盘原生菜单 Tauri 不提供悬停事件，托盘子菜单无法做悬停预览（小窗/主窗/设置三处可）。
 static REGION_PREVIEW_LABEL: Mutex<Option<RegionPreviewInfo>> = Mutex::new(None);
+// 预览代次：show 是 async 命令（建窗慢），hide 是同步命令。鼠标快速移开时
+// hide 先跑完（当时窗还没建好、无窗可关），show 随后完成又把框显示出来，
+// 蓝框就赖在桌面上不收（2026-12-24 真机）。每次 show/hide 都推进代次，
+// show 完成前发现代次变了就放弃显示并关窗，旧 show 绝不复活。
+static REGION_PREVIEW_GEN: AtomicU64 = AtomicU64::new(0);
+// 悬停心跳：前端悬停期间每 400ms 报一次；心跳停超过 1.2 秒看门狗自动收框，
+// 兜住 mouseleave 丢失、菜单收起无事件、悬停源窗口被销毁等所有漏隐藏路径。
+static REGION_PREVIEW_HEARTBEAT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+fn region_preview_touch() {
+    if let Ok(mut g) = REGION_PREVIEW_HEARTBEAT.lock() {
+        *g = Some(std::time::Instant::now());
+    }
+}
+
+/// 前端悬停心跳（TrayPanel/Workbench 悬停固定区域条目期间定时调用）
+#[tauri::command(async)]
+pub fn region_preview_heartbeat() {
+    region_preview_touch();
+}
 
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -773,6 +966,9 @@ pub async fn show_region_preview(
     x2: i32,
     y2: i32,
 ) -> Result<(), String> {
+    let gen = REGION_PREVIEW_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    region_preview_touch();
+    crate::app_info::write_log_rate_limited("region-preview-show", 5, "信息", "固定区域预览", &format!("show 收到 gen={gen} name={name} monitor={monitor} x1={x1} y1={y1} x2={x2} y2={y2}"));
     let (x1, x2) = (x1.min(x2), x1.max(x2));
     let (y1, y2) = (y1.min(y2), y1.max(y2));
     let lw = (x2 - x1).max(1);
@@ -789,6 +985,7 @@ pub async fn show_region_preview(
     let ph = ((lh as f64 * sf).round() as u32).max(2).min(m.height.max(2));
     let px = px.clamp(m.x, m.x + m.width as i32 - pw as i32);
     let py = py.clamp(m.y, m.y + m.height as i32 - ph as i32);
+    crate::app_info::write_log_rate_limited("region-preview-calc", 5, "信息", "固定区域预览", &format!("show 换算 gen={gen} 显示器原点=({},{}) 尺寸={}x{} sf={sf} 物理位置=({px},{py}) 物理尺寸={pw}x{ph}", m.x, m.y, m.width, m.height));
     let info = RegionPreviewInfo { name, width: lw, height: lh };
     if let Ok(mut g) = REGION_PREVIEW_LABEL.lock() {
         *g = Some(info.clone());
@@ -800,6 +997,7 @@ pub async fn show_region_preview(
             "regionpreview",
             tauri::WebviewUrl::App("index.html".into()),
         )
+        .additional_browser_args(WEBVIEW_BROWSER_ARGS)
         .title("固定区域预览")
         .decorations(false)
         .transparent(true)
@@ -808,36 +1006,101 @@ pub async fn show_region_preview(
         .resizable(false)
         .shadow(false)
         .focused(false)
+        // 不设 focusable(false)：与能正常显示的区域录屏框保持一致；
+        // 源窗已不监听 blur 收框，菜单也不因失焦收起，不怕 show 抢焦点
         .visible(false)
         // 内容保护按设置「防截屏保护」开关（默认开）：开=截不进框线但远程看不见，关=远程能看见
         .content_protected(crate::settings::content_protection_enabled())
         .inner_size(200.0, 120.0)
         .build()
-        .map_err(|e| format!("创建区域预览窗失败: {e}"))?,
+        .map_err(|e| {
+            crate::app_info::write_log("错误", "固定区域预览", &format!("创建区域预览窗失败: {e}"));
+            format!("创建区域预览窗失败: {e}")
+        })?,
     };
     let _ = win.set_skip_taskbar(true);
     let _ = win.set_always_on_top(true);
     let _ = win.set_content_protected(crate::settings::content_protection_enabled());
-    let _ = win.set_ignore_cursor_events(true);
+    if let Err(e) = win.set_ignore_cursor_events(true) {
+        crate::app_info::write_log("错误", "固定区域预览", &format!("set_ignore_cursor_events 失败: {e}"));
+    }
+    if let Err(e) = win.set_size(tauri::PhysicalSize::new(pw, ph)) {
+        crate::app_info::write_log("错误", "固定区域预览", &format!("set_size 失败: {e}"));
+    }
+    if let Err(e) = win.set_position(tauri::PhysicalPosition::new(px, py)) {
+        crate::app_info::write_log("错误", "固定区域预览", &format!("set_position 失败: {e}"));
+    }
+    if REGION_PREVIEW_GEN.load(Ordering::SeqCst) != gen {
+        crate::app_info::write_log("信息", "固定区域预览", &format!("show 放弃 gen={gen} 已被 hide 推进代次"));
+        let _ = win.hide();
+        return Ok(());
+    }
+    let _ = app.emit_to("regionpreview", "region-preview-info", info);
+    win.show().map_err(|e| {
+        crate::app_info::write_log("错误", "固定区域预览", &format!("显示区域预览失败: {e}"));
+        format!("显示区域预览失败: {e}")
+    })?;
+    // 显示后再对齐一次位置/尺寸并校验真可见：隐藏态 set_size/set_position
+    // 在个别缩放下不生效时靠这步纠正；不可见就再 show 一次。
     let _ = win.set_size(tauri::PhysicalSize::new(pw, ph));
     let _ = win.set_position(tauri::PhysicalPosition::new(px, py));
-    let _ = app.emit_to("regionpreview", "region-preview-info", info);
-    win.show().map_err(|e| format!("显示区域预览失败: {e}"))?;
+    let _ = win.set_always_on_top(true);
+    if !win.is_visible().unwrap_or(false) {
+        crate::app_info::write_log("错误", "固定区域预览", &format!("show 后仍不可见 gen={gen}，再 show 一次"));
+        let _ = win.show();
+    }
+    crate::app_info::write_log_rate_limited("region-preview-done", 5, "信息", "固定区域预览", &format!(
+        "show 完成 gen={gen} visible={:?} outer_pos={:?} outer_size={:?}",
+        win.is_visible(), win.outer_position(), win.outer_size()
+    ));
+    if REGION_PREVIEW_GEN.load(Ordering::SeqCst) != gen {
+        crate::app_info::write_log("信息", "固定区域预览", &format!("show 后代次已变 gen={gen}，收起"));
+        let _ = win.hide();
+        return Ok(());
+    }
+    // 看门狗：心跳停了就自动收框（只认自己这一代，新悬停会推进代次让旧狗退出）
+    let app2 = app.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if REGION_PREVIEW_GEN.load(Ordering::SeqCst) != gen {
+            break;
+        }
+        let stale = REGION_PREVIEW_HEARTBEAT
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|t| t.elapsed() > std::time::Duration::from_millis(1200))
+            .unwrap_or(true);
+        if stale {
+            crate::app_info::write_log("信息", "固定区域预览", &format!("看门狗收框 gen={gen} 心跳已停超过 1.2 秒"));
+            let _ = hide_region_preview(app2);
+            break;
+        }
+    });
     Ok(())
 }
 
-#[tauri::command]
-pub fn hide_region_preview(app: AppHandle) {
+#[tauri::command(async)]
+pub fn hide_region_preview(app: AppHandle) -> Result<(), String> {
+    // 先推进代次：还在途中的 async show 完成时会发现代次变了、放弃显示
+    let gen = REGION_PREVIEW_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    crate::app_info::write_log("信息", "固定区域预览", &format!("hide 收到 gen={gen} existed={}", app.get_webview_window("regionpreview").is_some()));
     if let Ok(mut g) = REGION_PREVIEW_LABEL.lock() {
         *g = None;
     }
+    if let Ok(mut g) = REGION_PREVIEW_HEARTBEAT.lock() {
+        *g = None;
+    }
+    // 只隐藏不销毁：每次悬停重建 WebView 要重新加载页面，慢且容易错过悬停；
+    // 复用同一窗，下次 show 直接定位显示（标签经事件+payload 双路更新）
     if let Some(w) = app.get_webview_window("regionpreview") {
         let _ = w.hide();
     }
+    Ok(())
 }
 
 /// 预览窗挂载时取当前标签（避开事件竞态）
-#[tauri::command]
+#[tauri::command(async)]
 pub fn region_preview_payload() -> Option<RegionPreviewInfo> {
     REGION_PREVIEW_LABEL.lock().ok().and_then(|g| g.clone())
 }
@@ -1008,9 +1271,7 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             } else {
                 ("longShot", s.shortcuts.long_shot)
             };
-            let _ = app.emit_to(
-                "main",
-                "global-hotkey-action",
+            emit_action(app, "global-hotkey-action",
                 GlobalHotkeyAction {
                     action: action.into(),
                     hotkey,
@@ -1026,9 +1287,7 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             }
             refresh_tray_menu(app);
             let s = crate::settings::get_settings_in(&config_path());
-            let _ = app.emit_to(
-                "main",
-                "global-hotkey-action",
+            emit_action(app, "global-hotkey-action",
                 GlobalHotkeyAction {
                     action: "delayShot".into(),
                     hotkey: s.shortcuts.delay_shot,
@@ -1040,14 +1299,12 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
                 crate::recording::stop_recording_and_emit(app);
             } else {
                 // 开始录屏走前端原有流程（带用户音频开关设置、隐藏主窗、计时与状态同步）
-                let _ = app.emit_to("main", "tray-start-recording", ());
+                emit_action(app, "tray-start-recording", ());
             }
         }
         "pin" => {
             let s = crate::settings::get_settings_in(&config_path());
-            let _ = app.emit_to(
-                "main",
-                "global-hotkey-action",
+            emit_action(app, "global-hotkey-action",
                 GlobalHotkeyAction {
                     action: "pinClipboard".into(),
                     hotkey: s.shortcuts.pin_clipboard,
@@ -1059,7 +1316,7 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
         other if other.starts_with("region-rec:") => {
             // 区域录屏走主窗流程（音频开关/计时/停止保存与整屏录屏一致）
             let id = other["region-rec:".len()..].to_string();
-            let _ = app.emit_to("main", "tray-start-region-recording", id);
+            emit_action(app, "tray-start-region-recording", id);
         }
         other if other.starts_with("region:") => {
             let id = other["region:".len()..].to_string();
@@ -1074,9 +1331,20 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
 
 /// 设置变化后刷新托盘菜单（预设/热键文案）
 pub fn refresh_tray_menu(app: &AppHandle) {
-    if let Ok(menu) = build_tray_menu(app) {
-        if let Some(tray) = app.tray_by_id("main-tray") {
-            let _ = tray.set_menu(Some(menu));
+    match build_tray_menu(app) {
+        Ok(menu) => {
+            if let Some(tray) = app.tray_by_id("main-tray") {
+                if let Err(e) = tray.set_menu(Some(menu)) {
+                    crate::app_info::write_log_rate_limited(
+                        "tray-menu", 60, "错误", "托盘", &format!("set_menu 失败: {e}"),
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            crate::app_info::write_log_rate_limited(
+                "tray-menu", 60, "错误", "托盘", &format!("build_tray_menu 失败: {e}"),
+            );
         }
     }
 }
@@ -1116,7 +1384,11 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 ..
             } = event
             {
-                show_main(tray.app_handle());
+                // 低内存流程：左键点托盘开预览小窗，主窗从菜单/小窗「主窗」进
+                let app = tray.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = show_tray(app, Some(true)).await;
+                });
             }
         });
     let builder = if let Some(icon) = app.default_window_icon() {
@@ -1181,8 +1453,8 @@ pub fn start_hotkey_listener(app: AppHandle) {
                     };
                     if action == "overlay" {
                         HOTKEY_OK.store(registered, Ordering::SeqCst);
-                        *HOTKEY_TEXT.lock().unwrap() = canon.clone();
-                        *HOTKEY_MSG.lock().unwrap() = message.clone();
+                        *HOTKEY_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = canon.clone();
+                        *HOTKEY_MSG.lock().unwrap_or_else(|e| e.into_inner()) = message.clone();
                     }
                     statuses.push(ActionHotkeyInfo {
                         action: action.clone(),
@@ -1216,9 +1488,7 @@ pub fn start_hotkey_listener(app: AppHandle) {
                             trigger_shot(&app);
                         } else if action == "fullShot" || action == "recordToggle" || action == "longShot" || action == "pinClipboard" {
                             // 整屏不藏窗（截当前画面原样）；录屏开关/长截图由主窗流程自己藏窗
-                            let _ = app.emit_to(
-                                "main",
-                                "global-hotkey-action",
+                            emit_action(&app, "global-hotkey-action",
                                 GlobalHotkeyAction {
                                     action: action.clone(),
                                     hotkey: current_defs[idx as usize].1.clone(),
@@ -1232,9 +1502,7 @@ pub fn start_hotkey_listener(app: AppHandle) {
                                 let _ = w.hide();
                             }
                             refresh_tray_menu(&app);
-                            let _ = app.emit_to(
-                                "main",
-                                "global-hotkey-action",
+                            emit_action(&app, "global-hotkey-action",
                                 GlobalHotkeyAction {
                                     action: action.clone(),
                                     hotkey: current_defs[idx as usize].1.clone(),
@@ -1255,8 +1523,8 @@ pub fn start_hotkey_listener(app: AppHandle) {
                         }
                     }
                 } else if msg.message == MSG_REREGISTER {
-                    let pending = HOTKEY_PENDING.lock().unwrap().take();
-                    let reply = HOTKEY_REPLY.lock().unwrap().take();
+                    let pending = HOTKEY_PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    let reply = HOTKEY_REPLY.lock().unwrap_or_else(|e| e.into_inner()).take();
                     let defs = match pending {
                         Some(Some(d)) => d,
                         _ => load_current_defs(),

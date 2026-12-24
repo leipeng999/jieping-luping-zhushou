@@ -41,15 +41,15 @@ fn restore_after_failure(app: &AppHandle, msg: &str) {
     OVERLAY_GEN.fetch_add(1, Ordering::SeqCst);
     OVERLAY_ACK.store(true, Ordering::SeqCst);
     if let Some(w) = app.get_webview_window("overlay") {
-        let _ = w.hide();
+        let _ = w.close();
     }
     if let Ok(mut g) = app.state::<OverlayState>().0.lock() {
         *g = None;
     }
     let _ = app.emit_to("overlay", "overlay-clear", ());
-    crate::platform::show_main(app);
+    // 低内存流程：失败不建主窗，回小窗并提示
     crate::aux_windows::show_record_bar_if_recording(app);
-    let _ = app.emit_to("main", "tray-toast", msg.to_string());
+    crate::platform::emit_action(app, "tray-toast", msg.to_string());
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,7 +155,7 @@ async fn open_overlay_inner(
     // 再把这张图铺满全屏，看起来就是中央背景有截图重影。这里与整屏截取
     // 同口径：先藏全部自身窗口（含旧覆盖层、录屏悬浮条）→ 轮询确认不可见
     // → 等合成落定 → 丢弃第一帧 → 再抓正式冻结帧。
-    for label in ["overlay", "main", "tray", "countdown", "flash", "recordbar"] {
+    for label in ["overlay", "main", "tray", "countdown", "flash", "recordbar", "regionframe"] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.hide();
         }
@@ -163,7 +163,7 @@ async fn open_overlay_inner(
     crate::platform::refresh_tray_menu(app);
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
     loop {
-        let any_visible = ["overlay", "main", "tray", "countdown", "flash", "recordbar"]
+        let any_visible = ["overlay", "main", "tray", "countdown", "flash", "recordbar", "regionframe"]
             .iter()
             .any(|label| {
                 app.get_webview_window(label)
@@ -216,6 +216,7 @@ async fn open_overlay_inner(
     let win = match app.get_webview_window("overlay") {
         Some(w) => w,
         None => WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("index.html".into()))
+            .additional_browser_args(crate::platform::WEBVIEW_BROWSER_ARGS)
             .title("框选截屏")
             .decorations(false)
             .transparent(true)
@@ -296,13 +297,14 @@ pub fn crop_frozen(
     ))
 }
 
-/// 取消/完成选择后隐藏覆盖层，并释放冻结大图内存
+/// 取消/完成选择后销毁覆盖层（内存优化：不常驻，下次框选重建；
+/// 前端挂载时经 overlay_payload 拉冻结图，不依赖旧窗口状态），并释放冻结大图内存
 #[tauri::command]
 pub fn close_overlay(app: AppHandle, state: State<'_, OverlayState>) -> Result<(), String> {
     OVERLAY_GEN.fetch_add(1, Ordering::SeqCst);
     OVERLAY_ACK.store(true, Ordering::SeqCst);
     if let Some(w) = app.get_webview_window("overlay") {
-        let _ = w.hide();
+        let _ = w.close();
     }
     if let Ok(mut g) = state.0.lock() {
         *g = None;

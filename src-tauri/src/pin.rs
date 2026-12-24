@@ -39,15 +39,33 @@ pub async fn pin_image(
     } else {
         (width, height)
     };
-    // 窗口适配图片大小：等比装进 720x560，小图放大到宽约 320（最多 2 倍），
-    // 全程保持原图比例，不再像第一版那样把宽高分别钳制（会留空白/变形）
+    // 窗口适配图片大小。普通图：等比装进 720x560，小图放大到宽约 320
+    // （最多 2 倍），保持原图比例。
+    // 长图（高/宽 > 2.2，如长截图）：绝不能整张等比塞进 560 高——
+    // 1200x6000 会缩成 112x560，字全糊（2026-12-24 真机）。长图按
+    // 可读宽度显示：宽取原图逻辑宽（物理像素/缩放比，约 1:1）钳在
+    // 360..860，高封顶到屏幕可用高，前端滚动看局部、Ctrl+滚轮缩放。
+    // 取的始终是原图 dataUrl（各入口 read_image_base64/canvas 原图），
+    // 糊只来自窗口尺寸，不来自缩略图。
     let (iw, ih) = (width.max(1) as f64, height.max(1) as f64);
-    let mut scale = (720.0 / iw).min(560.0 / ih);
-    if scale > 1.0 {
-        scale = scale.min((320.0 / iw).max(1.0)).min(2.0);
-    }
-    let mut w = (iw * scale).max(80.0);
-    let mut h = (ih * scale).max(40.0);
+    let is_long = ih / iw > 2.2;
+    let sf0 = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| m.scale_factor().max(0.5))
+        .unwrap_or(1.0);
+    let (mut w, mut h) = if is_long {
+        let w = (iw / sf0).clamp(360.0, 860.0);
+        // 高先按可读宽度等比算，再由下面屏幕钳制封顶（不再反过来压宽）
+        (w, (ih * (w / (iw / sf0))).max(560.0))
+    } else {
+        let mut scale = (720.0 / iw).min(560.0 / ih);
+        if scale > 1.0 {
+            scale = scale.min((320.0 / iw).max(1.0)).min(2.0);
+        }
+        ((iw * scale).max(80.0), (ih * scale).max(40.0))
+    };
     // 钳制到主显示器可见区内居中：远程桌面/多屏切换后坐标系会变，
     // 不用 .center() 猜，明确算主屏逻辑坐标，保证贴图落在当前看得见的屏上
     let (mut px, mut py) = (80.0, 80.0);
@@ -57,8 +75,22 @@ pub async fn pin_image(
         let mh = mon.size().height as f64 / sf;
         let mx = mon.position().x as f64 / sf;
         let my = mon.position().y as f64 / sf;
-        if w > mw * 0.92 { h *= (mw * 0.92) / w; w = mw * 0.92; }
-        if h > mh * 0.88 { w *= (mh * 0.88) / h; h = mh * 0.88; }
+        if w > mw * 0.92 {
+            if is_long {
+                w = mw * 0.92; // 长图只钳宽，高保持封顶滚动看
+            } else {
+                h *= (mw * 0.92) / w;
+                w = mw * 0.92;
+            }
+        }
+        if h > mh * 0.88 {
+            if is_long {
+                h = mh * 0.88; // 长图高封顶，宽不跟着缩（缩宽=字糊根源）
+            } else {
+                w *= (mh * 0.88) / h;
+                h = mh * 0.88;
+            }
+        }
         px = mx + ((mw - w) / 2.0).max(0.0);
         py = my + ((mh - h) / 2.0).max(0.0);
         // 多张贴图按编号错开 28px：全叠在同一坐标时拖走上面一张，
@@ -71,6 +103,7 @@ pub async fn pin_image(
         g.insert(label.clone(), data_url);
     }
     let win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
+        .additional_browser_args(crate::platform::WEBVIEW_BROWSER_ARGS)
         .title("贴图")
         .decorations(false)
         .transparent(true)
@@ -100,7 +133,10 @@ pub async fn pin_image(
     })?;
     let _ = win.set_always_on_top(true);
     let _ = win.set_focus();
-    crate::app_info::write_log("信息", "贴图", &format!("已贴图 {label} 位置 {px:.0},{py:.0} 大小 {w:.0}x{h:.0}"));
+    crate::app_info::write_log(
+        "信息", "贴图",
+        &format!("已贴图 {label} 原图 {width}x{height} 长图={is_long} 位置 {px:.0},{py:.0} 窗口 {w:.0}x{h:.0}"),
+    );
     Ok(label)
 }
 
@@ -166,6 +202,7 @@ pub async fn lock_pin(app: AppHandle, label: String) -> Result<(), String> {
     let bx = (pos.x as f64 + size.width as f64 / 2.0) / sf - 18.0;
     let by = (pos.y as f64 + size.height as f64 / 2.0) / sf - 18.0;
     let badge = WebviewWindowBuilder::new(&app, &badge_label, WebviewUrl::App("index.html".into()))
+        .additional_browser_args(crate::platform::WEBVIEW_BROWSER_ARGS)
         .title("解锁贴图")
         .decorations(false)
         .transparent(true)

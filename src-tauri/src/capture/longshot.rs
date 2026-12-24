@@ -1,7 +1,7 @@
 // N6/N7 长截图拼接引擎：竖向 + 横向拼接、偏移检测、逐拼缝手动 1px 微调、
 // 透明缺口扫描/补齐、疑似漏滚拼缝带输出（供 UI 高亮）
 use base64::Engine;
-use image::{imageops::overlay, Rgba, RgbaImage};
+use image::{imageops::{crop_imm, overlay}, Rgba, RgbaImage};
 use serde::Serialize;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -76,81 +76,108 @@ pub struct StitchResult {
     pub gaps: Vec<GapRegion>,
 }
 
-/// 计算两行像素的相似度（0.0~1.0），用于重叠区对齐
-fn row_similarity(a: &RgbaImage, a_y: u32, b: &RgbaImage, b_y: u32, x0: u32, x1: u32) -> f64 {
-    let w = a.width().min(b.width());
-    let x1 = x1.min(w);
+/// 行/列签名：均匀采样 96 个像素。整带匹配用，单行探针在表格里必误判——
+/// Excel 每行等高、网格线/空白行到处相同，最后一行探针会匹配到错误行，
+/// 步进算小了就整段重复行（2026-12-24 费用表真机 12-04~12-08 多段重复）。
+fn row_sig(img: &RgbaImage, y: u32) -> Vec<[u8; 3]> {
+    let w = img.width().max(1);
+    (0..96).map(|k| {
+        let x = ((k as u64 * w as u64) / 96).min(w as u64 - 1) as u32;
+        let px = img.get_pixel(x, y);
+        [px[0], px[1], px[2]]
+    }).collect()
+}
+fn col_sig(img: &RgbaImage, x: u32) -> Vec<[u8; 3]> {
+    let h = img.height().max(1);
+    (0..96).map(|k| {
+        let y = ((k as u64 * h as u64) / 96).min(h as u64 - 1) as u32;
+        let px = img.get_pixel(x, y);
+        [px[0], px[1], px[2]]
+    }).collect()
+}
+/// 签名相似度：只数有信息像素（任一非近白），白底占大头时不稀释错位；
+/// 全白签名回退精确相等率。
+fn sig_score(a: &[[u8; 3]], b: &[[u8; 3]]) -> f64 {
+    let mut info = 0u64;
+    let mut info_same = 0u64;
     let mut same = 0u64;
-    let mut total = 0u64;
-    for x in x0..x1 {
-        let pa = a.get_pixel(x, a_y);
-        let pb = b.get_pixel(x, b_y);
-        if pa[0] == pb[0] && pa[1] == pb[1] && pa[2] == pb[2] {
-            same += 1;
+    for (pa, pb) in a.iter().zip(b.iter()) {
+        let eq = pa == pb;
+        if eq { same += 1; }
+        let informative = pa.iter().any(|&c| c < 245) || pb.iter().any(|&c| c < 245);
+        if informative {
+            info += 1;
+            if eq { info_same += 1; }
         }
-        total += 1;
     }
-    if total == 0 { 0.0 } else { same as f64 / total as f64 }
+    if info >= 8 {
+        info_same as f64 / info as f64
+    } else if a.is_empty() {
+        0.0
+    } else {
+        same as f64 / a.len() as f64
+    }
 }
 
-/// 计算两列像素的相似度（0.0~1.0），横向拼接用
-fn col_similarity(a: &RgbaImage, a_x: u32, b: &RgbaImage, b_x: u32, y0: u32, y1: u32) -> f64 {
-    let h = a.height().min(b.height());
-    let y1 = y1.min(h);
-    let mut same = 0u64;
-    let mut total = 0u64;
-    for y in y0..y1 {
-        let pa = a.get_pixel(a_x, y);
-        let pb = b.get_pixel(b_x, y);
-        if pa[0] == pb[0] && pa[1] == pb[1] && pa[2] == pb[2] {
-            same += 1;
+/// 整带重叠匹配：候选重叠 ov 的得分 = a 尾部 ov 行与 b 头部 ov 行逐行签名
+/// 相似度均值（采样至多 48 对行）。取达标候选中最大的 ov——周期网格下
+/// ov-行高、ov-2*行高也对齐，最大者才是真重叠，步进才不算小。
+fn band_overlap(a_sigs: &[Vec<[u8; 3]>], b_sigs: &[Vec<[u8; 3]>], threshold: f64, max_overlap: u32) -> (usize, f64) {
+    let a_len = a_sigs.len();
+    let limit = (max_overlap as usize).min(b_sigs.len().saturating_sub(1)).min(a_len.saturating_sub(1));
+    if limit < 8 { return (0, 0.0); }
+    let mut scores: Vec<f64> = vec![0.0; limit + 1];
+    let mut best = 0.0f64;
+    for ov in 8..=limit {
+        let step = (ov / 48).max(1);
+        let mut sum = 0.0;
+        let mut n = 0u32;
+        let mut k = 0usize;
+        while k < ov {
+            sum += sig_score(&a_sigs[a_len - ov + k], &b_sigs[k]);
+            n += 1;
+            k += step;
         }
-        total += 1;
+        let sc = if n > 0 { sum / n as f64 } else { 0.0 };
+        scores[ov] = sc;
+        if sc > best { best = sc; }
     }
-    if total == 0 { 0.0 } else { same as f64 / total as f64 }
+    if best < threshold { return (0, best); }
+    let mut chosen = 0usize;
+    for ov in 8..=limit {
+        if scores[ov] >= threshold && scores[ov] >= best - 0.003 {
+            chosen = ov;
+        }
+    }
+    (chosen, scores[chosen])
 }
 
 /// 滚动截图场景（竖向）：后一张 b 的顶部与前一张 a 的底部重叠。
-/// 用 a 的最后一行做探针，在 b 的前 max_overlap 行里找匹配行。
-/// 返回重叠高度 ov：表示 b 的第 0..ov 行与 a 重复，拼接时应丢弃。
+/// 返回重叠高度 ov：b 的第 0..ov 行与 a 重复，拼接时丢弃。
 pub fn find_overlap(a: &RgbaImage, b: &RgbaImage, threshold: f64, max_overlap: u32) -> usize {
-    let a_h = a.height();
-    let b_h = b.height();
-    let w = a.width().min(b.width());
-    if w < 10 || a_h < 2 || b_h < 2 { return 0; }
-    let probe_y = a_h - 1; // a 的最后一行
-    let mut best_overlap = 0usize;
-    let mut best_score = threshold;
-    let limit = max_overlap.min(b_h.saturating_sub(1));
-    for y in 0..=limit {
-        let score = row_similarity(a, probe_y, b, y, 0, w);
-        if score > best_score {
-            best_score = score;
-            best_overlap = y as usize + 1; // 行 y 也重复，故高度 = y + 1
-        }
-    }
-    best_overlap
+    find_overlap_scored(a, b, threshold, max_overlap).0
+}
+pub fn find_overlap_scored(a: &RgbaImage, b: &RgbaImage, threshold: f64, max_overlap: u32) -> (usize, f64) {
+    if a.width().min(b.width()) < 10 || a.height() < 2 || b.height() < 2 { return (0, 0.0); }
+    // a 只需尾部 max_overlap 行签名（result 累积很高时不全算）
+    let tail = (max_overlap as usize).min(a.height() as usize);
+    let a_sigs: Vec<_> = ((a.height() as usize - tail)..a.height() as usize)
+        .map(|y| row_sig(a, y as u32)).collect();
+    let b_sigs: Vec<_> = (0..b.height()).map(|y| row_sig(b, y)).collect();
+    band_overlap(&a_sigs, &b_sigs, threshold, max_overlap)
 }
 
 /// 横向滚动场景：后一张 b 的左侧与前一张 a 的右侧重叠。
-/// 用 a 的最后一列做探针，在 b 的前 max_overlap 列里找匹配列。
 pub fn find_overlap_horizontal(a: &RgbaImage, b: &RgbaImage, threshold: f64, max_overlap: u32) -> usize {
-    let a_w = a.width();
-    let b_w = b.width();
-    let h = a.height().min(b.height());
-    if h < 10 || a_w < 2 || b_w < 2 { return 0; }
-    let probe_x = a_w - 1;
-    let mut best_overlap = 0usize;
-    let mut best_score = threshold;
-    let limit = max_overlap.min(b_w.saturating_sub(1));
-    for x in 0..=limit {
-        let score = col_similarity(a, probe_x, b, x, 0, h);
-        if score > best_score {
-            best_score = score;
-            best_overlap = x as usize + 1;
-        }
-    }
-    best_overlap
+    find_overlap_horizontal_scored(a, b, threshold, max_overlap).0
+}
+pub fn find_overlap_horizontal_scored(a: &RgbaImage, b: &RgbaImage, threshold: f64, max_overlap: u32) -> (usize, f64) {
+    if a.height().min(b.height()) < 10 || a.width() < 2 || b.width() < 2 { return (0, 0.0); }
+    let tail = (max_overlap as usize).min(a.width() as usize);
+    let a_sigs: Vec<_> = ((a.width() as usize - tail)..a.width() as usize)
+        .map(|x| col_sig(a, x as u32)).collect();
+    let b_sigs: Vec<_> = (0..b.width()).map(|x| col_sig(b, x)).collect();
+    band_overlap(&a_sigs, &b_sigs, threshold, max_overlap)
 }
 
 pub fn find_overlap_dir(a: &RgbaImage, b: &RgbaImage, dir: Direction, threshold: f64, max_overlap: u32) -> usize {
@@ -158,6 +185,76 @@ pub fn find_overlap_dir(a: &RgbaImage, b: &RgbaImage, dir: Direction, threshold:
         Direction::Vertical | Direction::Mixed => find_overlap(a, b, threshold, max_overlap),
         Direction::Horizontal => find_overlap_horizontal(a, b, threshold, max_overlap),
     }
+}
+
+/// 冻结标题/表头去重（2026-12-24 费用表真机）：Excel 冻结行、网页吸顶栏在每屏
+/// 顶部位置完全相同，旧拼接只找底部重叠行，把每屏标题+表头当新内容重复拼。
+/// 检测两帧顶部逐行相同的固定带：至少 12px、不超过帧高 40%、带内有真实内容行，
+/// 且带后第一行已不同（整帧相同/大面积重复纹理不算冻结带，防误裁）。
+fn frozen_top_band(a: &RgbaImage, b: &RgbaImage) -> u32 {
+    let h = a.height().min(b.height());
+    let w = a.width().min(b.width());
+    if h < 40 || w < 10 { return 0; }
+    let cap = (h as f64 * 0.40) as u32;
+    let step = (w / 800).max(1);
+    let mut band = 0u32;
+    let mut content_rows = 0u32;
+    while band < cap {
+        let mut same = 0u64;
+        let mut total = 0u64;
+        let mut non_white = 0u64;
+        let mut x = 0u32;
+        while x < w {
+            let pa = a.get_pixel(x, band);
+            let pb = b.get_pixel(x, band);
+            if pa[0] == pb[0] && pa[1] == pb[1] && pa[2] == pb[2] { same += 1; }
+            if pa[0] < 245 || pa[1] < 245 || pa[2] < 245 { non_white += 1; }
+            total += 1;
+            x += step;
+        }
+        if total == 0 || (same as f64 / total as f64) < 0.99 { break; }
+        if non_white * 200 > total { content_rows += 1; } // >0.5% 非白像素才算内容行
+        band += 1;
+    }
+    if band < 12 || band >= cap || content_rows < 3 { 0 } else { band }
+}
+
+/// 横向版：冻结左列（Excel 冻结列/侧边栏）逐列相同固定带。
+fn frozen_left_band(a: &RgbaImage, b: &RgbaImage) -> u32 {
+    let w = a.width().min(b.width());
+    let h = a.height().min(b.height());
+    if w < 40 || h < 10 { return 0; }
+    let cap = (w as f64 * 0.40) as u32;
+    let step = (h / 800).max(1);
+    let mut band = 0u32;
+    let mut content_cols = 0u32;
+    while band < cap {
+        let mut same = 0u64;
+        let mut total = 0u64;
+        let mut non_white = 0u64;
+        let mut y = 0u32;
+        while y < h {
+            let pa = a.get_pixel(band, y);
+            let pb = b.get_pixel(band, y);
+            if pa[0] == pb[0] && pa[1] == pb[1] && pa[2] == pb[2] { same += 1; }
+            if pa[0] < 245 || pa[1] < 245 || pa[2] < 245 { non_white += 1; }
+            total += 1;
+            y += step;
+        }
+        if total == 0 || (same as f64 / total as f64) < 0.99 { break; }
+        if non_white * 200 > total { content_cols += 1; }
+        band += 1;
+    }
+    if band < 12 || band >= cap || content_cols < 3 { 0 } else { band }
+}
+
+fn crop_top(img: &RgbaImage, band: u32) -> RgbaImage {
+    if band == 0 || band >= img.height() { img.clone() }
+    else { crop_imm(img, 0, band, img.width(), img.height() - band).to_image() }
+}
+fn crop_left(img: &RgbaImage, band: u32) -> RgbaImage {
+    if band == 0 || band >= img.width() { img.clone() }
+    else { crop_imm(img, band, 0, img.width() - band, img.height()).to_image() }
 }
 
 /// 核心拼接：按方向拼接任意张图，支持逐拼缝手动微调（adjusts[i] 为第 i 处拼缝重叠的像素增量，
@@ -176,7 +273,20 @@ pub fn stitch_with_adjust(
     let mut result = images[0].clone();
     let mut seams: Vec<SeamInfo> = Vec::with_capacity(images.len() - 1);
 
-    for (i, next) in images[1..].iter().enumerate() {
+    for (i, next_orig) in images[1..].iter().enumerate() {
+        // 冻结标题/表头只保留第一屏的：后续屏先裁掉与首屏相同的顶部/左侧固定带，
+        // 再做重叠检测（result 顶部就是首屏顶部，与每屏固定带逐行相同）
+        let cropped;
+        let next: &RgbaImage = match dir {
+            Direction::Horizontal => {
+                let band = frozen_left_band(&images[0], next_orig);
+                if band > 0 { cropped = crop_left(next_orig, band); &cropped } else { next_orig }
+            }
+            _ => {
+                let band = frozen_top_band(&images[0], next_orig);
+                if band > 0 { cropped = crop_top(next_orig, band); &cropped } else { next_orig }
+            }
+        };
         let (prev_main, next_main) = match dir {
             Direction::Vertical | Direction::Mixed => (result.height(), next.height()),
             Direction::Horizontal => (result.width(), next.width()),
@@ -255,8 +365,10 @@ impl ScrollDir {
 }
 
 /// 二维拼接（中途换向）：dirs[i] 是第 i 帧到第 i+1 帧的滚动方向。
-/// 每帧按「帧尺寸 - 自动检测重叠」算出相对上一帧的偏移（下:+y 上:-y 右:+x 左:-x），
-/// 全部帧摆到同一画布（L 形等），未覆盖的空白区填白底（不做邻色涂抹）。
+/// 每帧按「帧尺寸 - 自动检测重叠」算出相对上一帧的偏移（下:+y 上:-y 右:+x 左:-x）；
+/// 换轴（向下→向右等）视为新列/新行：交叉轴回到上一段起点对齐（采集端换向后
+/// 先自动回顶部/最左），横向内容拼在纵向段右侧行对齐，不接在最下方。
+/// 同轴后续帧先裁冻结标题/表头带，表头只出现一次。未覆盖区填白底。
 /// 暂停时手动滚动的位移只要与上一帧仍有重叠，也会被重叠检测吸收进偏移。
 pub fn stitch_2d(
     images: &[RgbaImage],
@@ -274,63 +386,138 @@ pub fn stitch_2d(
             images.len()
         ));
     }
+    // 预处理冻结带：同轴续滚的后续帧裁掉与上一帧相同的顶部/左侧固定带
+    // （标题+表头只在每列/每行第一帧保留）。换轴的第一帧不裁——它是新列/新行
+    // 的表头延伸，拼在右侧/下方与首列行对齐。
+    let mut frames: Vec<RgbaImage> = Vec::with_capacity(images.len());
+    frames.push(images[0].clone());
+    for (i, dir) in dirs.iter().enumerate() {
+        let next = &images[i + 1];
+        let axis_change = i > 0 && dirs[i - 1].is_vertical() != dir.is_vertical();
+        let prepped = if axis_change {
+            next.clone()
+        } else if dir.is_vertical() {
+            crop_top(next, frozen_top_band(&images[i], next))
+        } else {
+            crop_left(next, frozen_left_band(&images[i], next))
+        };
+        frames.push(prepped);
+    }
     // 每帧左上角在内容坐标系中的位置（第一帧为原点）
     let mut positions: Vec<(i64, i64)> = vec![(0, 0)];
     // 拼缝中间信息：(轴向, 重叠带原点x, 原点y, 带宽, 带高, ov, auto_ov)
     let mut seam_tmp: Vec<(bool, i64, i64, u32, u32, u32, u32)> = Vec::with_capacity(dirs.len());
+    // 当前段第一帧下标：换轴时新列/新行与上一段第一帧对齐（采集端换向后先自动
+    // 回到顶部/最左再横滚，见前端 pendingReturn；旧拼法把横向段接在纵向段
+    // 最下方，截到的是底部空白，2026-12-24 费用表真机）
+    let mut seg_start = 0usize;
     for (i, dir) in dirs.iter().enumerate() {
-        let prev = &images[i];
-        let next = &images[i + 1];
-        let (auto_ov, main) = match dir {
-            ScrollDir::Down => (
-                find_overlap(prev, next, threshold, prev.height().min(next.height())) as u32,
-                prev.height(),
-            ),
-            ScrollDir::Up => (
-                find_overlap(next, prev, threshold, prev.height().min(next.height())) as u32,
-                prev.height(),
-            ),
-            ScrollDir::Right => (
-                find_overlap_horizontal(prev, next, threshold, prev.width().min(next.width())) as u32,
-                prev.width(),
-            ),
-            ScrollDir::Left => (
-                find_overlap_horizontal(next, prev, threshold, prev.width().min(next.width())) as u32,
-                prev.width(),
-            ),
+        let axis_change = i > 0 && dirs[i - 1].is_vertical() != dir.is_vertical();
+        // 换轴两种实际走法都要对（2026-12-24 真机右→下未过）：
+        // ①回起点开新列/新行（下→右回顶部、右→下回最左，采集端自动回位）；
+        // ②不回位、原地拐弯（右→下沿右列向下、下→右沿底行向右，
+        //   自动回位失败或手动滚动时就是这种）。
+        // 旧逻辑只按①摆放且换轴帧不裁冻结带：②时下行帧被摆回左列与
+        // 左列内容重叠、右列被截（Account 只剩 6/540），标题表头重复一遍。
+        // 现在两种假设各算整带匹配分，取高者；换轴帧按所选参照裁冻结带。
+        let (auto_ov, main, base_pos) = if axis_change {
+            let eval = |ref_idx: usize| -> (u32, f64, u32, RgbaImage) {
+                let raw_next = &images[i + 1];
+                let cropped = if dir.is_vertical() {
+                    crop_top(raw_next, frozen_top_band(&images[ref_idx], raw_next))
+                } else {
+                    crop_left(raw_next, frozen_left_band(&images[ref_idx], raw_next))
+                };
+                let prev = &frames[ref_idx];
+                let (ov, score, main) = match dir {
+                    ScrollDir::Down => {
+                        let (o, sc) = find_overlap_scored(prev, &cropped, threshold, prev.height().min(cropped.height()));
+                        (o as u32, sc, prev.height())
+                    }
+                    ScrollDir::Up => {
+                        let (o, sc) = find_overlap_scored(&cropped, prev, threshold, prev.height().min(cropped.height()));
+                        (o as u32, sc, prev.height())
+                    }
+                    ScrollDir::Right => {
+                        let (o, sc) = find_overlap_horizontal_scored(prev, &cropped, threshold, prev.width().min(cropped.width()));
+                        (o as u32, sc, prev.width())
+                    }
+                    ScrollDir::Left => {
+                        let (o, sc) = find_overlap_horizontal_scored(&cropped, prev, threshold, prev.width().min(cropped.width()));
+                        (o as u32, sc, prev.width())
+                    }
+                };
+                (ov, score, main, cropped)
+            };
+            let (ov_r, sc_r, main_r, crop_r) = eval(seg_start);
+            let (ov_c, sc_c, main_c, crop_c) = eval(i);
+            // 同分优先回起点（采集端默认自动回位）
+            if sc_c > sc_r + 0.01 {
+                frames[i + 1] = crop_c;
+                (ov_c, main_c, positions[i])
+            } else {
+                frames[i + 1] = crop_r;
+                (ov_r, main_r, positions[seg_start])
+            }
+        } else {
+            let prev = &frames[i];
+            let next = &frames[i + 1];
+            let (ov, main) = match dir {
+                ScrollDir::Down => (
+                    find_overlap(prev, next, threshold, prev.height().min(next.height())) as u32,
+                    // 步进以裁后上一帧高为准：首帧含表头步 H-ov，后续裁后帧步 (H-带)-ov
+                    prev.height(),
+                ),
+                ScrollDir::Up => (
+                    find_overlap(next, prev, threshold, prev.height().min(next.height())) as u32,
+                    prev.height(),
+                ),
+                ScrollDir::Right => (
+                    find_overlap_horizontal(prev, next, threshold, prev.width().min(next.width())) as u32,
+                    prev.width(),
+                ),
+                ScrollDir::Left => (
+                    find_overlap_horizontal(next, prev, threshold, prev.width().min(next.width())) as u32,
+                    prev.width(),
+                ),
+            };
+            (ov, main, positions[i])
         };
         let delta = adjusts.get(i).copied().unwrap_or(0) as i64;
         let max_ov = main.saturating_sub(1) as i64;
         let ov = (auto_ov as i64 + delta).clamp(0, max_ov.max(0)) as u32;
         let step = (main as i64 - ov as i64).max(1);
-        let (dx, dy) = match dir {
-            ScrollDir::Down => (0, step),
-            ScrollDir::Up => (0, -step),
-            ScrollDir::Right => (step, 0),
-            ScrollDir::Left => (-step, 0),
+        let (bx, by) = base_pos;
+        let (nx, ny) = match dir {
+            ScrollDir::Down => (bx, by + step),
+            ScrollDir::Up => (bx, by - step),
+            ScrollDir::Right => (bx + step, by),
+            ScrollDir::Left => (bx - step, by),
         };
-        let (px, py) = positions[i];
-        let (nx, ny) = (px + dx, py + dy);
+        let next = &frames[i + 1];
         positions.push((nx, ny));
         let rect = match dir {
             ScrollDir::Down => (nx, ny, next.width(), ov),
-            ScrollDir::Up => (nx, py, next.width(), ov),
+            ScrollDir::Up => (nx, by, next.width(), ov),
             ScrollDir::Right => (nx, ny, ov, next.height()),
-            ScrollDir::Left => (px, ny, ov, next.height()),
+            ScrollDir::Left => (bx, ny, ov, next.height()),
         };
         seam_tmp.push((dir.is_vertical(), rect.0, rect.1, rect.2, rect.3, ov, auto_ov));
+        if axis_change {
+            seg_start = i + 1;
+        }
     }
     let min_x = positions.iter().map(|p| p.0).min().unwrap_or(0);
     let min_y = positions.iter().map(|p| p.1).min().unwrap_or(0);
     let max_x = positions
         .iter()
-        .zip(images.iter())
+        .zip(frames.iter())
         .map(|(p, im)| p.0 + im.width() as i64)
         .max()
         .unwrap_or(0);
     let max_y = positions
         .iter()
-        .zip(images.iter())
+        .zip(frames.iter())
         .map(|(p, im)| p.1 + im.height() as i64)
         .max()
         .unwrap_or(0);
@@ -341,7 +528,7 @@ pub fn stitch_2d(
     }
     // 白底：L 形空白区保持白色，不涂抹边缘颜色
     let mut canvas = RgbaImage::from_pixel(w as u32, h as u32, Rgba([255, 255, 255, 255]));
-    for (im, (x, y)) in images.iter().zip(positions.iter()) {
+    for (im, (x, y)) in frames.iter().zip(positions.iter()) {
         overlay(&mut canvas, im, x - min_x, y - min_y);
     }
     let seams = seam_tmp
@@ -934,31 +1121,145 @@ mod tests {
         assert_eq!(fixed2.height(), 185);
     }
 
-    /// 中途换向二维拼接：向下接 2 步、再向左接 2 步，成品 L 形、空白白底
+    /// 中途换向二维拼接（新语义）：向下接完、回顶部向右开新列、再向下，
+    /// 右侧列与左侧行对齐拼在右侧，不接在最下方（2026-12-24 费用表真机）
     #[test]
-    fn test_stitch_2d_down_then_left() {
+    fn test_stitch_2d_down_right_down_grid() {
         let big = tex(300, 300, 7);
-        // 帧 120×100：起点 (120,0)，向下步 60 两次到 (120,120)，向左步 50 两次到 (20,120)
-        let frames: Vec<RgbaImage> = [(120u32, 0u32), (120, 60), (120, 120), (70, 120), (20, 120)]
+        // 帧 120×100：左列 (0,0)(0,60)(0,120)，回顶向右 (60,0)，右列向下 (60,60)(60,120)
+        let frames: Vec<RgbaImage> = [(0u32, 0u32), (0, 60), (0, 120), (60, 0), (60, 60), (60, 120)]
             .iter()
             .map(|&(x, y)| crop_imm(&big, x, y, 120, 100).to_image())
             .collect();
-        let dirs = vec![ScrollDir::Down, ScrollDir::Down, ScrollDir::Left, ScrollDir::Left];
+        let dirs = vec![ScrollDir::Down, ScrollDir::Down, ScrollDir::Right, ScrollDir::Down, ScrollDir::Down];
         let (img, seams) = stitch_2d(&frames, &dirs, &[], 0.92).unwrap();
-        // 覆盖 x 20..240、y 0..220 → 画布 220×220
-        assert_eq!((img.width(), img.height()), (220, 220), "L 形画布应 220×220，实际 {}×{}", img.width(), img.height());
-        assert_eq!(seams.len(), 4);
+        // 覆盖 x 0..180、y 0..220
+        assert_eq!((img.width(), img.height()), (180, 220), "网格画布应 180×220，实际 {}×{}", img.width(), img.height());
+        assert_eq!(seams.len(), 5);
         assert_eq!(seams[0].overlap, 40, "向下步 60、帧高 100，重叠应 40");
-        assert_eq!(seams[2].overlap, 70, "向左步 50、帧宽 120，重叠应 70");
-        assert_eq!(seams[0].axis, "vertical");
+        assert_eq!(seams[2].overlap, 60, "向右步 60、帧宽 120，重叠应 60");
         assert_eq!(seams[2].axis, "horizontal");
-        // 左下角像素 = 内容 (20,120)；右下角 = 内容 (239,219)
-        assert_eq!(img.get_pixel(0, 120), big.get_pixel(20, 120));
-        assert_eq!(img.get_pixel(219, 219), big.get_pixel(239, 219));
-        // L 形左上空白区白底
-        assert_eq!(*img.get_pixel(0, 0), Rgba([255, 255, 255, 255]));
+        // 全图与原内容逐像素一致（右侧列行对齐、无空白段）
+        for y in (0..220).step_by(7) {
+            for x in (0..180).step_by(7) {
+                assert_eq!(img.get_pixel(x, y), big.get_pixel(x, y), "({},{}) 应与原图一致", x, y);
+            }
+        }
         // 方向段数对不上应报错
         assert!(stitch_2d(&frames, &dirs[..2], &[], 0.92).is_err());
+    }
+
+    /// 冻结标题/表头去重：每屏顶部 30px 固定带只保留第一屏的，
+    /// 向下拼与 L 形（向下→回顶向右→向下）表头都只出现一次、数据行连续
+    #[test]
+    fn test_frozen_header_dedup() {
+        // 内容 240×300，帧 120×100 = 顶部冻结带 30 + 数据区 70
+        let big = tex(240, 300, 11);
+        let header = crop_imm(&big, 0, 0, 120, 30).to_image();
+        let header_r = crop_imm(&big, 60, 0, 120, 30).to_image();
+        let mk = |hdr: &RgbaImage, x: u32, y: u32| {
+            let mut f = RgbaImage::new(120, 100);
+            overlay(&mut f, hdr, 0, 0);
+            // 数据区取内容 y..y+70（y 从 30 起，第一帧数据即表头下方）
+            overlay(&mut f, &crop_imm(&big, x, y, 120, 70).to_image(), 0, 30);
+            f
+        };
+        // 左列三屏：数据 y=30/80/130（步 50，数据重叠 20）；右列同理 x=60
+        let frames = vec![
+            mk(&header, 0, 30), mk(&header, 0, 80), mk(&header, 0, 130),
+            mk(&header_r, 60, 30), mk(&header_r, 60, 80), mk(&header_r, 60, 130),
+        ];
+        // 单向向下：高 = 100 + 50 + 50 = 200，表头只在顶部
+        let (v, _) = stitch_with_adjust(&frames[..3], 0.92, Direction::Vertical, &[]).unwrap();
+        assert_eq!((v.width(), v.height()), (120, 200), "去重后竖向应 120×200，实际 {}×{}", v.width(), v.height());
+        for y in (0..200).step_by(5) {
+            for x in (0..120).step_by(5) {
+                assert_eq!(v.get_pixel(x, y), big.get_pixel(x, y), "竖向 ({},{}) 应与原图一致", x, y);
+            }
+        }
+        // L 形：宽 180（右列步 60）、高 200，全图与原内容一致
+        let dirs = vec![ScrollDir::Down, ScrollDir::Down, ScrollDir::Right, ScrollDir::Down, ScrollDir::Down];
+        let (img, _) = stitch_2d(&frames, &dirs, &[], 0.92).unwrap();
+        assert_eq!((img.width(), img.height()), (180, 200), "L 形应 180×200，实际 {}×{}", img.width(), img.height());
+        for y in (0..200).step_by(5) {
+            for x in (0..180).step_by(5) {
+                assert_eq!(img.get_pixel(x, y), big.get_pixel(x, y), "L 形 ({},{}) 应与原图一致", x, y);
+            }
+        }
+    }
+
+
+    /// 右→下（回最左开新行）与右→下原地拐弯（沿右列向下）都要对：
+    /// 冻结标题表头只出现一次、无重复行、右列不截断。
+    /// 2026-12-24 真机：先向右再向下，表头重复、行重复、Account 列只剩 6/540。
+    #[test]
+    fn test_stitch_2d_right_down_both_ways() {
+        let big = tex(240, 300, 13);
+        let header = crop_imm(&big, 0, 0, 120, 30).to_image();
+        let header_r = crop_imm(&big, 60, 0, 120, 30).to_image();
+        let mk = |hdr: &RgbaImage, x: u32, y: u32| {
+            let mut f = RgbaImage::new(120, 100);
+            overlay(&mut f, hdr, 0, 0);
+            overlay(&mut f, &crop_imm(&big, x, y, 120, 70).to_image(), 0, 30);
+            f
+        };
+        // ①先向右（顶行两帧 x=0/60），回最左再向下（左列 y=80/130）
+        let frames = vec![
+            mk(&header, 0, 30), mk(&header_r, 60, 30),
+            mk(&header, 0, 80), mk(&header, 0, 130),
+        ];
+        let dirs = vec![ScrollDir::Right, ScrollDir::Down, ScrollDir::Down];
+        let (img, _) = stitch_2d(&frames, &dirs, &[], 0.92).unwrap();
+        assert_eq!((img.width(), img.height()), (180, 200), "右→下回左应 180×200，实际 {}×{}", img.width(), img.height());
+        for y in (0..200).step_by(5) {
+            for x in (0..120).step_by(5) {
+                assert_eq!(img.get_pixel(x, y), big.get_pixel(x, y), "回左 ({},{}) 应与原图一致", x, y);
+            }
+        }
+        for y in (0..100).step_by(5) {
+            for x in (120..180).step_by(5) {
+                assert_eq!(img.get_pixel(x, y), big.get_pixel(x, y), "顶行右段 ({},{}) 应与原图一致", x, y);
+            }
+        }
+        // ②先向右，不回位原地拐弯沿右列向下（右列 y=80/130）
+        let frames2 = vec![
+            mk(&header, 0, 30), mk(&header_r, 60, 30),
+            mk(&header_r, 60, 80), mk(&header_r, 60, 130),
+        ];
+        let (img2, _) = stitch_2d(&frames2, &dirs, &[], 0.92).unwrap();
+        assert_eq!((img2.width(), img2.height()), (180, 200), "右→下拐弯应 180×200，实际 {}×{}", img2.width(), img2.height());
+        for y in (0..200).step_by(5) {
+            for x in (60..180).step_by(5) {
+                assert_eq!(img2.get_pixel(x, y), big.get_pixel(x, y), "右列 ({},{}) 应与原图一致（不截断不重复）", x, y);
+            }
+        }
+    }
+
+    /// 表格周期网格：每 25px 一条网格线、行内大片白底，单行探针会误匹配；
+    /// 整带匹配步进必须精确，无重复行。
+    #[test]
+    fn test_periodic_grid_no_duplicate_rows() {
+        let mut big = tex(160, 400, 17);
+        for y in 0..400u32 {
+            for x in 0..160u32 {
+                if y % 25 == 0 || x % 40 == 0 {
+                    big.put_pixel(x, y, Rgba([200, 200, 200, 255]));
+                } else if (x * 7 + y * 13) % 11 != 0 {
+                    big.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+                }
+            }
+        }
+        // 帧高 100、步 50（重叠 50，正好两个网格周期）
+        let frames: Vec<RgbaImage> = [0u32, 50, 100, 150]
+            .iter().map(|&y| crop_imm(&big, 0, y, 160, 100).to_image()).collect();
+        let (img, seams) = stitch_with_adjust(&frames, 0.92, Direction::Vertical, &[]).unwrap();
+        assert_eq!(img.height(), 250, "步 50×3+100=250，实际 {}", img.height());
+        assert!(seams.iter().all(|s| s.overlap == 50), "每缝重叠应 50: {:?}", seams.iter().map(|s| s.overlap).collect::<Vec<_>>());
+        for y in (0..250).step_by(3) {
+            for x in (0..160).step_by(7) {
+                assert_eq!(img.get_pixel(x, y), big.get_pixel(x, y), "({},{}) 应与原图一致", x, y);
+            }
+        }
     }
 
     /// stitch_files 真实读盘、横向/竖向拼接、缺口高亮输出并落盘 PNG

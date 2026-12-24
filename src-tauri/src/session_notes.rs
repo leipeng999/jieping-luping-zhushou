@@ -312,8 +312,7 @@ fn add_mark_and_notify(app: &tauri::AppHandle) {
         });
     let Some((dir, started_at_ms, screenshot)) = ctx else {
         mark_beep(2);
-        crate::platform::show_main(app);
-        let _ = app.emit("tray-toast", "还没开始录制，先录制再标记");
+        crate::platform::emit_action(app, "tray-toast", "还没开始录制，先录制再标记".to_string());
         return;
     };
     match add_point_mark(&dir, started_at_ms, screenshot) {
@@ -806,7 +805,7 @@ pub fn export_recording_notes(dir: String, include_video: Option<bool>) -> Resul
 
 // ===== 按标记切重点 =====
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct CutSegmentFile {
     pub index: usize,
@@ -815,6 +814,163 @@ pub struct CutSegmentFile {
     pub media_path: String,
     pub text_path: String,
     pub has_text: bool,
+    /// 标记讲解文字（切段时带出）
+    #[serde(default)]
+    pub text: String,
+    /// 用户给整段起的名字（备注，跟着段存）
+    #[serde(default)]
+    pub name: String,
+    /// 用户给整段写的简介（备注，跟着段存）
+    #[serde(default)]
+    pub desc: String,
+    /// 这一段单独转写的文字
+    #[serde(default)]
+    pub transcript: String,
+    /// 已删除（60 秒撤销期内文件回来会自动恢复显示）
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+/// 切段清单存会话目录 cut-segments.json：下次打开页面照样列出每段，备注不丢
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct CutManifest {
+    output_dir: String,
+    highlight_path: String,
+    segments: Vec<CutSegmentFile>,
+}
+
+fn cut_manifest_path(dir: &Path) -> PathBuf {
+    dir.join("cut-segments.json")
+}
+fn load_cut_manifest(dir: &Path) -> Option<CutManifest> {
+    fs::read_to_string(cut_manifest_path(dir))
+        .ok()
+        .and_then(|t| serde_json::from_str::<CutManifest>(&t).ok())
+}
+fn save_cut_manifest(dir: &Path, m: &CutManifest) -> Result<(), String> {
+    let txt = serde_json::to_string_pretty(m).map_err(|e| e.to_string())?;
+    fs::write(cut_manifest_path(dir), txt).map_err(|e| format!("保存切段清单失败：{}", e))
+}
+fn write_segment_text_file(seg: &CutSegmentFile) {
+    let mut body = format!(
+        "第 {} 段（{} – {}，共 {:.0} 秒）\n",
+        seg.index,
+        fmt_mmss(seg.start_sec),
+        fmt_mmss(seg.end_sec),
+        (seg.end_sec - seg.start_sec).max(0.0)
+    );
+    if !seg.name.trim().is_empty() {
+        body += &format!("名字：{}\n", seg.name.trim());
+    }
+    if !seg.desc.trim().is_empty() {
+        body += &format!("简介：{}\n", seg.desc.trim());
+    }
+    let text = if !seg.transcript.trim().is_empty() {
+        seg.transcript.trim()
+    } else {
+        seg.text.trim()
+    };
+    if !text.is_empty() {
+        body += &format!("\n{}\n", text);
+    }
+    let _ = fs::write(&seg.text_path, body);
+}
+
+/// 列出某条录音/录屏已切出的段（页面打开时恢复显示）；没切过返回 None。
+/// 删除撤销后文件回来了的段自动恢复；文件真没了的段不再列。
+#[tauri::command(async)]
+pub fn list_cut_segments(dir: String) -> Result<Option<CutResult>, String> {
+    let d = PathBuf::from(&dir);
+    let Some(mut m) = load_cut_manifest(&d) else {
+        return Ok(None);
+    };
+    let mut changed = false;
+    let mut segs: Vec<CutSegmentFile> = Vec::new();
+    for seg in m.segments.iter_mut() {
+        let exists = Path::new(&seg.media_path).is_file();
+        if seg.deleted && exists {
+            seg.deleted = false;
+            changed = true;
+        }
+        if exists && !seg.deleted {
+            segs.push(seg.clone());
+        }
+    }
+    if changed {
+        let _ = save_cut_manifest(&d, &m);
+    }
+    if segs.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(CutResult {
+        output_dir: m.output_dir,
+        segments: segs,
+        highlight_path: m.highlight_path,
+        message: String::new(),
+    }))
+}
+
+/// 保存整段备注（名字+简介）和单独转写结果，跟着段存，下次打开还在
+#[tauri::command(async)]
+pub fn update_cut_segment(
+    dir: String,
+    media_path: String,
+    name: String,
+    desc: String,
+    transcript: String,
+) -> Result<CutSegmentFile, String> {
+    let d = PathBuf::from(&dir);
+    let mut m = load_cut_manifest(&d).ok_or_else(|| "切段清单不存在".to_string())?;
+    let seg = m
+        .segments
+        .iter_mut()
+        .find(|s| s.media_path == media_path)
+        .ok_or_else(|| "这一段不在清单里".to_string())?;
+    seg.name = name;
+    seg.desc = desc;
+    if !transcript.trim().is_empty() {
+        seg.transcript = transcript;
+        seg.has_text = true;
+    }
+    let out = seg.clone();
+    save_cut_manifest(&d, &m)?;
+    write_segment_text_file(&out);
+    Ok(out)
+}
+
+/// 删除不要的一段（媒体+文字进 60 秒撤销暂存）
+#[tauri::command(async)]
+pub fn delete_cut_segment(
+    dir: String,
+    media_path: String,
+) -> Result<crate::store::trash::TrashResult, String> {
+    let d = PathBuf::from(&dir);
+    let mut m = load_cut_manifest(&d).ok_or_else(|| "切段清单不存在".to_string())?;
+    let seg = m
+        .segments
+        .iter_mut()
+        .find(|s| s.media_path == media_path)
+        .ok_or_else(|| "这一段不在清单里".to_string())?;
+    let paths = vec![seg.media_path.clone(), seg.text_path.clone()];
+    let res = crate::store::trash::delete_paths(paths, Vec::new())?;
+    seg.deleted = true;
+    save_cut_manifest(&d, &m)?;
+    Ok(res)
+}
+
+/// 单段另存为（复制到用户选的位置）
+#[tauri::command(async)]
+pub fn copy_cut_segment(media_path: String, dest: String) -> Result<String, String> {
+    let src = PathBuf::from(&media_path);
+    if !src.is_file() {
+        return Err("这一段文件不存在".into());
+    }
+    if dest.trim().is_empty() {
+        return Err("没选保存位置".into());
+    }
+    fs::copy(&src, &dest).map_err(|e| format!("另存失败：{}", e))?;
+    Ok(format!("已另存到 {}", dest))
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -968,6 +1124,8 @@ pub fn cut_mark_segments(
     }
     fs::create_dir_all(&out_dir).map_err(|e| format!("创建导出目录失败：{}", e))?;
 
+    // 重新切段时把旧备注/转写按段号带过来，不丢用户写的东西
+    let old_manifest = load_cut_manifest(&d);
     let mut files: Vec<CutSegmentFile> = Vec::new();
     let mut list_lines: Vec<String> = Vec::new();
     for (i, (start, end, m)) in ranges.iter().enumerate() {
@@ -1033,6 +1191,9 @@ pub fn cut_mark_segments(
             "file '{}'",
             dst.to_string_lossy().replace('\\', "/").replace('\'', "'\\''")
         ));
+        let old = old_manifest
+            .as_ref()
+            .and_then(|m| m.segments.iter().find(|s| s.index == idx));
         files.push(CutSegmentFile {
             index: idx,
             start_sec: *start,
@@ -1040,6 +1201,11 @@ pub fn cut_mark_segments(
             media_path: dst.to_string_lossy().to_string(),
             text_path: text_path.to_string_lossy().to_string(),
             has_text,
+            text: m.text.clone(),
+            name: old.map(|s| s.name.clone()).unwrap_or_default(),
+            desc: old.map(|s| s.desc.clone()).unwrap_or_default(),
+            transcript: old.map(|s| s.transcript.clone()).unwrap_or_default(),
+            deleted: false,
         });
     }
     // 重点合集：各段同编码参数，concat 流复制拼接
@@ -1065,6 +1231,15 @@ pub fn cut_mark_segments(
         return Err("重点合集生成失败（空文件）".into());
     }
     let with_text = files.iter().filter(|f| f.has_text).count();
+    // 清单存会话目录：页面下次打开照样列出每段（此前只弹提示+塞小窗，页面啥都不显示）
+    let _ = save_cut_manifest(
+        &d,
+        &CutManifest {
+            output_dir: out_dir.to_string_lossy().to_string(),
+            highlight_path: highlight.to_string_lossy().to_string(),
+            segments: files.clone(),
+        },
+    );
     Ok(CutResult {
         output_dir: out_dir.to_string_lossy().to_string(),
         message: format!(

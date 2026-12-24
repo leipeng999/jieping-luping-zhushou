@@ -10,6 +10,7 @@ const info = ref<PreviewInfo | null>(null);
 let unlisten: (() => void) | null = null;
 
 onMounted(async () => {
+  void invoke("write_app_log", { level: "信息", module: "固定区域预览", message: "预览窗前端已挂载" }).catch(() => {});
   try {
     unlisten = await listen<PreviewInfo>("region-preview-info", (ev) => { info.value = ev.payload; });
   } catch { /* ignore */ }
@@ -55,7 +56,7 @@ onUnmounted(() => { if (unlisten) { try { unlisten(); } catch { /* ignore */ } }
   max-width: calc(100% - 8px);
   padding: 2px 8px;
   border-radius: 999px;
-  background: rgba(13, 21, 34, .88);
+  background: #0d1522;
   color: #e8eef8;
   font-size: 12px;
   line-height: 1.5;

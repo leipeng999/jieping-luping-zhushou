@@ -1,15 +1,19 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, nextTick } from "vue";
+import { ref, computed, onMounted, onUnmounted, nextTick, defineAsyncComponent } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { emitTo, listen } from "@tauri-apps/api/event";
+import { emit, emitTo, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import Workbench from "./components/Workbench.vue";
-import TrayPanel from "./components/TrayPanel.vue";
-import RecordBar from "./components/RecordBar.vue";
-import LongBar from "./components/LongBar.vue";
-import PinWindow from "./components/PinWindow.vue";
-import PinLockBadge from "./components/PinLockBadge.vue";
-import RegionPreview from "./components/RegionPreview.vue";
+// 内存优化：各窗口只加载自己那块组件（懒加载分包），不再每个小窗都把
+// 整个工作台/小窗的代码解析进内存。ImageTextOverlay 仅框选层用且需 ref
+// 方法调用，保持静态导入。
+const Workbench = defineAsyncComponent(() => import("./components/Workbench.vue"));
+const TrayPanel = defineAsyncComponent(() => import("./components/TrayPanel.vue"));
+const RecordBar = defineAsyncComponent(() => import("./components/RecordBar.vue"));
+const LongBar = defineAsyncComponent(() => import("./components/LongBar.vue"));
+const PinWindow = defineAsyncComponent(() => import("./components/PinWindow.vue"));
+const PinLockBadge = defineAsyncComponent(() => import("./components/PinLockBadge.vue"));
+const RegionPreview = defineAsyncComponent(() => import("./components/RegionPreview.vue"));
+const RegionFrame = defineAsyncComponent(() => import("./components/RegionFrame.vue"));
 import ImageTextOverlay, { type TextBlock } from "./components/ImageTextOverlay.vue";
 import { feedbackKind, feedbackIcon, feedbackDuration, type FeedbackKind } from "./feedback";
 
@@ -24,6 +28,7 @@ const isLongBar = label === "longbar";
 const isPin = /^pin\d+$/.test(label);
 const isPinLock = /^pinlock\d+$/.test(label);
 const isRegionPreview = label === "regionpreview";
+const isRegionFrame = label === "regionframe";
 // 隐藏的 editor 辅助窗口与主窗口加载同一入口；只有 main 挂载工作台，
 // 避免 editor 里的 Workbench 重复监听 region-captured 等广播事件（Tauri JS listen 默认 Any 目标会收到 emit_to("main") 的事件）。
 const isEditor = label === "editor";
@@ -56,7 +61,7 @@ interface OverlayPayload {
   mode?: string;
 }
 const ovMode = ref<"crop" | "ocr" | "long" | "preset">("crop");
-// 长截图两步：先框选→点「确认区域」，再点选区四边箭头定滚动方向（↑↓←→）
+// 长截图 QQ 式：框选后点「开始长截图」即自动向下小步滚采；方向键是藏起来的手动备用
 const longConfirmed = ref(false);
 const isLong = computed(() => ovMode.value === "long");
 type LongScrollDir = "up" | "down" | "left" | "right";
@@ -448,29 +453,99 @@ async function copyOut(text: string, okMsg: string) {
   }
 }
 
-async function captureBasePng(): Promise<string> {
+// OCR 行组装：优先用后端按行列组装好的 fullText（行内列间制表符/空格分隔），
+// 只 trim 行首尾、保留行内分隔，表格粘贴才不粘连；fullText 为空才回退逐块拼行。
+function ocrLinesFromResp(fullText?: string | null, blocks?: { text?: string }[] | null): string[] {
+  const ft = String(fullText || "");
+  if (ft.trim()) return ft.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  return (blocks || []).map((b) => String(b?.text || "").trim()).filter(Boolean);
+}
+// 选区像素矩形；pad>0 时四边外扩（不超出冻结图），offX/offY 为外扩偏移，
+// selW/selH 为原选区尺寸。条码等精确裁切走 pad=0，外扩只作用 OCR 路径，
+// 避免选区贴边时首/末字被切掉半个（如 Approved 认成 pproved）。
+function selPixelRect(pad = 0) {
   const p = frozen.value!;
   const rx = p.width / window.innerWidth, ry = p.height / window.innerHeight;
-  const px = Math.max(0, Math.round(box.value.x * rx));
-  const py = Math.max(0, Math.round(box.value.y * ry));
-  const pw = Math.max(1, Math.min(p.width - px, Math.round(box.value.w * rx)));
-  const ph = Math.max(1, Math.min(p.height - py, Math.round(box.value.h * ry)));
-  return await invoke<string>("crop_frozen", { x: px, y: py, width: pw, height: ph });
+  const sx = Math.max(0, Math.min(p.width - 1, Math.round(box.value.x * rx)));
+  const sy = Math.max(0, Math.min(p.height - 1, Math.round(box.value.y * ry)));
+  const selW = Math.max(1, Math.min(p.width - sx, Math.round(box.value.w * rx)));
+  const selH = Math.max(1, Math.min(p.height - sy, Math.round(box.value.h * ry)));
+  const px = Math.max(0, sx - pad), py = Math.max(0, sy - pad);
+  const px2 = Math.min(p.width, sx + selW + pad), py2 = Math.min(p.height, sy + selH + pad);
+  return { px, py, pw: px2 - px, ph: py2 - py, offX: sx - px, offY: sy - py, selW, selH };
+}
+async function captureBasePng(): Promise<string> {
+  const r = selPixelRect(0);
+  return await invoke<string>("crop_frozen", { x: r.px, y: r.py, width: r.pw, height: r.ph });
+}
+async function captureOcrPng() {
+  const r = selPixelRect(6);
+  const dataUrl = await invoke<string>("crop_frozen", { x: r.px, y: r.py, width: r.pw, height: r.ph });
+  return { dataUrl, ...r };
+}
+// 外扩图上的块坐标换回原选区坐标：先按后端返回尺寸缩放，再减外扩偏移并钳到选区内
+function clampOcrBlocks(blocks: TextBlock[] | undefined, expW: number, expH: number,
+  respW: number, respH: number, offX: number, offY: number, selW: number, selH: number): TextBlock[] {
+  const kx = expW > 0 && respW > 0 ? expW / respW : 1;
+  const ky = expH > 0 && respH > 0 ? expH / respH : 1;
+  return (blocks || [])
+    .filter((b) => (b.text || "").trim() && b.w > 0 && b.h > 0)
+    .map((b) => {
+      const x = Math.max(0, Math.min(selW, b.x * kx - offX));
+      const y = Math.max(0, Math.min(selH, b.y * ky - offY));
+      const x2 = Math.max(x, Math.min(selW, (b.x + b.w) * kx - offX));
+      const y2 = Math.max(y, Math.min(selH, (b.y + b.h) * ky - offY));
+      return { ...b, x, y, w: x2 - x, h: y2 - y };
+    })
+    .filter((b) => b.w > 0 && b.h > 0);
 }
 
-async function ocrCore(): Promise<boolean> {
+// 小字列放大预处理：补坐标时把选区图放大再识别，本机 OCR 对小英文列更易出块
+async function upscalePng(dataUrl: string, factor: number): Promise<string> {
+  if (factor <= 1) return dataUrl;
+  const img = new Image();
+  await new Promise<void>((res, rej) => { img.onload = () => res(); img.onerror = () => rej(new Error("放大预处理读图失败")); img.src = dataUrl; });
+  const c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(img.naturalWidth * factor));
+  c.height = Math.max(1, Math.round(img.naturalHeight * factor));
+  const ctx = c.getContext("2d");
+  if (!ctx) return dataUrl;
+  ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = "high";
+  ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(img, 0, 0, c.width, c.height);
+  return c.toDataURL("image/png");
+}
+// 实在拿不到文字坐标时的保底贴法：按识别行数把选区纵向均分，
+// 每行一个合成块，译文逐行贴在对应行下方——绝不只进剪贴板
+function synthLineBlocks(lines: string[], w: number, h: number): TextBlock[] {
+  const rows = lines.map((s) => s.trim()).filter(Boolean);
+  if (!rows.length || w <= 0 || h <= 0) return [];
+  const rowH = h / rows.length;
+  const bh = Math.max(9, Math.min(26, rowH * 0.4));
+  return rows.map((text, i) => ({
+    text, x: 4, y: Math.max(0, i * rowH + Math.max(0, (rowH - bh) / 2 - bh * 0.55)),
+    w: Math.max(20, w - 8), h: bh,
+  }));
+}
+async function ocrCore(engine?: string, upscale = 1): Promise<boolean> {
   ocrError.value = ""; ocrEngine.value = "";
   try {
-    const base = await captureBasePng();
-    const r = await invoke<{ fullText: string; blocks: TextBlock[]; width: number; height: number; engine: string }>("ocr_image_base64", { dataUrl: base });
-    const raw = r.blocks && r.blocks.length ? r.blocks.map((b) => b.text) : (r.fullText || "").split(/\r?\n/);
-    const lines = raw.map((s) => (s || "").trim()).filter(Boolean);
+    // 不传 engine 走设置里所选引擎，与主窗/小窗显式传 settings engine 等价
+    const cap = await captureOcrPng();
+    const sendUrl = upscale > 1 ? await upscalePng(cap.dataUrl, upscale) : cap.dataUrl;
+    const r0 = await invoke<{ fullText: string; blocks: TextBlock[]; width: number; height: number; engine: string }>("ocr_image_base64", { dataUrl: sendUrl, engine: engine || null });
+    // 放大送识别时把返回坐标折回原图尺寸，后面钳制换算不变
+    const r = upscale > 1 ? { ...r0, width: (r0.width || 0) / upscale, height: (r0.height || 0) / upscale,
+      blocks: (r0.blocks || []).map((b) => ({ ...b, x: b.x / upscale, y: b.y / upscale, w: b.w / upscale, h: b.h / upscale })) } : r0;
+    const lines = ocrLinesFromResp(r.fullText, r.blocks);
     if (!lines.length) { ocrError.value = "未识别到文字：可调整选区，或确认系统已安装中文识别语言包"; return false; }
     ocrLines.value = lines;
-    // 带坐标的块供图上滑选/原位翻译（通用接口 OCR 无坐标时为空，回退逐行面板）
-    ocrBlocks.value = (r.blocks || []).filter((b) => (b.text || "").trim() && b.w > 0 && b.h > 0);
+    // 带坐标的块供图上滑选/原位翻译（通用接口 OCR 无坐标时为空，回退逐行面板）；
+    // 坐标已减外扩偏移并钳到原选区，滑选位置与选区画面对齐
+    ocrBlocks.value = clampOcrBlocks(r.blocks, cap.pw, cap.ph, r.width || 0, r.height || 0,
+      cap.offX, cap.offY, cap.selW, cap.selH);
     ocrCacheKey = ocrKeyNow();
-    ocrCropSize.value = { w: r.width || 0, h: r.height || 0 };
+    ocrCropSize.value = { w: cap.selW, h: cap.selH };
     ocrSelectedText.value = "";
     ocrEngine.value = r.engine || "windows-ocr";
     return true;
@@ -542,6 +617,24 @@ function copyOcr() {
 }
 
 interface TrBatchItem { text: string; error: string }
+// 译文与原文相同时分清两种情况：原文确实已是目标语言才说「无需翻译」；
+// 英文短词（Cash/Alipay 等）服务没译原样返回时不能误报无需翻译。
+function sameTranslationNote(text: string, to: string): string {
+  const cjk = (text.match(/[\u4e00-\u9fff]/g) || []).length;
+  const latin = (text.match(/[A-Za-z]/g) || []).length;
+  const kana = (text.match(/[\u3040-\u30ff]/g) || []).length;
+  const hangul = (text.match(/[\uac00-\ud7af]/g) || []).length;
+  const already =
+    (to === "zh" && cjk > 0 && latin === 0) ||
+    (to === "en" && latin > 0 && cjk === 0 && kana === 0 && hangul === 0) ||
+    (to === "ja" && kana > 0) ||
+    (to === "ko" && hangul > 0);
+  if (already) {
+    const name = to === "zh" ? "中文" : to === "ja" ? "日语" : to === "ko" ? "韩语" : "英文";
+    return `原文已经是${name}，无需翻译（或换个目标语言）`;
+  }
+  return "这几个词翻译服务没译出来，稍后再试或到设置里换翻译引擎";
+}
 async function translateBlocks(blocks: TextBlock[], to: string) {
   // 去重后分 3 组并行、组内后端顺序翻译：不几十个请求同时打接口触发限流
   const uniq = [...new Set(blocks.map((b) => b.text.trim()).filter(Boolean))];
@@ -581,20 +674,22 @@ async function doTranslateInner(): Promise<string> {
     if (!r.ok) {
       trError.value = r.firstError
         ? "翻译失败：" + r.firstError
-        : "译文与原文相同，无需翻译（或换个目标语言）";
+        : sameTranslationNote(ocrBlocks.value.map((b) => b.text).join(" "), trTo.value);
     } else if (r.failed > 0) {
       trError.value = `有 ${r.failed} 块没译出来（${r.firstError || "接口无返回"}），其余已贴图上`;
     }
     return trResult.value;
   }
-  // 无坐标引擎：整段翻译后复制到剪贴板（没法贴图上，明确说明）
-  const r = await invoke<{ text: string; engine: string; to: string; note?: string }>(
-    "translate_text", { text, to: trTo.value, from: null });
-  trBlocks.value = [];
-  trResult.value = r.text || "";
-  trEngine.value = r.engine || "";
-  trNote.value = r.note || "";
-  return trResult.value;
+  // 无坐标保底：按行合成块逐行翻译贴回选区下方，绝不只进剪贴板
+  const synth = synthLineBlocks(ocrLines.value, ocrCropSize.value.w || box.value.w, ocrCropSize.value.h || box.value.h);
+  if (synth.length) {
+    if (!ocrCropSize.value.w) ocrCropSize.value = { w: box.value.w, h: box.value.h };
+    ocrBlocks.value = synth;
+    void invoke("write_app_log", { level: "信息", module: "翻译贴图", message: `覆盖层无坐标保底按行贴 lines=${synth.length}` }).catch(() => {});
+    return doTranslateInner();
+  }
+  trError.value = "没有可翻译的文字";
+  return "";
 }
 async function doTranslate() {
   if (trBusy.value) return;
@@ -602,6 +697,7 @@ async function doTranslate() {
   try { await doTranslateInner(); } finally { trBusy.value = false; }
 }
 async function openTranslate() {
+  void invoke("write_app_log", { level: "信息", module: "翻译贴图", message: `覆盖层点翻译 hasSel=${hasSel.value} trBusy=${trBusy.value} ocrBusy=${ocrBusy.value} cachedBlocks=${ocrBlocks.value.length}` }).catch(() => {});
   if (!hasSel.value || trBusy.value || ocrBusy.value) return;
   if (textDraft.value) commitText();
   if (trOpen.value) { trOpen.value = false; return; }
@@ -611,6 +707,30 @@ async function openTranslate() {
   trBusy.value = true;
   try {
     const ok = await ensureOcr();
+    let pasteFail = "";
+    let synthPaste = false;
+    if (ok && !ocrBlocks.value.length) {
+      // 通用接口 OCR 不返回文字坐标，译文没法贴图上：翻译时必补带坐标识别，
+      // 先本机 Windows、再腾讯云；只在真拿到坐标块时才采用，失败保留原识别文字
+      // 并把原因说清（此前补识别失败被吞、只剩剪贴板兜底，用户看不出卡在哪）
+      const keepLines = ocrLines.value; const keepEngine = ocrEngine.value;
+      for (const [eng, up] of [["win", 1], ["win", 3], ["cloud", 1]] as [string, number][]) {
+        const got = await ocrCore(eng, up);
+        void invoke("write_app_log", { level: got && ocrBlocks.value.length ? "信息" : "错误", module: "翻译贴图", message: `覆盖层补坐标 eng=${eng} upscale=${up} ok=${got} blocks=${ocrBlocks.value.length} err=${ocrError.value || "-"}` }).catch(() => {});
+        if (got && ocrBlocks.value.length) { pasteFail = ""; break; }
+        pasteFail = ocrError.value || (eng === "win" ? "本机识别没拿到文字位置" : "腾讯云识别没拿到文字位置");
+        ocrLines.value = keepLines; ocrEngine.value = keepEngine; ocrBlocks.value = [];
+      }
+      if (!ocrBlocks.value.length) {
+        // 三路补坐标都没拿到：按行合成块保底贴图，不再只进剪贴板
+        const r = selPixelRect(0);
+        ocrCropSize.value = { w: r.selW, h: r.selH };
+        ocrBlocks.value = synthLineBlocks(keepLines, r.selW, r.selH);
+        synthPaste = ocrBlocks.value.length > 0;
+        void invoke("write_app_log", { level: synthPaste ? "信息" : "错误", module: "翻译贴图", message: `覆盖层补坐标全失败保底按行贴 synth=${ocrBlocks.value.length} pasteFail=${pasteFail}` }).catch(() => {});
+      }
+    }
+    void invoke("write_app_log", { level: "信息", module: "翻译贴图", message: `覆盖层翻译 engine=${ocrEngine.value} blocks=${ocrBlocks.value.length} ok=${ok}` }).catch(() => {});
     if (!ok) { flashMsg(ocrError.value || "未识别到文字，无法翻译"); trOpen.value = false; return; }
     const srcText = ocrLines.value.join("");
     const cjk = (srcText.match(/[\u4e00-\u9fff]/g) || []).length;
@@ -618,11 +738,7 @@ async function openTranslate() {
     await doTranslateInner();
     if (!ocrBlocks.value.length) {
       trOpen.value = false;
-      if (trResult.value.trim()) {
-        void copyOut(trResult.value, "该识别引擎不返回文字位置，译文已复制到剪贴板");
-      } else {
-        flashMsg(trError.value || "没能翻译出文字");
-      }
+      flashMsg(trError.value || "没能翻译出文字");
       return;
     }
     if (!trBlocks.value.some(Boolean)) {
@@ -630,7 +746,9 @@ async function openTranslate() {
       trOpen.value = false;
       return;
     }
-    flashMsg(trError.value || "译文已贴在原文下方对照（翻译需联网）· 右键或 Esc 关闭");
+    flashMsg(trError.value || (synthPaste
+      ? "没拿到文字位置，译文已按行贴在选区下方 · 右键或 Esc 关闭"
+      : "译文已贴在原文下方对照（翻译需联网）· 右键或 Esc 关闭"));
   } catch (e) {
     flashMsg("翻译失败：" + (typeof e === "string" ? e : String(e)));
     trOpen.value = false;
@@ -668,7 +786,7 @@ async function startLongDir(dir: LongScrollDir) {
   if (!p || !hasSel.value || ovBusy.value) return;
   ovBusy.value = true;
   try {
-    await emitTo("main", "overlay-long-region", {
+    await emit("overlay-long-region", {
       x: Math.round(box.value.x),
       y: Math.round(box.value.y),
       width: Math.round(box.value.w),
@@ -693,7 +811,7 @@ async function finishToCanvas() {
     if (!p || !hasSel.value) { flashMsg("请先拖动框选要保存为固定区域的范围"); return; }
     ovBusy.value = true;
     try {
-      await emitTo("main", "overlay-preset-region", {
+      await emit("overlay-preset-region", {
         x: Math.round(box.value.x),
         y: Math.round(box.value.y),
         width: Math.round(box.value.w),
@@ -708,13 +826,13 @@ async function finishToCanvas() {
   }
   if (isLong.value) {
     if (!hasSel.value) { flashMsg("请先框选要长截取的区域"); return; }
-    // 第一步只确认区域；确认后四边出现方向箭头，点哪个方向往哪个方向滚
-    if (!longConfirmed.value) {
-      longConfirmed.value = true;
-      flashMsg("区域已确认：点框边箭头选滚动方向（也可按方向键）");
-      return;
-    }
-    await startLongDir("down"); // 已确认后再按 Enter/点按钮 = 默认向下采集
+    // QQ/微信式：点一下就自动截。默认向下；更多菜单预选了方向才按预选方向。
+    let preset: LongScrollDir = "down";
+    try {
+      const v = localStorage.getItem("annot.longPresetDir");
+      if (v === "up" || v === "down" || v === "left" || v === "right") preset = v;
+    } catch { /* ignore */ }
+    await startLongDir(preset);
     return;
   }
   // 取字模式：只裁出选区并回传主窗做 OCR，不烘焙标注
@@ -723,13 +841,17 @@ async function finishToCanvas() {
     if (!p || !hasSel.value) { flashMsg("请先框选要识别的文字区域"); return; }
     ovBusy.value = true;
     try {
-      const rx = p.width / window.innerWidth, ry = p.height / window.innerHeight;
-      const px = Math.max(0, Math.round(box.value.x * rx));
-      const py = Math.max(0, Math.round(box.value.y * ry));
-      const pw = Math.max(1, Math.min(p.width - px, Math.round(box.value.w * rx)));
-      const ph = Math.max(1, Math.min(p.height - py, Math.round(box.value.h * ry)));
-      const dataUrl = await invoke<string>("crop_frozen", { x: px, y: py, width: pw, height: ph });
-      await emitTo("main", "overlay-ocr-crop", { dataUrl, width: pw, height: ph }).catch(() => { /* ignore */ });
+      // 原选区图给主窗画布显示；另附四边外扩 6px 的图专供 OCR（贴边不切字），
+      // 接收方用 ocrOffX/ocrOffY 把块坐标换回原选区
+      const exact = selPixelRect(0);
+      const dataUrl = await invoke<string>("crop_frozen",
+        { x: exact.px, y: exact.py, width: exact.pw, height: exact.ph });
+      const cap = await captureOcrPng();
+      await emit("overlay-ocr-crop", {
+        dataUrl, width: exact.selW, height: exact.selH,
+        ocrDataUrl: cap.dataUrl, ocrWidth: cap.pw, ocrHeight: cap.ph,
+        ocrOffX: cap.offX, ocrOffY: cap.offY,
+      }).catch(() => { /* ignore */ });
       await closeOverlayClean();
     } catch (e) {
       flashMsg("取字失败：" + (typeof e === "string" ? e : String(e)));
@@ -740,7 +862,7 @@ async function finishToCanvas() {
   if (!out) return;
   ovBusy.value = true;
   try {
-    await emitTo("main", "overlay-cropped", { dataUrl: out.dataUrl, width: out.width, height: out.height, quick: true, annotated: objects.value.length > 0 }).catch(() => { /* ignore */ });
+    await emit("overlay-cropped", { dataUrl: out.dataUrl, width: out.width, height: out.height, quick: true, annotated: objects.value.length > 0 }).catch(() => { /* ignore */ });
     await closeOverlayClean();
   } finally { ovBusy.value = false; }
 }
@@ -757,7 +879,7 @@ async function saveClose() {
     await invoke("save_asset", { path, thumb: path, width: out.width, height: out.height, source: "overlay", meta: JSON.stringify({ original }) });
     await invoke("add_batch_item", { path, width: out.width, height: out.height, kind: "image", original }).catch(() => { /* ignore */ });
     await invoke("show_tray", { expand: false }).catch(() => { /* 截屏后只静默更新右侧悬浮标徽标 */ });
-    await emitTo("main", "overlay-saved", { path, width: out.width, height: out.height }).catch(() => { /* ignore */ });
+    await emit("overlay-saved", { path, width: out.width, height: out.height }).catch(() => { /* ignore */ });
     await closeOverlayClean();
   } catch (e) {
     flashMsg("保存失败：" + (typeof e === "string" ? e : String(e)));
@@ -768,7 +890,7 @@ async function actionToMain(action: "long" | "history") {
   if (ovBusy.value) return;
   ovBusy.value = true;
   try {
-    await emitTo("main", "overlay-action", { action }).catch(() => { /* ignore */ });
+    await emit("overlay-action", { action }).catch(() => { /* ignore */ });
     await closeOverlayClean();
   } finally { ovBusy.value = false; }
 }
@@ -797,7 +919,7 @@ async function failPrepare() {
   loadSeq++;
   await closeOverlayClean();
   await invoke("show_main_window").catch(() => { /* ignore */ });
-  await emitTo("main", "tray-toast", "截屏准备失败，已取消").catch(() => { /* ignore */ });
+  await emit("tray-toast", "截屏准备失败，已取消").catch(() => { /* ignore */ });
 }
 
 function clearFrozen() {
@@ -1128,7 +1250,7 @@ async function cancel() {
   stopOvWatchdog();
   // 固定区域鼠标画取消：通知主窗回设置页（不改原坐标）
   if (ovMode.value === "preset") {
-    await emitTo("main", "overlay-preset-cancelled", {}).catch(() => { /* ignore */ });
+    await emit("overlay-preset-cancelled", {}).catch(() => { /* ignore */ });
   } else {
     // 框选取消不弹主窗：回到小窗（截后不打断当前工作的同一口径）
     await invoke("show_tray", { expand: true }).catch(() => { /* ignore */ });
@@ -1158,7 +1280,8 @@ function onKeydown(e: KeyboardEvent) {
     if (kk === "a") {
       e.preventDefault();
       if (ocrLayerRef.value) ocrLayerRef.value.selectAll();
-      else ocrSelectedText.value = ocrBlocks.value.map((b) => b.text.trim()).filter(Boolean).join("\n");
+      else ocrSelectedText.value = ocrLines.value.join("\n")
+        || ocrBlocks.value.map((b) => b.text.trim()).filter(Boolean).join("\n");
       flashMsg("已全选 " + ocrBlocks.value.length + " 块文字，Ctrl+C 复制");
       return;
     }
@@ -1177,7 +1300,7 @@ function onKeydown(e: KeyboardEvent) {
     void cancel();
     return;
   }
-  if (isLong.value && longConfirmed.value && e.key.startsWith("Arrow")) {
+  if (isLong.value && hasSel.value && e.key.startsWith("Arrow")) { // 手动方向备用：框选后按方向键按该方向截（明面不摆箭头）
     e.preventDefault();
     const dir: LongScrollDir = e.key === "ArrowUp" ? "up" : e.key === "ArrowLeft" ? "left" : e.key === "ArrowRight" ? "right" : "down";
     void startLongDir(dir);
@@ -1219,7 +1342,7 @@ async function pullPayload() {
 }
 
 onMounted(async () => {
-  if (isRecordBar || isLongBar || isPin || isPinLock || isRegionPreview) return; // 悬浮条/贴图/区域预览组件自己监听/轮询状态
+  if (isRecordBar || isLongBar || isPin || isPinLock || isRegionPreview || isRegionFrame) return; // 悬浮条/贴图/区域预览/区域录屏框组件自己监听/轮询状态
   if (isCountdown) {
     try {
       unlistenCountdownStart = await listen<number>("countdown-start", (ev) => {
@@ -1277,7 +1400,7 @@ onUnmounted(() => {
 
 <template>
   <!-- 主窗口：完整工作台 -->
-  <Workbench v-if="!isOverlay && !isTray && !isCountdown && !isFlash && !isEditor && !isRecordBar && !isLongBar && !isPin && !isPinLock && !isRegionPreview" />
+  <Workbench v-if="!isOverlay && !isTray && !isCountdown && !isFlash && !isEditor && !isRecordBar && !isLongBar && !isPin && !isPinLock && !isRegionPreview && !isRegionFrame" />
 
   <!-- 浮动批次托盘 -->
   <TrayPanel v-else-if="isTray" />
@@ -1294,6 +1417,9 @@ onUnmounted(() => {
   <!-- 贴图置顶小窗 -->
   <PinWindow v-else-if="isPin" />
     <RegionPreview v-else-if="isRegionPreview" />
+
+  <!-- 区域录屏边框框（纯穿透，只画框） -->
+  <RegionFrame v-else-if="isRegionFrame" />
 
   <!-- 延时截图倒计时浮窗 -->
   <div v-else-if="isCountdown" class="cd-win" role="timer" :aria-label="'延时截图倒计时 ' + countdownLeft + ' 秒'">
@@ -1338,8 +1464,8 @@ onUnmounted(() => {
         <span v-for="hd in ['nw','n','ne','e','se','s','sw','w']" :key="hd" class="ov-adjust-handle"
           :style="{ left: (hd.includes('w') ? box.x : hd.includes('e') ? box.x + box.w : box.x + box.w / 2) + 'px', top: (hd.includes('n') ? box.y : hd.includes('s') ? box.y + box.h : box.y + box.h / 2) + 'px', cursor: hd === 'n' || hd === 's' ? 'ns-resize' : hd === 'e' || hd === 'w' ? 'ew-resize' : hd === 'nw' || hd === 'se' ? 'nwse-resize' : 'nesw-resize' }"></span>
       </template>
-      <!-- 长截图确认区域后：四边中点方向钮，点哪个往哪个方向滚动采集 -->
-      <template v-if="isLong && longConfirmed">
+      <!-- 长截图四边方向钮已撤下明面（QQ 式点一下自动截）；手动方向走方向键/更多菜单备用 -->
+      <template v-if="false">
         <button class="ov-edge-dir" title="向上滚动采集" aria-label="向上滚动采集"
           :style="{ left: box.x + box.w / 2 + 'px', top: box.y + 'px' }"
           @mousedown.stop @mouseup.stop @click="startLongDir('up')">↑</button>
@@ -1407,8 +1533,7 @@ onUnmounted(() => {
           ? (hasSel ? '拖四边/四角微调 · 拖框内移动 · Enter/双击保存 · Esc 取消' : '拖动框选固定区域 · Esc 取消')
           : ovMode === 'long'
           ? (!hasSel ? '拖动框选长截图区域 · Esc 取消'
-            : longConfirmed ? '点框边箭头选滚动方向 · Esc 取消'
-            : '点「确认区域」后选滚动方向 · Esc 取消')
+            : '点「开始长截图」自动向下滚截，滚不动自动停 · Esc 取消')
             : (hasSel ? '可直接标注 · Enter 完成 · Esc 取消' : '拖动框选截取区域 · Esc 取消') }}
     </div>
 
@@ -1516,9 +1641,9 @@ onUnmounted(() => {
       <button class="ov-tool ov-close" title="关闭（Esc）" aria-label="关闭" @click="cancel">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
       </button>
-      <button class="ov-done" :disabled="ovBusy" :title="ovMode === 'ocr' ? '识别框选区域文字（Enter）' : ovMode === 'preset' ? '确定区域，回填到固定区域预设（Enter）' : ovMode === 'crop' ? '完成，进入主画布继续编辑（Enter）' : longConfirmed ? '默认向下滚动采集；或点框边箭头选方向' : '确认区域，然后在框边选滚动方向（Enter）'" @click="finishToCanvas">
+      <button class="ov-done" :disabled="ovBusy" :title="ovMode === 'ocr' ? '识别框选区域文字（Enter）' : ovMode === 'preset' ? '确定区域，回填到固定区域预设（Enter）' : ovMode === 'crop' ? '完成，进入主画布继续编辑（Enter）' : '开始自动向下滚动长截图，滚不动自动停拼接（Enter）'" @click="finishToCanvas">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
-        {{ ovMode === 'ocr' ? '识别文字' : ovMode === 'preset' ? '确定区域' : ovMode === 'crop' ? '完成' : longConfirmed ? '向下采集 ↓' : '确认区域' }}
+        {{ ovMode === 'ocr' ? '识别文字' : ovMode === 'preset' ? '确定区域' : ovMode === 'crop' ? '完成' : '开始长截图' }}
       </button>
     </div>
 
@@ -1604,7 +1729,7 @@ onUnmounted(() => {
   display: grid; place-items: center; padding: 0;
   background: #2e7cf6; color: #fff; border: 2px solid #fff;
   font-size: 19px; font-weight: 700; line-height: 1; cursor: pointer; font-family: inherit;
-  box-shadow: 0 8px 20px -6px rgba(20, 70, 160, .65), 0 0 0 4px rgba(46, 124, 246, .22);
+  box-shadow: 0 4px 12px rgba(20, 70, 160, .35);
   transition: transform .12s ease, background .12s ease;
 }
 .ov-edge-dir:hover { background: #1f6ae0; transform: translate(-50%, -50%) scale(1.14); }
@@ -1618,15 +1743,15 @@ onUnmounted(() => {
 .ov-ink { position: fixed; inset: 0; width: 100vw; height: 100vh; pointer-events: none; }
 .ov-hint {
   position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
-  background: rgba(18, 30, 48, .82); color: #e8eef8; padding: 8px 16px;
-  -webkit-backdrop-filter: blur(16px) saturate(140%); backdrop-filter: blur(16px) saturate(140%);
+  background: #16263c; color: #e8eef8; padding: 8px 16px;
+  
   border-radius: 12px; font-size: 12px; pointer-events: none; white-space: nowrap;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .12), 0 0 0 1px rgba(255, 255, 255, .08), 0 14px 30px -18px rgba(0, 0, 0, .6);
+  border: 1px solid #2c425f; box-shadow: 0 6px 18px rgba(0, 0, 0, .35);
 }
 .ov-loupe {
   position: fixed; width: 128px; height: 128px; border-radius: 12px; z-index: 25;
   border: 1px solid rgba(255, 255, 255, .55); pointer-events: none;
-  box-shadow: 0 8px 24px rgba(4, 12, 26, .5), 0 0 0 4px rgba(46, 124, 246, .16); background: #111;
+  box-shadow: 0 6px 18px rgba(4, 12, 26, .4); background: #111;
   image-rendering: pixelated;
 }
 /* ===== 选区下方快捷工具条 ===== */
@@ -1634,9 +1759,9 @@ onUnmounted(() => {
   position: fixed; z-index: 30;
   display: flex; align-items: center; gap: 2px;
   padding: 6px 8px; border-radius: 14px;
-  background: rgba(255, 255, 255, .94);
-  -webkit-backdrop-filter: blur(18px) saturate(150%); backdrop-filter: blur(18px) saturate(150%);
-  box-shadow: 0 0 0 1px rgba(28, 52, 86, .08), 0 14px 34px -16px rgba(10, 26, 52, .45), inset 0 1px 0 rgba(255, 255, 255, .8);
+  background: #ffffff;
+  
+  border: 1px solid #d4dbe4; box-shadow: 0 8px 24px rgba(10, 26, 52, .18);
   color: #2a3b50; cursor: default; white-space: nowrap;
 }
 .ov-tool {
@@ -1661,7 +1786,7 @@ onUnmounted(() => {
 .ov-color-btn:hover { background: rgba(46, 124, 246, .10); }
 .ov-color-dot { width: 16px; height: 16px; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(28,52,86,.18), 0 0 0 2px #fff; }
 .ov-color-caret { font-size: 10px; color: #7f8da0; }
-.ov-color-pop { position: absolute; left: 0; transform: none; max-width: calc(100vw - 16px); box-sizing: border-box; top: calc(100% + 10px); z-index: 40; display: block; width: 196px; padding: 12px; border-radius: 14px; background: rgba(255,255,255,.97); box-shadow: 0 18px 44px -16px rgba(10,26,52,.45), 0 0 0 1px rgba(28,52,86,.10); white-space: normal; }
+.ov-color-pop { position: absolute; left: 0; transform: none; max-width: calc(100vw - 16px); box-sizing: border-box; top: calc(100% + 10px); z-index: 40; display: block; width: 196px; padding: 12px; border-radius: 14px; background: #ffffff; border: 1px solid #d4dbe4; box-shadow: 0 8px 24px rgba(10,26,52,.18); white-space: normal; }
 .ov-color-pop.up { top: auto; bottom: calc(100% + 10px); }
 .ov-color-title { display: block; font-size: 12px; font-weight: 600; color: #33475e; margin-bottom: 9px; }
 .ov-color-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 9px; }
@@ -1674,8 +1799,7 @@ onUnmounted(() => {
   display: inline-flex; align-items: center; gap: 4px; height: 32px; padding: 0 12px 0 9px;
   margin-left: 4px; border-radius: 10px; color: #fff; border: 0; cursor: pointer;
   font-family: inherit; font-size: 13px; font-weight: 600;
-  background: linear-gradient(180deg, #34b98a 0%, #1f9f72 100%);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .35), 0 8px 16px -10px rgba(31, 159, 114, .8);
+  background: #1f9f72;
 }
 .ov-done svg { width: 15px; height: 15px; }
 .ov-done:hover { filter: brightness(1.04); }
@@ -1684,18 +1808,18 @@ onUnmounted(() => {
 .ov-text-input {
   position: fixed; z-index: 35; min-width: 160px; max-width: 46vw;
   padding: 2px 6px; border-radius: 6px;
-  border: 1.5px solid #2e7cf6; background: rgba(255, 255, 255, .96); color: #18273a;
+  border: 1.5px solid #2e7cf6; background: #ffffff; color: #18273a;
   font-family: inherit; font-size: 20px; font-weight: 700; line-height: 1.3;
-  box-shadow: 0 8px 20px -10px rgba(10, 26, 52, .5);
+  box-shadow: 0 4px 12px rgba(10, 26, 52, .22);
   user-select: text;
 }
 /* ===== 面板（OCR / 翻译） ===== */
 .ov-panel {
   position: fixed; z-index: 36; width: min(390px, calc(100vw - 16px));
   max-height: min(320px, calc(100vh - 16px)); display: flex; flex-direction: column;
-  padding: 12px; border-radius: 16px; background: rgba(255, 255, 255, .96);
-  -webkit-backdrop-filter: blur(18px) saturate(150%); backdrop-filter: blur(18px) saturate(150%);
-  box-shadow: 0 0 0 1px rgba(28, 52, 86, .08), 0 18px 44px -18px rgba(10, 26, 52, .5), inset 0 1px 0 rgba(255, 255, 255, .8);
+  padding: 12px; border-radius: 16px; background: #ffffff;
+  
+  border: 1px solid #d4dbe4; box-shadow: 0 8px 24px rgba(10, 26, 52, .18);
   color: #2a3b50; font-size: 13px; cursor: default;
 }
 .ov-panel-head { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
@@ -1738,14 +1862,14 @@ onUnmounted(() => {
   background: #fff; color: #33475e; font-family: inherit; font-size: 12px; cursor: pointer;
 }
 .ov-mini:hover { background: #f2f6fb; }
-.ov-mini.p { background: linear-gradient(180deg, #4a93ff 0%, #2e7cf6 100%); color: #fff; border-color: transparent; font-weight: 600; }
+.ov-mini.p { background: #2563eb; color: #fff; border-color: transparent; font-weight: 600; }
 .ov-mini.p:hover { filter: brightness(1.04); }
 .ov-mini:disabled { opacity: .45; cursor: not-allowed; }
 .ov-text-layer { position: fixed; z-index: 30; }
 .ov-text-busy {
   position: absolute; left: 50%; top: 10px; transform: translateX(-50%);
   padding: 5px 14px; border-radius: 999px; white-space: nowrap;
-  background: rgba(13, 21, 34, .85); color: #e8eef8; font-size: 12px;
+  background: #0d1522; color: #e8eef8; font-size: 12px;
   pointer-events: none; z-index: 6;
 }
 .ov-barcode-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; }

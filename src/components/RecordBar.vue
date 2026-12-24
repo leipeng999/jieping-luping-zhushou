@@ -276,7 +276,7 @@ onUnmounted(() => {
   justify-content: center;
   box-sizing: border-box;
   border-radius: 999px;
-  background: linear-gradient(180deg, #232f47, #141c2c);
+  background: #182338;
   border: 1px solid rgba(255, 255, 255, 0.18);
   /* 实色胶囊不用毛玻璃：透明加毛玻璃加内容保护抓屏变黑框 */
   color: #eef3fb;
@@ -333,11 +333,11 @@ onUnmounted(() => {
 .rb-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.20); }
 .rb-btn:disabled { opacity: 0.55; cursor: default; }
 .rb-stop {
-  background: rgba(255, 77, 79, 0.82);
+  background: #e5484d;
   border-color: rgba(255, 255, 255, 0.22);
   font-weight: 600;
 }
-.rb-stop:hover:not(:disabled) { background: rgba(255, 77, 79, 0.95); }
+.rb-stop:hover:not(:disabled) { background: #d13438; }
 .rb-icon { padding: 0 9px; }
 .rb-icon.off { opacity: 0.55; color: #ffb3b5; }
 .rb-err {

@@ -17,7 +17,9 @@ static CANCEL: AtomicBool = AtomicBool::new(false);
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const PART_SIZE: u64 = 8 * 1024 * 1024; // 分片 8MiB（S3 最小分片 5MiB）
-const MULTIPART_THRESHOLD: u64 = 16 * 1024 * 1024; // 超过 16MiB 走分片上传
+const MULTIPART_THRESHOLD: u64 = 32 * 1024 * 1024; // 32MiB 以下单次直传，免分片往返；超过才分片
+const PARALLEL_FILES: usize = 4; // 包内文件并行路数（说明/拼图/原文件同时传）
+const PARALLEL_PARTS: u64 = 4; // 大文件分片并行路数
 
 // ===== 配置 =====
 
@@ -517,7 +519,7 @@ fn upload_file(
     local: &Path,
     key: &str,
     display_name: &str,
-    uploaded: &mut u64,
+    uploaded: &AtomicU64,
     total: u64,
 ) -> Result<(), String> {
     let size = fs::metadata(local).map(|m| m.len()).unwrap_or(0);
@@ -533,8 +535,8 @@ fn upload_file(
         if !(200..300).contains(&r.status) {
             return Err(friendly_http_error(&format!("上传 {}", display_name), r.status, &r.body));
         }
-        *uploaded += size;
-        emit_progress(app, "upload", display_name, *uploaded, total);
+        let done = uploaded.fetch_add(size, Ordering::SeqCst) + size;
+        emit_progress(app, "upload", display_name, done, total);
         return Ok(());
     }
 
@@ -566,55 +568,79 @@ fn upload_file(
         );
     };
 
-    let mut file = fs::File::open(local).map_err(|e| format!("打开 {} 失败: {}", display_name, e))?;
     let parts = (size + PART_SIZE - 1) / PART_SIZE;
     let mut etags: Vec<(u64, String)> = Vec::new();
-    for i in 0..parts {
+    // 分片 4 路并行：一批一批发，任一片失败整包报错并 abort
+    let mut start_part = 0u64;
+    while start_part < parts {
         if CANCEL.load(Ordering::SeqCst) {
             abort(cfg, agent);
             return Err("已取消上传".into());
         }
-        let offset = i * PART_SIZE;
-        let len = PART_SIZE.min(size - offset) as usize;
-        let mut buf = vec![0u8; len];
-        file.seek(SeekFrom::Start(offset))
-            .and_then(|_| file.read_exact(&mut buf))
-            .map_err(|e| format!("读取 {} 分片失败: {}", display_name, e))?;
-        let r = match request_retry(
-            cfg,
-            agent,
-            "PUT",
-            &url,
-            &[
-                ("partNumber".into(), (i + 1).to_string()),
-                ("uploadId".into(), upload_id.clone()),
-            ],
-            &buf,
-            Some("application/octet-stream"),
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                abort(cfg, agent);
-                return Err(format!("上传 {} 第 {} 片失败: {}", display_name, i + 1, e));
+        let end_part = (start_part + PARALLEL_PARTS).min(parts);
+        let results: Vec<Result<(u64, String), String>> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for i in start_part..end_part {
+                let upload_id = &upload_id;
+                let url = &url;
+                handles.push(scope.spawn(move || -> Result<(u64, String), String> {
+                    if CANCEL.load(Ordering::SeqCst) {
+                        return Err("已取消上传".into());
+                    }
+                    let offset = i * PART_SIZE;
+                    let len = PART_SIZE.min(size - offset) as usize;
+                    let mut buf = vec![0u8; len];
+                    let mut file = fs::File::open(local)
+                        .map_err(|e| format!("打开 {} 失败: {}", display_name, e))?;
+                    file.seek(SeekFrom::Start(offset))
+                        .and_then(|_| file.read_exact(&mut buf))
+                        .map_err(|e| format!("读取 {} 分片失败: {}", display_name, e))?;
+                    let r = request_retry(
+                        cfg,
+                        agent,
+                        "PUT",
+                        url,
+                        &[
+                            ("partNumber".into(), (i + 1).to_string()),
+                            ("uploadId".into(), upload_id.clone()),
+                        ],
+                        &buf,
+                        Some("application/octet-stream"),
+                    )
+                    .map_err(|e| format!("上传 {} 第 {} 片失败: {}", display_name, i + 1, e))?;
+                    if !(200..300).contains(&r.status) {
+                        return Err(friendly_http_error(
+                            &format!("上传 {} 第 {} 片", display_name, i + 1),
+                            r.status,
+                            &r.body,
+                        ));
+                    }
+                    let etag = r.etag.unwrap_or_default();
+                    if etag.is_empty() {
+                        return Err(format!("上传 {} 第 {} 片未返回 ETag", display_name, i + 1));
+                    }
+                    let done = uploaded.fetch_add(len as u64, Ordering::SeqCst) + len as u64;
+                    emit_progress(app, "upload", display_name, done, total);
+                    Ok((i + 1, etag))
+                }));
             }
-        };
-        if !(200..300).contains(&r.status) {
-            abort(cfg, agent);
-            return Err(friendly_http_error(
-                &format!("上传 {} 第 {} 片", display_name, i + 1),
-                r.status,
-                &r.body,
-            ));
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err("分片上传线程异常".into())))
+                .collect()
+        });
+        for r in results {
+            match r {
+                Ok(pair) => etags.push(pair),
+                Err(e) => {
+                    abort(cfg, agent);
+                    return Err(e);
+                }
+            }
         }
-        let etag = r.etag.unwrap_or_default();
-        if etag.is_empty() {
-            abort(cfg, agent);
-            return Err(format!("上传 {} 第 {} 片未返回 ETag", display_name, i + 1));
-        }
-        etags.push((i + 1, etag));
-        *uploaded += len as u64;
-        emit_progress(app, "upload", display_name, *uploaded, total);
+        start_part = end_part;
     }
+    etags.sort_by_key(|(num, _)| *num);
 
     let mut xml = String::from("<CompleteMultipartUpload>");
     for (num, etag) in &etags {
@@ -649,20 +675,31 @@ fn is_video(name: &str) -> bool {
     [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"].iter().any(|e| l.ends_with(e))
 }
 
-/// 视频抽关键帧拼成一张 4×3 拼图；失败返回 None（不阻断打包）
+/// 视频抽关键帧拼图；帧数按时长自适应（短视频不留黑格），单格宽 360 封顶拼图长边。
+/// 失败返回 None（不阻断打包）
 fn make_keyframes(video: &Path, out: &Path) -> Option<()> {
     let ff = crate::voice::media::ffmpeg_exe().ok()?;
-    let duration = crate::voice::media::probe_duration(&ff, video).unwrap_or(60.0);
-    let interval = (duration / 12.0).max(0.5);
+    let duration = crate::voice::media::probe_duration(&ff, video).unwrap_or(60.0).max(1.0);
+    let (cols, rows) = if duration <= 15.0 {
+        (3, 2) // ≤15 秒 6 帧
+    } else if duration <= 30.0 {
+        (4, 2) // ≤30 秒 8 帧
+    } else if duration <= 180.0 {
+        (4, 3) // ≤3 分钟 12 帧
+    } else {
+        (4, 4) // 长视频 16 帧
+    };
+    let frames = (cols * rows) as f64;
+    let interval = (duration / frames).max(0.2);
     let vf = format!(
-        "fps=1/{:.3},scale=480:-2,tile=4x3:margin=4:padding=4",
-        interval
+        "fps=1/{:.3},scale=360:-2,tile={}x{}:margin=4:padding=4",
+        interval, cols, rows
     );
     let mut cmd = std::process::Command::new(&ff);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error"])
         .arg("-i")
         .arg(video)
-        .args(["-vf", &vf, "-frames:v", "1", "-q:v", "4"])
+        .args(["-vf", &vf, "-frames:v", "1", "-q:v", "6"])
         .arg(out);
     #[cfg(windows)]
     {
@@ -706,6 +743,9 @@ pub struct AiLinkParams {
     pub ocr_text: String,
     #[serde(default)]
     pub transcript: String,
+    /// 转写范围：none 不带 / marks 只带标记段 / full 带全部；空串按有无转写推断（旧调用兼容）
+    #[serde(default)]
+    pub transcript_scope: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -720,6 +760,80 @@ pub struct AiLinkResult {
     pub uploaded_bytes: u64,
     /// 非致命提醒（如公开访问域名填错已被忽略）；无提醒时为空串
     pub warning: String,
+}
+
+// ===== 打包给 AI 历史：只存本机数据目录 pack-history.json，链接不外发、不进日志 =====
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackHistoryEntry {
+    pub id: String,
+    pub created_at: String,
+    pub title: String,
+    /// 内容构成摘要，如「5 个视频 + 3 张图片」「15 张图片」
+    pub summary: String,
+    pub note_url: String,
+    pub prompt_text: String,
+    pub expire_at: String,
+    pub uploaded_bytes: u64,
+}
+
+fn pack_history_path() -> PathBuf {
+    let root = crate::app_info::root_dir();
+    let _ = fs::create_dir_all(&root);
+    root.join("pack-history.json")
+}
+
+fn load_pack_history() -> Vec<PackHistoryEntry> {
+    fs::read_to_string(pack_history_path())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<PackHistoryEntry>>(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_pack_history(list: &[PackHistoryEntry]) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
+    // 原子写：先写临时文件再改名，防写一半损坏
+    let path = pack_history_path();
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, text).map_err(|e| format!("写打包历史失败: {}", e))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("保存打包历史失败: {}", e))
+}
+
+/// 构成摘要：按原文件扩展名统计图片/视频/录音/其他
+fn pack_summary(items: &[PackItem]) -> String {
+    let (mut img, mut vid, mut aud, mut other) = (0usize, 0usize, 0usize, 0usize);
+    for it in items.iter().filter(|i| i.role == "original") {
+        let n = it.name.to_lowercase();
+        if is_video(&n) { vid += 1; }
+        else if [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].iter().any(|e| n.ends_with(e)) { img += 1; }
+        else if [".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"].iter().any(|e| n.ends_with(e)) { aud += 1; }
+        else { other += 1; }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if vid > 0 { parts.push(format!("{} 个视频", vid)); }
+    if img > 0 { parts.push(format!("{} 张图片", img)); }
+    if aud > 0 { parts.push(format!("{} 条录音", aud)); }
+    if other > 0 { parts.push(format!("{} 个文件", other)); }
+    if parts.is_empty() { "1 个文件".into() } else { parts.join(" + ") }
+}
+
+#[tauri::command]
+pub fn list_pack_history() -> Vec<PackHistoryEntry> {
+    load_pack_history()
+}
+
+#[tauri::command]
+pub fn delete_pack_history(id: String) -> Result<Vec<PackHistoryEntry>, String> {
+    let mut list = load_pack_history();
+    list.retain(|e| e.id != id);
+    save_pack_history(&list)?;
+    Ok(list)
+}
+
+#[tauri::command]
+pub fn clear_pack_history() -> Result<Vec<PackHistoryEntry>, String> {
+    save_pack_history(&[])?;
+    Ok(Vec::new())
 }
 
 fn sanitize_name(name: &str) -> String {
@@ -759,6 +873,116 @@ struct PackItem {
     local: PathBuf,
     name: String, // 包内文件名（对象键尾段）
     role: String, // note | transcript | keyframes | original | manifest
+}
+
+fn transcript_scope_label(scope: &str, has_transcript: bool) -> &'static str {
+    match scope.trim() {
+        "marks" => "只带标记段",
+        "full" => "带全部转写",
+        "none" => "不带转写",
+        _ => if has_transcript { "带全部转写" } else { "不带转写" },
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackTranscriptInfo {
+    pub has_marks: bool,
+    pub mark_count: usize,
+    pub has_transcript: bool,
+    pub marks_text: String,
+    pub full_text: String,
+}
+
+fn fmt_mmss(sec: f64) -> String {
+    let t = sec.max(0.0).round() as u64;
+    format!("{:02}:{:02}", t / 60, t % 60)
+}
+
+fn norm_path(p: &str) -> String {
+    p.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+/// 按文件路径找录屏/录音会话的标记与转写：小窗/批量打包视频时判定默认范围并取文本。
+/// 找不到会话或没转写过时返回空，不报错（前端据此禁用选项并人话提示）。
+#[tauri::command]
+pub fn pack_transcript_info(paths: Vec<String>) -> PackTranscriptInfo {
+    let empty = PackTranscriptInfo { has_marks: false, mark_count: 0, has_transcript: false, marks_text: String::new(), full_text: String::new() };
+    let mut session_dir: Option<PathBuf> = None;
+    for path in &paths {
+        let p = Path::new(path);
+        if let Some(parent) = p.parent() {
+            if parent.join("marks.json").is_file() || parent.join("session.json").is_file() {
+                session_dir = Some(parent.to_path_buf());
+                break;
+            }
+        }
+    }
+    if session_dir.is_none() {
+        // 导出成品名「录屏_<id>.mp4」反解会话目录 recordings/<id>
+        for path in &paths {
+            let name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if let Some(rest) = name.strip_prefix("录屏_") {
+                let id = rest.rsplit_once('.').map(|(a, _)| a).unwrap_or(rest);
+                let dir = crate::app_info::recording_dir().join(id);
+                if dir.join("session.json").is_file() || dir.join("marks.json").is_file() {
+                    session_dir = Some(dir);
+                    break;
+                }
+            }
+        }
+    }
+    if session_dir.is_none() {
+        let wanted: Vec<String> = paths.iter().map(|p| norm_path(p)).collect();
+        if let Ok(rd) = fs::read_dir(crate::app_info::recording_dir()) {
+            for e in rd.flatten() {
+                let dir = e.path();
+                if !dir.is_dir() { continue; }
+                let Ok(text) = fs::read_to_string(dir.join("session.json")) else { continue };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                let hit = ["videoPath", "savedPath"].iter().any(|k| {
+                    v.get(*k).and_then(|x| x.as_str()).map(|x| wanted.contains(&norm_path(x))).unwrap_or(false)
+                });
+                if hit { session_dir = Some(dir); break; }
+            }
+        }
+    }
+    let Some(dir) = session_dir else { return empty };
+    let duration = fs::read_to_string(dir.join("session.json")).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("durationSec").and_then(|x| x.as_f64()))
+        .unwrap_or(0.0);
+    let mut marks: Vec<serde_json::Value> = fs::read_to_string(dir.join("marks.json")).ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    marks.sort_by(|a, b| {
+        let ta = a.get("timeSec").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let tb = b.get("timeSec").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        ta.partial_cmp(&tb).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut parts: Vec<String> = Vec::new();
+    for (i, m) in marks.iter().enumerate() {
+        let text = m.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        if text.is_empty() { continue; }
+        let start = m.get("timeSec").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let segment = m.get("segment").and_then(|x| x.as_bool()).unwrap_or(false);
+        let end = match m.get("endSec").and_then(|x| x.as_f64()) {
+            Some(e) if segment => e,
+            _ if i + 1 < marks.len() => marks[i + 1].get("timeSec").and_then(|x| x.as_f64()).unwrap_or(start),
+            _ => duration.max(start),
+        };
+        parts.push(format!("标记 {}（{} – {}）\n{}", i + 1, fmt_mmss(start), fmt_mmss(end), text));
+    }
+    let intro = fs::read_to_string(dir.join("intro.txt")).unwrap_or_default();
+    let transcript = fs::read_to_string(dir.join("transcript.txt")).unwrap_or_default();
+    let full_text = [intro.trim(), transcript.trim()].iter().filter(|t| !t.is_empty()).cloned().collect::<Vec<_>>().join("\n\n");
+    PackTranscriptInfo {
+        has_marks: !marks.is_empty(),
+        mark_count: marks.len(),
+        has_transcript: !full_text.trim().is_empty() || !parts.is_empty(),
+        marks_text: parts.join("\n\n"),
+        full_text,
+    }
 }
 
 #[tauri::command(async)]
@@ -900,6 +1124,7 @@ pub fn upload_ai_link_pack(app: tauri::AppHandle, params: AiLinkParams) -> Resul
     md.push_str(&format!("# AI 链接包 · {}\n\n", title));
     md.push_str(&format!("- 打包时间：{}\n", now.format("%Y-%m-%d %H:%M:%S")));
     md.push_str(&format!("- 链接过期：{}（{} 天后，过期自动删除）\n", expire_text, cfg.expire_days));
+    md.push_str(&format!("- 转写范围：{}\n", transcript_scope_label(&params.transcript_scope, !params.transcript.trim().is_empty())));
     if params.width > 0 && params.height > 0 {
         md.push_str(&format!("- 图片尺寸：{}×{} px\n", params.width, params.height));
     }
@@ -910,7 +1135,7 @@ pub fn upload_ai_link_pack(app: tauri::AppHandle, params: AiLinkParams) -> Resul
         md.push_str(&format!("- 原文件 {}（{}）：{}\n", it.name, fmt_bytes(size), url_of(&it.name)));
     }
     if !keyframes_name.is_empty() {
-        md.push_str(&format!("- 关键帧拼图（视频抽帧 4×3）：{}\n", url_of(&keyframes_name)));
+        md.push_str(&format!("- 关键帧拼图（视频抽帧）：{}\n", url_of(&keyframes_name)));
     }
     if !transcript_name.is_empty() {
         md.push_str(&format!("- 转写稿：{}\n", url_of(&transcript_name)));
@@ -934,7 +1159,7 @@ pub fn upload_ai_link_pack(app: tauri::AppHandle, params: AiLinkParams) -> Resul
         md.push('\n');
     }
     if !params.transcript.trim().is_empty() {
-        md.push_str("\n## 转写稿（全文另见 transcript.txt）\n\n");
+        md.push_str(&format!("\n## 转写稿（{}，另见 transcript.txt）\n\n", transcript_scope_label(&params.transcript_scope, true)));
         md.push_str(params.transcript.trim());
         md.push('\n');
     }
@@ -950,7 +1175,6 @@ pub fn upload_ai_link_pack(app: tauri::AppHandle, params: AiLinkParams) -> Resul
             "name": it.name,
             "role": it.role,
             "sizeBytes": size,
-            "contentType": content_type_of(&it.name),
             "url": url_of(&it.name),
         }));
     }
@@ -959,28 +1183,49 @@ pub fn upload_ai_link_pack(app: tauri::AppHandle, params: AiLinkParams) -> Resul
         "packId": pack_id,
         "createdAt": now.format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
         "expireAt": expire_at.format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
-        "expireDays": cfg.expire_days,
+        "transcriptScope": if params.transcript_scope.trim().is_empty() { if params.transcript.trim().is_empty() { "none" } else { "full" } } else { params.transcript_scope.trim() },
         "files": manifest_files,
     });
     let manifest_path = dir.join("manifest.json");
     fs::write(
         &manifest_path,
-        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
+        serde_json::to_string(&manifest).map_err(|e| e.to_string())?,
     )
     .map_err(|e| format!("写入 manifest 失败: {}", e))?;
     items.push(PackItem { local: manifest_path, name: "manifest.json".into(), role: "manifest".into() });
 
-    // 上传：小文件先传（说明等），原大文件最后，进度按总字节累计
+    // 上传：包内文件 4 路并行（说明/拼图/转写/原文件同时传），大文件内部分片再并行；
+    // 进度按总字节原子累计。任一文件失败整包报错（已传的留在桶里靠生命周期过期）。
     let total: u64 = items.iter().map(|it| fs::metadata(&it.local).map(|m| m.len()).unwrap_or(0)).sum();
     let agent = agent();
-    let mut uploaded: u64 = 0;
+    let uploaded_counter = AtomicU64::new(0);
     emit_progress(&app, "start", "", 0, total);
-    let mut ordered: Vec<&PackItem> = items.iter().filter(|it| it.role != "original").collect();
-    ordered.extend(items.iter().filter(|it| it.role == "original"));
-    for it in ordered {
-        let key = format!("{}/{}", prefix, it.name);
-        upload_file(&app, &cfg, &agent, &it.local, &key, &it.name, &mut uploaded, total)?;
+    // 原文件排前面先占路，小文件随后补位，避免大文件最后才开传
+    let mut ordered: Vec<&PackItem> = items.iter().filter(|it| it.role == "original").collect();
+    ordered.extend(items.iter().filter(|it| it.role != "original"));
+    for chunk in ordered.chunks(PARALLEL_FILES) {
+        let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for it in chunk {
+                let key = format!("{}/{}", prefix, it.name);
+                let uploaded_ref = &uploaded_counter;
+                let app_ref = &app;
+                let cfg_ref = &cfg;
+                let agent_ref = &agent;
+                handles.push(scope.spawn(move || {
+                    upload_file(app_ref, cfg_ref, agent_ref, &it.local, &key, &it.name, uploaded_ref, total)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err("上传线程异常".into())))
+                .collect()
+        });
+        for r in results {
+            r?;
+        }
     }
+    let uploaded = uploaded_counter.load(Ordering::SeqCst);
     // 生成后匿名验证说明链接：另一个 AI 能读到才算成功，验证不过不返回提示文本（前端不会复制假链接）
     emit_progress(&app, "verify", "说明.md", uploaded, total);
     if let Err(e) = verify_public_url(&note_url, "# AI 链接包") {
@@ -1000,7 +1245,7 @@ pub fn upload_ai_link_pack(app: tauri::AppHandle, params: AiLinkParams) -> Resul
         prompt.push_str(&format!("2. 视频关键帧拼图：{}\n", url_of(&keyframes_name)));
     }
     if !transcript_name.is_empty() {
-        prompt.push_str(&format!("- 语音转写稿：{}\n", url_of(&transcript_name)));
+        prompt.push_str(&format!("- 语音转写稿（{}）：{}\n", transcript_scope_label(&params.transcript_scope, true), url_of(&transcript_name)));
     }
     for it in items.iter().filter(|it| it.role == "original") {
         let size = fs::metadata(&it.local).map(|m| m.len()).unwrap_or(0);
@@ -1014,6 +1259,23 @@ pub fn upload_ai_link_pack(app: tauri::AppHandle, params: AiLinkParams) -> Resul
         }
     }
     prompt.push_str("我的问题是：（在这里写你想问 AI 的问题）\n");
+
+    // 记一条打包历史（本机持久化，失败不影响打包结果）
+    {
+        let mut list = load_pack_history();
+        list.insert(0, PackHistoryEntry {
+            id: pack_id.clone(),
+            created_at: now.format("%Y-%m-%d %H:%M").to_string(),
+            title: title.clone(),
+            summary: pack_summary(&items),
+            note_url: note_url.clone(),
+            prompt_text: prompt.clone(),
+            expire_at: expire_text.clone(),
+            uploaded_bytes: uploaded,
+        });
+        list.truncate(200);
+        let _ = save_pack_history(&list);
+    }
 
     Ok(AiLinkResult {
         prompt_text: prompt,

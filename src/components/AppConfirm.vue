@@ -25,8 +25,8 @@ const emit = defineEmits<{ (e: "confirm"): void; (e: "cancel"): void }>();
 }
 .app-confirm-card {
   width: min(300px, 100%); box-sizing: border-box;
-  background: rgba(255, 255, 255, .98); border-radius: 14px; padding: 14px;
-  box-shadow: 0 16px 40px -14px rgba(18, 44, 84, .5), inset 0 0 0 1px rgba(28, 52, 86, .1);
+  background: #ffffff; border-radius: 14px; padding: 14px;
+  border: 1px solid #d4dbe4; box-shadow: 0 8px 24px rgba(18, 44, 84, .2);
   font-family: var(--font, "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif);
 }
 .app-confirm-msg {

@@ -33,6 +33,7 @@ fn ensure_aux_window(app: &AppHandle, label: &str, title: &str) -> Result<tauri:
         return Ok(w);
     }
     WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
+        .additional_browser_args(crate::platform::WEBVIEW_BROWSER_ARGS)
         .title(title)
         .decorations(false)
         .transparent(true)
@@ -88,12 +89,13 @@ pub async fn open_countdown(app: AppHandle, state: tauri::State<'_, CountdownSta
                 return;
             }
             if let Some(w) = app2.get_webview_window("countdown") {
-                let _ = w.hide();
+                // 内存优化：用完销毁而非隐藏，下次延时截图重建
+                let _ = w.close();
             }
-            // 等窗口真正隐藏再抓屏，避免把倒计时窗截进图
+            // 等窗口真正消失再抓屏，避免把倒计时窗截进图
             std::thread::sleep(Duration::from_millis(160));
             if !cancel.load(Ordering::SeqCst) {
-                let _ = app2.emit_to("main", "countdown-fire", secs);
+                crate::platform::emit_action(&app2, "countdown-fire", secs);
             }
         })
         .ok();
@@ -108,9 +110,9 @@ pub fn cancel_countdown(app: AppHandle, state: tauri::State<'_, CountdownState>)
         }
     }
     if let Some(w) = app.get_webview_window("countdown") {
-        let _ = w.hide();
+        let _ = w.close();
     }
-    let _ = app.emit_to("main", "countdown-cancelled", ());
+    crate::platform::emit_action(&app, "countdown-cancelled", ());
     Ok(())
 }
 
@@ -130,7 +132,8 @@ pub async fn trigger_flash(app: AppHandle) -> Result<(), String> {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(230));
         if let Some(w) = app2.get_webview_window("flash") {
-            let _ = w.hide();
+            // 内存优化：白闪用完销毁，不常驻
+            let _ = w.close();
         }
     });
     Ok(())
@@ -139,7 +142,7 @@ pub async fn trigger_flash(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn close_flash(app: AppHandle) {
     if let Some(w) = app.get_webview_window("flash") {
-        let _ = w.hide();
+        let _ = w.close();
     }
 }
 
@@ -149,11 +152,27 @@ pub fn close_flash(app: AppHandle) {
 // 但远程桌面看不见/黑框；关=远程能看见，录屏会把悬浮条录进去。远程用时关。
 // 位置只在首次显示时放主屏底部居中；之后复用窗口，用户拖到哪就留在哪。
 
+/// 区域录屏的物理矩形（绝对坐标）+ 所在显示器边界，区域框定位与
+/// 悬浮条对齐区域上边共用。坐标口径与 recording::phys_region 一致。
+#[derive(Debug, Clone, Copy)]
+pub struct RegionFrameRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    pub monitor_x: i32,
+    pub monitor_y: i32,
+    pub monitor_width: u32,
+    pub monitor_height: u32,
+}
+
 fn ensure_record_bar_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
     if let Some(w) = app.get_webview_window("recordbar") {
         return Ok(w);
     }
     WebviewWindowBuilder::new(app, "recordbar", WebviewUrl::App("index.html".into()))
+        .additional_browser_args(crate::platform::WEBVIEW_BROWSER_ARGS)
         .title("录屏控制")
         .decorations(false)
         .transparent(true)
@@ -172,22 +191,34 @@ fn ensure_record_bar_window(app: &AppHandle) -> Result<tauri::WebviewWindow, Str
 /// 显示悬浮条（不存在则创建）。只能在非主线程调用（start_recording 是
 /// async command，在线程池执行；同步 command/托盘菜单里 build 会死锁，
 /// 那些路径只用下面的 hide / show_if_recording，不创建窗口）。
-pub fn show_record_bar(app: &AppHandle) -> Result<(), String> {
+pub fn show_record_bar(app: &AppHandle, region: Option<RegionFrameRect>) -> Result<(), String> {
     let existed = app.get_webview_window("recordbar").is_some();
     let win = ensure_record_bar_window(app)?;
     let _ = win.set_size(Size::Logical(LogicalSize::new(124.0, 42.0)));
     let _ = win.set_skip_taskbar(true);
     let _ = win.set_always_on_top(true);
-    if !existed || !win.is_visible().unwrap_or(false) {
-        // 首次/重新显示时若用户没拖过（窗口刚建）才定位；已存在且被藏起
-        // 的窗口保留原位置，所以只在新建时设位置。
-        if !existed {
-            let (mx, my, mw, mh, sf) = primary_monitor_bounds();
-            let w_px = 124.0 * sf;
-            let x = mx + ((mw as f64 - w_px) / 2.0) as i32;
-            let y = my + mh as i32 - (42.0 * sf) as i32 - (76.0 * sf) as i32;
-            let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+    if let Some(r) = region {
+        // 区域录屏：悬浮条（时长/暂停/停止）对齐到区域上边外侧居中，
+        // 与区域框成一套；上边没地方就贴区域内上沿。之后用户可拖走。
+        let sf = if r.scale > 0.0 { r.scale } else { 1.0 };
+        let bar_w = (124.0 * sf).round() as i32;
+        let bar_h = (42.0 * sf).round() as i32;
+        let gap = (10.0 * sf).round() as i32;
+        let mut x = r.x + (r.width as i32 - bar_w) / 2;
+        x = x.clamp(r.monitor_x, (r.monitor_x + r.monitor_width as i32 - bar_w).max(r.monitor_x));
+        let mut y = r.y - bar_h - gap;
+        if y < r.monitor_y {
+            y = r.y + gap;
         }
+        y = y.clamp(r.monitor_y, (r.monitor_y + r.monitor_height as i32 - bar_h).max(r.monitor_y));
+        let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+    } else if !existed {
+        // 全屏录屏：首次显示放主屏底部居中；已存在窗口保留用户拖过的位置
+        let (mx, my, mw, mh, sf) = primary_monitor_bounds();
+        let w_px = 124.0 * sf;
+        let x = mx + ((mw as f64 - w_px) / 2.0) as i32;
+        let y = my + mh as i32 - (42.0 * sf) as i32 - (76.0 * sf) as i32;
+        let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
     }
     // 按开关显式套保护：复用旧窗时也与当前开关一致
     let _ = win.set_content_protected(crate::settings::content_protection_enabled());
@@ -196,11 +227,14 @@ pub fn show_record_bar(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// 隐藏悬浮条（停止/异常收起；窗口不存在时无事发生）
+/// 收起悬浮条（停止/异常时调用）：内存优化改为真销毁，下次录屏重建。
+/// 截屏时临时藏起走 hide_own_windows 的 hide()，不经这里，恢复逻辑不受影响。
 pub fn hide_record_bar(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("recordbar") {
-        let _ = w.hide();
+        let _ = w.close();
     }
+    // 区域框与悬浮条同生共死：所有停止/异常路径都经这里收条，框一并消失
+    hide_region_frame(app);
 }
 
 /// 截屏等流程临时藏起悬浮条后恢复：仅当仍在录屏且窗口已存在时显示，
@@ -215,6 +249,75 @@ pub fn show_record_bar_if_recording(app: &AppHandle) {
         let _ = w.set_content_protected(crate::settings::content_protection_enabled());
         let _ = w.show();
         let _ = app.emit_to("recordbar", "recording-bar-show", ());
+    }
+    // 截屏流程临时藏起的区域框一并恢复（只恢复已存在的窗，不创建）
+    if crate::recording::active_region_frame(app).is_some() {
+        if let Some(w) = app.get_webview_window("regionframe") {
+            let _ = w.set_skip_taskbar(true);
+            let _ = w.set_always_on_top(true);
+            let _ = w.set_content_protected(true);
+            let _ = w.set_ignore_cursor_events(true);
+            let _ = w.show();
+            let _ = app.emit_to("regionframe", "region-frame-show", ());
+        }
+    }
+}
+
+// ===== 区域录屏边框框 =====
+// 独立小窗 label="regionframe"：透明置顶、鼠标穿透、skip_taskbar，只画
+// 红框+四角标+状态小牌（录制中红框、暂停橙黄虚线框，见 RegionFrame.vue）。
+// 内容保护强制开（不跟设置开关）：框绝不能录进视频；代价是远程桌面看不见框。
+// 窗口按录制区域外扩 6 逻辑像素，边框画在区域外沿，不遮挡录制内容边缘。
+// 控制复用录屏悬浮条（对齐区域上边），本窗纯穿透不放按钮。
+
+fn ensure_region_frame_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
+    if let Some(w) = app.get_webview_window("regionframe") {
+        return Ok(w);
+    }
+    WebviewWindowBuilder::new(app, "regionframe", WebviewUrl::App("index.html".into()))
+        .additional_browser_args(crate::platform::WEBVIEW_BROWSER_ARGS)
+        .title("区域录屏范围")
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .focused(false)
+        .visible(false)
+        .content_protected(true)
+        .inner_size(200.0, 120.0)
+        .build()
+        .map_err(|e| format!("创建区域录屏框失败: {e}"))
+}
+
+/// 显示区域框（不存在则创建）。只能在非主线程调用（start_recording 是
+/// async command；同步路径只用 hide / show_record_bar_if_recording 恢复）。
+pub fn show_region_frame(app: &AppHandle, r: RegionFrameRect) -> Result<(), String> {
+    let win = ensure_region_frame_window(app)?;
+    let sf = if r.scale > 0.0 { r.scale } else { 1.0 };
+    // 外扩 6 逻辑像素：前端边框占外侧 3~6px，内沿贴录制区域边缘。
+    // 区域贴显示器边缘时框会伸出屏外被系统裁掉一截，坐标仍严丝合缝，
+    // 不钳制位置（钳了框就对不上实际录制区域）。
+    let pad = (6.0 * sf).round() as i32;
+    let _ = win.set_size(Size::Physical(PhysicalSize::new(
+        r.width + (pad * 2) as u32,
+        r.height + (pad * 2) as u32,
+    )));
+    let _ = win.set_position(Position::Physical(PhysicalPosition::new(r.x - pad, r.y - pad)));
+    let _ = win.set_skip_taskbar(true);
+    let _ = win.set_always_on_top(true);
+    let _ = win.set_content_protected(true);
+    let _ = win.set_ignore_cursor_events(true);
+    win.show().map_err(|e| format!("显示区域录屏框失败: {e}"))?;
+    let _ = app.emit_to("regionframe", "region-frame-show", ());
+    Ok(())
+}
+
+/// 收起区域框（停止/异常/全屏录屏时调用）：真销毁，下次区域录屏重建。
+pub fn hide_region_frame(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("regionframe") {
+        let _ = w.close();
     }
 }
 
@@ -234,11 +337,13 @@ pub struct LongBarStatus {
     /// 当前滚动方向：up / down / left / right
     pub direction: String,
     pub message: String,
+    /// 当前拼好高度 px（前端实测回填，控制条显示）
+    pub height: u32,
 }
 
 impl Default for LongBarStatus {
     fn default() -> Self {
-        Self { count: 0, total: 0, paused: false, direction: "down".into(), message: String::new() }
+        Self { count: 0, total: 0, paused: false, direction: "down".into(), message: String::new(), height: 0 }
     }
 }
 
@@ -249,6 +354,7 @@ fn ensure_long_bar_window(app: &AppHandle) -> Result<tauri::WebviewWindow, Strin
         return Ok(w);
     }
     WebviewWindowBuilder::new(app, "longbar", WebviewUrl::App("index.html".into()))
+        .additional_browser_args(crate::platform::WEBVIEW_BROWSER_ARGS)
         .title("长截图控制")
         .decorations(false)
         .transparent(true)
@@ -259,7 +365,7 @@ fn ensure_long_bar_window(app: &AppHandle) -> Result<tauri::WebviewWindow, Strin
         .focused(false)
         .visible(false)
         .content_protected(crate::settings::content_protection_enabled())
-        .inner_size(560.0, 48.0)
+        .inner_size(780.0, 48.0)
         .build()
         .map_err(|e| format!("创建长截图悬浮条失败: {e}"))
 }
@@ -271,8 +377,9 @@ fn set_long_bar_state(
     paused: bool,
     direction: String,
     message: String,
+    height: Option<u32>,
 ) -> LongBarStatus {
-    let st = LongBarStatus { count, total, paused, direction, message };
+    let st = LongBarStatus { count, total, paused, direction, message, height: height.unwrap_or(0) };
     if let Ok(mut g) = state.0.lock() {
         *g = st.clone();
     }
@@ -289,18 +396,19 @@ pub async fn show_long_bar(
     paused: bool,
     direction: String,
     message: String,
+    height: Option<u32>,
 ) -> Result<(), String> {
-    let st = set_long_bar_state(&state, count, total, paused, direction, message);
+    let st = set_long_bar_state(&state, count, total, paused, direction, message, height);
     let existed = app.get_webview_window("longbar").is_some();
     let win = ensure_long_bar_window(&app)?;
-    let _ = win.set_size(Size::Logical(LogicalSize::new(560.0, 48.0)));
+    let _ = win.set_size(Size::Logical(LogicalSize::new(780.0, 48.0)));
     let _ = win.set_content_protected(crate::settings::content_protection_enabled());
     let _ = win.set_skip_taskbar(true);
     let _ = win.set_always_on_top(true);
     if !existed {
         // 首次显示放主屏底部居中；之后复用窗口，用户拖到哪就留在哪
         let (mx, my, mw, mh, sf) = primary_monitor_bounds();
-        let w_px = 560.0 * sf;
+        let w_px = 780.0 * sf;
         let x = mx + ((mw as f64 - w_px) / 2.0) as i32;
         let y = my + mh as i32 - (42.0 * sf) as i32 - (76.0 * sf) as i32;
         let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
@@ -320,15 +428,17 @@ pub fn update_long_bar(
     paused: bool,
     direction: String,
     message: String,
+    height: Option<u32>,
 ) {
-    let st = set_long_bar_state(&state, count, total, paused, direction, message);
+    let st = set_long_bar_state(&state, count, total, paused, direction, message, height);
     let _ = app.emit_to("longbar", "long-bar-state", st);
 }
 
 #[tauri::command]
 pub fn hide_long_bar(app: AppHandle) {
+    // 内存优化：长截图结束真销毁悬浮条，下次重建（状态在后端 LongBarState）
     if let Some(w) = app.get_webview_window("longbar") {
-        let _ = w.hide();
+        let _ = w.close();
     }
 }
 

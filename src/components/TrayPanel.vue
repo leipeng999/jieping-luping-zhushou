@@ -7,7 +7,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, emitTo, emit } from "@tauri-apps/api/event";
 import AppConfirm from "./AppConfirm.vue";
 import { feedbackKind, feedbackIcon, feedbackDuration, type FeedbackKind } from "../feedback";
-import { getCurrentWindow, LogicalSize, PhysicalPosition, PhysicalSize, currentMonitor, cursorPosition } from "@tauri-apps/api/window";
+import { getCurrentWindow, LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, currentMonitor, cursorPosition } from "@tauri-apps/api/window";
 
 interface BatchItem {
   id: string;
@@ -19,6 +19,7 @@ interface BatchItem {
   height: number;
   durationSec?: number;
   original?: boolean; // 原图：第一次截屏未编辑（旧数据无此字段=false，不乱标）
+  source?: string; // 原文件路径（path 是批次副本，打包找转写/切段靠它对回会话）
 }
 
 const items = ref<BatchItem[]>([]);
@@ -214,6 +215,21 @@ function dismissMsg() {
   msg.value = "";
   if (msgTimer) { clearTimeout(msgTimer); msgTimer = null; }
 }
+// 前端失败落 app.log（含英文原文）：旧版只 console.warn，真机失败
+// 日志里查不到。限频防轮询刷屏；write_app_log 已改 async 命令。
+const logErrAt = new Map<string, number>();
+function logErr(key: string, message: string) {
+  const now = Date.now();
+  if (now - (logErrAt.get(key) || 0) < 60000) return;
+  logErrAt.set(key, now);
+  void invoke("write_app_log", { level: "错误", module: "预览小窗", message }).catch(() => {});
+}
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return Promise.race([
+    p,
+    new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`timeout ${ms}ms`)), ms)),
+  ]);
+}
 
 async function loadThumbs() {
   for (const it of items.value) {
@@ -221,21 +237,89 @@ async function loadThumbs() {
     const src = it.thumb || (isVideo(it) ? "" : it.path);
     if (!src) continue;
     try {
-      thumbs.value[it.id] = await invoke<string>("read_image_base64", { path: src });
+      thumbs.value[it.id] = await invoke<string>("read_thumb_base64", { path: src, maxDim: 480 });
     } catch { /* 忽略 */ }
   }
 }
 
 let knownIds: Set<string> | null = null;
 let batchFingerprint = "";
-async function refresh() {
-  let list: BatchItem[];
-  try {
-    list = await invoke<BatchItem[]>("list_batch");
-  } catch (e) {
-    if (items.value.length) { items.value = []; batchFingerprint = ""; }
-    say("读取批次失败：" + e);
+// 刷新单飞：3 秒轮询+batch-changed/assets-changed 事件+操作后刷新会并发触发，
+// 并发时后返回的旧结果可能覆盖新结果。进行中只排队一次，跑完再补一轮。
+let refreshInFlight = false;
+let refreshQueued = false;
+let refreshQueuedAllowEmpty = false;
+let emptyStreak = 0; // 连续拿到空结果的次数（之前有数据时）
+let emptyRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let lastRefreshErrorAt = 0;
+let refreshFailStreak = 0; // 连续读取失败轮数：持续失败才提示，不每轮弹红条
+let refreshFailSince = 0;
+async function refresh(allowEmpty = false) {
+  if (refreshInFlight) {
+    refreshQueued = true;
+    refreshQueuedAllowEmpty = refreshQueuedAllowEmpty || allowEmpty;
     return;
+  }
+  refreshInFlight = true;
+  try {
+    await refreshOnce(allowEmpty);
+  } finally {
+    refreshInFlight = false;
+    if (refreshQueued) {
+      const a = refreshQueuedAllowEmpty;
+      refreshQueued = false;
+      refreshQueuedAllowEmpty = false;
+      void refresh(a);
+    }
+  }
+}
+async function refreshOnce(allowEmpty: boolean) {
+  let list: BatchItem[] | null = null;
+  let lastErr: unknown = null;
+  // 自动重试：截屏藏窗/小窗重建瞬间 invoke 可能报 webview reference 之类
+  // 瞬时错误，隔 300/700ms 重试两次多半就通，不惊动用户、不清空列表。
+  for (let attempt = 0; attempt < 3 && !list; attempt++) {
+    if (attempt) await new Promise((r) => setTimeout(r, attempt === 1 ? 300 : 700));
+    try {
+      list = await invoke<BatchItem[]>("list_batch");
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  if (!list) {
+    // 读取失败绝不清空现有列表；保留旧图。红条只在持续失败
+    // （连续 4 轮或超过 20 秒）时出现一次，成功自动消失，
+    // 不再每轮重试都弹。真实错误（含英文原文）记 app.log。
+    console.warn("list_batch failed", lastErr);
+    logErr("list_batch", `list_batch 失败: ${String(lastErr)}`);
+    const now = Date.now();
+    if (!refreshFailSince) refreshFailSince = now;
+    refreshFailStreak += 1;
+    const sustained = refreshFailStreak >= 4 || now - refreshFailSince > 20000;
+    if (sustained && now - lastRefreshErrorAt > 60000) {
+      lastRefreshErrorAt = now;
+      say(items.value.length ? "图片列表暂时读不到，已保留现有图片，稍后自动重试" : "图片列表暂时读不到，稍后自动重试");
+    }
+    // 退避重试：3 秒轮询本身会再试，这里 5 秒补一轮，不高频锤后端
+    setTimeout(() => { void refresh(allowEmpty); }, 5000);
+    return;
+  }
+  if (refreshFailStreak) {
+    refreshFailStreak = 0;
+    refreshFailSince = 0;
+    if (msg.value.includes("图片列表暂时读不到")) dismissMsg();
+  }
+  // 之前有图、这次突然空：多半是索引正被写入/瞬时读不到的假空，先保留旧列表
+  // 并短间隔复查；连续 3 次都空才认。用户自己删空/清空走 allowEmpty 立即生效。
+  if (!list.length && items.value.length && !allowEmpty) {
+    emptyStreak += 1;
+    if (emptyStreak < 3) {
+      if (emptyRetryTimer) clearTimeout(emptyRetryTimer);
+      emptyRetryTimer = setTimeout(() => { emptyRetryTimer = null; void refresh(); }, 700);
+      return;
+    }
+  } else {
+    emptyStreak = 0;
   }
   // 防闪：3 秒轮询/事件刷新先比指纹（id+路径+时间），没变化就不换数组、
   // 不重渲染、不重读图，现有缩略图/预览原样保留
@@ -243,6 +327,9 @@ async function refresh() {
   if (fp === batchFingerprint && knownIds) { void loadThumbs(); return; }
   batchFingerprint = fp;
   items.value = list;
+  // 缩略图只留还活着的批次项，删掉的不占内存
+  const aliveIds = new Set(list.map((i) => i.id));
+  for (const id of Object.keys(thumbs.value)) if (!aliveIds.has(id)) delete thumbs.value[id];
   checked.value = checked.value.filter((id) => items.value.some((i) => i.id === id));
   // 实时同步：新截/新录的素材一进批次就切到它预览（连截时最新一张在最前）
   const fresh = knownIds ? sorted.value.filter((i) => !knownIds!.has(i.id)) : [];
@@ -269,6 +356,12 @@ watch(() => preview.value?.id, async (id) => {
   try {
     const url = await invoke<string>("read_image_base64", { path: srcPath });
     previewCache.set(it.id, url);
+    // 预览原图缓存最多 4 张，超出删最旧的（原先无上限，越翻越占）
+    while (previewCache.size > 4) {
+      const first = previewCache.keys().next().value;
+      if (first === undefined || first === it.id) break;
+      previewCache.delete(first);
+    }
     if (preview.value?.id === it.id) previewSrc.value = url;
   } catch {
     // 文件已被移走/删除：后端 list_batch 会自愈（源文件还在就恢复副本、都不在就清理该项），
@@ -321,7 +414,15 @@ async function collapseToDock() {
   // force：点「收起」是明确指令，不等鼠标离开计时；贴边后鼠标若正压在图标上，
   // dockToEdge 内已有 dockSuppressUntilLeave 防立刻悬停展开的循环闪烁
   await dockToEdge(true);
-  if (!dockedEdge.value) say("收起失败，请再点一次收起");
+  if (!dockedEdge.value) {
+    // 自动重试一次（窗口 IPC 瞬时失败很常见），还不行才提示并记日志
+    await new Promise((r) => setTimeout(r, 300));
+    await dockToEdge(true);
+  }
+  if (!dockedEdge.value) {
+    logErr("collapse", `收起失败: ${lastDockFail || "unknown"}`);
+    say("收起失败，请再点一次收起");
+  }
 }
 
 function stepPreview(delta: number) {
@@ -372,7 +473,8 @@ async function openInMain(it: BatchItem | null) {
     return;
   }
   try {
-    await emitTo("main", "tray-open-item", { path: it.path, kind: it.kind });
+    if (!(await mainExists())) await invoke("queue_main_intent", { intent: { type: "tray-open-item", path: it.path, source: it.source || "", kind: it.kind } }).catch(() => {});
+    await emitTo("main", "tray-open-item", { path: it.path, source: it.source || "", kind: it.kind }).catch(() => {});
     await invoke("show_main_window").catch(() => {});
   } catch (e) {
     say("打开失败：" + e);
@@ -387,7 +489,7 @@ async function removeItem(id: string) {
     if (!r.trashId) say(r.message);
     pushUndo(r.trashId, r.count, r.expiresInSec);
     if (previewId.value === id) previewId.value = null;
-    await refresh();
+    await refresh(true); // 自己删的，删空立即生效
     void emit("assets-changed").catch(() => {});
   } catch (e) {
     say("删除失败：" + e);
@@ -403,7 +505,7 @@ async function removeChecked() {
     if (!r.trashId) say(r.message);
     pushUndo(r.trashId, r.count, r.expiresInSec);
     checked.value = [];
-    await refresh();
+    await refresh(true); // 自己删的，删空立即生效
     void emit("assets-changed").catch(() => {});
   } catch (e) {
     say("删除失败：" + e);
@@ -416,7 +518,7 @@ async function clearAll() {
     const r = await invoke<{ ok: boolean; message: string }>("clear_batch");
     say(r.message);
       previewId.value = null;
-    await refresh();
+    await refresh(true); // 自己清空，立即生效
     void emit("assets-changed").catch(() => {});
   } catch (e) {
     say("清空失败：" + e);
@@ -544,6 +646,7 @@ let summonGraceUntil = 0;
 let edgeDropTimer: ReturnType<typeof setTimeout> | null = null;
 let dockSuppressUntilLeave = false; // 贴边完成瞬间鼠标已在图标上时，先离开一次才允许悬停展开，防展开/收起循环
 let dockGen = 0; // 状态机代次号：新过渡作废旧动画，旧动画落点不再改状态
+let lastDockFail = ""; // 最近一次收起/展开失败原因（记日志用，不甩给用户）
 let pendingTrayAction: "expand" | "collapse" | null = null; // 过渡期点击排队，过渡结束执行
 let cachedScale = 1;
 let cachedPos: { x: number; y: number } | null = null;
@@ -590,7 +693,16 @@ async function animateTrayTo(tx: number, ty: number, tw: number, th: number, gen
   try {
     const [p, sz] = await Promise.all([win.outerPosition(), win.outerSize()]);
     from = p; fromSize = sz;
-  } catch { return false; }
+  } catch (e) {
+    // 窗口 IPC 瞬时失败不能让收起直接判死：用缓存位置+前端尺寸兜底
+    lastDockFail = `animate outerPosition/outerSize: ${String(e)}`;
+    const sc = cachedScale || 1;
+    from = cachedPos || { x: tx, y: ty };
+    fromSize = {
+      width: Math.round(window.innerWidth * sc),
+      height: Math.round(window.innerHeight * sc),
+    };
+  }
   if (gen !== dockGen) return false;
   const dur = 190;
   const t0 = performance.now();
@@ -621,10 +733,17 @@ async function animateTrayTo(tx: number, ty: number, tw: number, th: number, gen
     };
     requestAnimationFrame(tick);
   });
-  if (gen !== dockGen) return false;
-  // 落点精确对齐并等它真正生效，再切状态
-  await win.setSize(new PhysicalSize(tw, th)).catch(() => {});
-  await win.setPosition(new PhysicalPosition(tx, ty)).catch(() => {});
+  if (gen !== dockGen) { lastDockFail = "animate gen changed"; return false; }
+  // 落点精确对齐并等它真正生效，再切状态；物理尺寸失败换逻辑尺寸兜底
+  const sc = cachedScale || 1;
+  await win.setSize(new PhysicalSize(tw, th)).catch(async (e) => {
+    lastDockFail = `setSize physical: ${String(e)}`;
+    await win.setSize(new LogicalSize(Math.round(tw / sc), Math.round(th / sc))).catch(() => {});
+  });
+  await win.setPosition(new PhysicalPosition(tx, ty)).catch(async (e) => {
+    lastDockFail = `setPosition physical: ${String(e)}`;
+    await win.setPosition(new LogicalPosition(Math.round(tx / sc), Math.round(ty / sc))).catch(() => {});
+  });
   cachedPos = { x: tx, y: ty };
   return gen === dockGen;
 }
@@ -671,13 +790,36 @@ async function dockToEdge(force = false) {
   dockTransition = true;
   const win = getCurrentWindow();
   try {
-    if (!(await win.isVisible().catch(() => false))) { dockTransition = false; return; }
-    const [pos, size, mon, scale] = await Promise.all([
-      win.outerPosition(), win.outerSize(), currentMonitor(), win.scaleFactor().catch(() => cachedScale),
-    ]);
-    if (gen !== dockGen) return;
-    if (!mon) { dockTransition = false; return; }
-    const wa = mon.workArea; cachedWorkArea = wa;
+    // force 是用户点「收起」：窗口明明在眼前，isVisible IPC 失败/误报
+    // 不能把收起判死（旧版 catch=>false 直接返回，正是收起失败来源）
+    if (!force && !(await win.isVisible().catch(() => true))) { dockTransition = false; return; }
+    const scale = await win.scaleFactor().catch(() => cachedScale);
+    const sc0 = scale || 1;
+    const pos = await win.outerPosition().catch((e) => {
+      lastDockFail = `dock outerPosition: ${String(e)}`;
+      return cachedPos || { x: 0, y: 0 };
+    });
+    const size = await win.outerSize().catch((e) => {
+      lastDockFail = `dock outerSize: ${String(e)}`;
+      return {
+        width: Math.round(window.innerWidth * sc0),
+        height: Math.round(window.innerHeight * sc0),
+      };
+    });
+    const mon = await currentMonitor().catch((e) => {
+      lastDockFail = `dock currentMonitor: ${String(e)}`;
+      return null;
+    });
+    if (gen !== dockGen) { lastDockFail = "dock gen changed"; return; }
+    // 显示器拿不到用缓存工作区，再不行用屏幕可用区估算，不直接放弃
+    const wa = mon?.workArea || cachedWorkArea || {
+      position: { x: 0, y: 0 },
+      size: {
+        width: Math.round((window.screen?.availWidth || 1920) * sc0),
+        height: Math.round((window.screen?.availHeight || 1080) * sc0),
+      },
+    };
+    cachedWorkArea = wa;
     const sc = scale || 1; cachedScale = sc;
     const icon = Math.round(DOCK_ICON_LOGICAL * sc);
     const margin = Math.round(DOCK_ICON_MARGIN * sc);
@@ -691,7 +833,13 @@ async function dockToEdge(force = false) {
     };
     const ip = iconPosFor(edge, wa, icon, margin, pos.x + size.width / 2, pos.y + size.height / 2);
     const ok = await animateTrayTo(ip.x, ip.y, icon, icon, gen);
-    if (!ok || gen !== dockGen) return;
+    if (gen !== dockGen) { lastDockFail = "dock gen changed after animate"; return; }
+    if (!ok) {
+      // 动画失败直达兜底：直接设图标尺寸+右侧位置，不动画也要收起
+      await win.setSize(new PhysicalSize(icon, icon)).catch(() => {});
+      await win.setPosition(new PhysicalPosition(ip.x, ip.y)).catch(() => {});
+      cachedPos = { x: ip.x, y: ip.y };
+    }
     dockedEdge.value = edge;
     await alignTrayShape(true);
     void invoke("save_tray_position").catch(() => {}); // 后端按图标尺寸只存 iconY
@@ -701,7 +849,7 @@ async function dockToEdge(force = false) {
         dockSuppressUntilLeave = true;
       }
     } catch { /* 拿不到光标就靠冷却 */ }
-  } catch { /* 贴边失败保持原样 */ }
+  } catch (e) { lastDockFail = `dockToEdge: ${String(e)}`; }
   if (gen === dockGen) {
     dockTransition = false;
     dockCooldownUntil = Date.now() + DOCK_COOLDOWN_MS;
@@ -759,12 +907,12 @@ async function slideInTray() {
   }
 }
 // 唤起分两种：expand=true 手动打开（左侧按钮/托盘菜单）完整显示；
-// expand=false 截屏后静默唤起：只缩到右侧悬浮标并更新徽标，不弹预览，点击悬浮标才展开
+// expand=false 截屏后静默唤起：只缩到右侧悬浮标，不弹预览，点击悬浮标才展开
 async function onTraySummon(expand = true) {
   void refreshTrayCache();
   if (dockTransition) { pendingTrayAction = expand ? "expand" : "collapse"; return; }
   if (!expand) {
-    await refresh().catch(() => {}); // 更新徽标数量
+    await refresh().catch(() => {}); // 更新批次数据
     if (!dockedEdge.value) {
       // 后端静默唤起时已把隐藏窗口设成右侧图标尺寸：直接认图标态，
       // 不能走 dockToEdge（会把 56px 误记为完整尺寸）
@@ -904,10 +1052,27 @@ function endIconDrag(cancelled: boolean) {
 }
 function onIconPointerUp(e: PointerEvent) { if (!iconDrag || e.pointerId === iconDrag.pointerId) endIconDrag(false); }
 function onIconPointerCancel(e: PointerEvent) { if (!iconDrag || e.pointerId === iconDrag.pointerId) endIconDrag(true); }
+let idleCheckAt = 0;
 async function dockPoll() {
-  // 轮询只在悬浮标态跑（展开态直接停，不跟拖动/操作拉扯）；
-  // 拖动/过渡期自愈停用，防把正在拖的图标拽回去闪烁
-  if (!dockedEdge.value || iconDrag || headDrag) return;
+  // 展开态闲置收悬浮标：鼠标离开小窗满 3 分钟且没在操作，自动缩成右侧悬浮标；
+  // 鼠标在小窗上/有菜单/拖动中不收，新截图静默唤起悬浮标、点悬浮标展开
+  if (!dockedEdge.value) {
+    const now = Date.now();
+    if (now - idleCheckAt < 2000 || dockTransition || headDrag || iconDrag) return;
+    idleCheckAt = now;
+    if (dockBusy() || packMenu.value || confirmMsg.value) { lastInsideAt = now; return; }
+    try {
+      const win = getCurrentWindow();
+      if (!(await win.isVisible().catch(() => false))) return;
+      const [pos, size, cur] = await Promise.all([win.outerPosition(), win.outerSize(), cursorPosition()]);
+      const inside = cur.x >= pos.x && cur.x <= pos.x + size.width && cur.y >= pos.y && cur.y <= pos.y + size.height;
+      if (inside) { lastInsideAt = now; return; }
+      if (now - lastInsideAt >= 180000 && now >= summonGraceUntil) await dockToEdge(true);
+    } catch { /* 轮询失败静默 */ }
+    return;
+  }
+  // 悬浮标态：拖动/过渡期自愈停用，防把正在拖的图标拽回去闪烁
+  if (iconDrag || headDrag) return;
   if (dockPollInFlight || dockTransition) return;
   if (Date.now() < dockCooldownUntil) { lastInsideAt = Date.now(); return; }
   dockPollInFlight = true;
@@ -943,7 +1108,7 @@ async function restoreFullBeforeClose() {
   dockGen++; // 作废进行中的动画
   pendingTrayAction = null;
   if (expandTimer) { clearTimeout(expandTimer); expandTimer = null; }
-  await invoke("save_tray_position").catch(() => {});
+  await withTimeout(invoke("save_tray_position"), 600).catch(() => {});
   if (dockedEdge.value && fullPos) {
     const win = getCurrentWindow();
     if (fullSize) await win.setSize(new PhysicalSize(fullSize.width, fullSize.height)).catch(() => {});
@@ -955,13 +1120,26 @@ async function restoreFullBeforeClose() {
 }
 /** 用户点 × / Esc：真关闭小窗（窗口销毁，不留悬浮标、不在后台启用）；再打开时后端重建。 */
 async function closePanel() {
-  await restoreFullBeforeClose();
-  await invoke("close_tray").catch(() => {});
+  // 每一步带超时：旧版 await save_tray_position/close_tray 无超时，
+  // 任一 invoke 卡住或失败被 catch 吞掉，用户点关闭就没反应
+  await withTimeout(restoreFullBeforeClose(), 800).catch((e) => {
+    logErr("close-restore", `关闭前恢复失败: ${String(e)}`);
+  });
+  try {
+    await withTimeout(invoke("close_tray"), 1500);
+  } catch (e) {
+    logErr("close", `close_tray 失败: ${String(e)}，前端强制 destroy`);
+    const win = getCurrentWindow();
+    await win.close().catch(() => {});
+    await (win as unknown as { destroy?: () => Promise<void> }).destroy?.().catch(() => {});
+  }
 }
 /** 截屏等流程临时让开：只收起不销毁，截完后端重新打开（悬浮标/完整小窗）。 */
 async function hide() {
-  await restoreFullBeforeClose();
-  await invoke("hide_tray").catch(() => {});
+  await withTimeout(restoreFullBeforeClose(), 800).catch(() => {});
+  await withTimeout(invoke("hide_tray"), 1000).catch((e) => {
+    logErr("hide", `hide_tray 失败: ${String(e)}`);
+  });
   await getCurrentWindow().hide().catch(() => {});
 }
 
@@ -980,6 +1158,10 @@ const recStopping = ref(false);
 const recElapsedSec = ref(0);
 function fmtRecElapsed(sec: number) { const t = Math.max(0, Math.floor(sec)); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`; }
 const quickMenu = ref<"" | "more">("");
+const longDirMenu = ref(false); // 手动方向备用折叠
+const longModeMenu = ref(false); // 右键长截图选自动/手动
+function longMode(): "auto" | "manual" { try { return localStorage.getItem("annot.longMode") === "manual" ? "manual" : "auto"; } catch { return "auto"; } }
+function setLongMode(m: "auto" | "manual") { try { localStorage.setItem("annot.longMode", m); } catch { /* ignore */ } longModeMenu.value = false; say(m === "manual" ? "长截图已切手动：框选后自己滚，Enter 结束" : "长截图已切自动：框选后自己滚自己拼"); }
 // 固定区域右键菜单：微调 / 删除（都交主窗走现有流程，删除在主窗弹确认卡）
 const presetMenu = ref<{ x: number; y: number; id: string; name: string } | null>(null);
 function openPresetMenu(e: MouseEvent, pr: (typeof presets.value)[number]) {
@@ -1015,95 +1197,644 @@ async function refreshRecording() {
 async function loadPresets() {
   try {
     const st = await invoke<{ regionPresets?: typeof presets.value; shortcuts?: Record<string, string> }>("get_settings");
-    presets.value = st.regionPresets || [];
-    shortcuts.value = st.shortcuts || {};
+    // 内容没变不换数组：3 秒轮询换新对象会让更多菜单条目重渲染，
+    // 鼠标正悬停时 mouseleave/mouseenter 错乱，预览框出不来或收不回
+    if (JSON.stringify(st.regionPresets || []) !== JSON.stringify(presets.value)) presets.value = st.regionPresets || [];
+    if (JSON.stringify(st.shortcuts || {}) !== JSON.stringify(shortcuts.value)) shortcuts.value = st.shortcuts || {};
   } catch { presets.value = []; }
 }
-// 小窗按钮归类：
-// - 需主窗界面完成（fixed-manage 添加/管理固定区域）：弹主窗并直达设置→固定区域；
-//   直接 invoke show_main_window（Rust unminimize+show+focus）兜底，不只靠事件，
-//   主窗最小化/隐藏时也能弹出来。主窗编辑/双击/「主窗」按钮同理已走该命令。
-// - 截屏/录屏类（overlay/full/fixed/fixed-rec/record/long）：隐藏小窗不打扰，截完不弹主窗。
-// - 小窗内完成（收起贴边/图片视频切换/贴图/复制/删除/批量删/清空/拖出/撤销）：不弹主窗。
-// - 打包给 AI / 按标记切段：交主窗走现有流程，未配置打包直达设置六步卡。
-// 多选拼接：勾选的图片送主窗自由拼接画布（需主窗界面，弹主窗）
+// 小窗按钮规矩（2026-12-24 用户定）：除「主窗」按钮（及点放大进画布）外一律不弹主窗，点了直接干活。
+// - 截屏/录屏类（overlay/full/fixed/fixed-rec/record/long）：小窗常驻或交主窗后台处理，不弹主窗。
+// - 小窗内完成（收起贴边/切换/贴图/复制/删除/批量删/清空/拖出/撤销/删固定区域）：不弹主窗。
+// - 需主窗界面（自由拼接/管理·微调固定区域/打包未配置）：排队意图+提示点「主窗」，不自动弹。
+// - 按标记切段只留主窗（录音/录像页），小窗「更多」不再有此入口。
+// ===== 低内存常驻处理：主窗不存在时小窗接手截屏/录屏/热键，截完只进小窗不建主窗 =====
+async function mainExists(): Promise<boolean> {
+  try { return await invoke<boolean>("main_window_exists"); } catch { return true; }
+}
+interface CaptureCfg { delaySec: number; monitorMode: string; saveHistory: boolean; flash: boolean; autoCopy: boolean }
+async function captureCfg(): Promise<CaptureCfg> {
+  try {
+    const st = await invoke<{ capture?: Partial<CaptureCfg> }>("get_settings");
+    return { delaySec: 3, monitorMode: "cursor", saveHistory: true, flash: true, autoCopy: true, ...(st.capture || {}) };
+  } catch { return { delaySec: 3, monitorMode: "cursor", saveHistory: true, flash: true, autoCopy: true }; }
+}
+async function residentSaveShot(dataUrl: string, width: number, height: number, source: string, original = true) {
+  const cfg = await captureCfg();
+  const path = await invoke<string>("save_canvas_png", { dataUrl });
+  try { await invoke("add_batch_item", { path, width, height, kind: "image", original }); }
+  catch (e) { say("加入小窗失败：" + e); }
+  await invoke("show_tray", { expand: false }).catch(() => {});
+  if (cfg.saveHistory) {
+    try { await invoke("save_asset", { path, thumb: path, width, height, source, meta: JSON.stringify({ original }) }); }
+    catch (e) { say("写入历史库失败：" + e); }
+  }
+  void emit("assets-changed").catch(() => {});
+  await refresh();
+  let note = "";
+  if (cfg.autoCopy) {
+    try { await invoke<string>("copy_image_to_clipboard", { dataUrl }); note = "，已复制到剪贴板，可直接粘贴"; }
+    catch (e) { note = `，自动复制失败（${e}），截图已保存`; }
+  }
+  if (cfg.flash) invoke("trigger_flash").catch(() => {});
+  say(`已截取 ${width}×${height} 并加入小窗${note}`);
+}
+async function residentFullShot() {
+  try {
+    const cfg = await captureCfg();
+    const dataUrl = await invoke<string>("capture_full_base64", { monitor: cfg.monitorMode === "cursor" ? -1 : undefined });
+    const img = new Image();
+    await new Promise<void>((res, rej) => { img.onload = () => res(); img.onerror = () => rej(new Error("图片载入失败")); img.src = dataUrl; });
+    await residentSaveShot(dataUrl, img.naturalWidth, img.naturalHeight, "full");
+  } catch (e) { say("截屏失败：" + e); }
+}
+async function residentOverlay() {
+  try {
+    await hide();
+    await new Promise((r) => setTimeout(r, 180));
+    await invoke("open_overlay");
+  } catch (e) { say("打开选区失败：" + e); await invoke("show_tray", { expand: true }).catch(() => {}); }
+}
+async function residentDelay() {
+  const cfg = await captureCfg();
+  const sec = Math.max(0, Math.min(60, Math.round(cfg.delaySec ?? 3)));
+  if (sec === 0) { await residentFullShot(); return; }
+  try {
+    await hide();
+    await invoke("open_countdown", { seconds: sec });
+  } catch (e) { say("启动延时截图失败：" + e); await invoke("show_tray", { expand: true }).catch(() => {}); }
+}
+async function residentStartRecording(region: { monitor: number; x: number; y: number; width: number; height: number } | null) {
+  const mic = localStorage.getItem("annot.recMic") !== "0";
+  const sys = localStorage.getItem("annot.recSys") !== "0";
+  if (!mic && !sys) { say("麦克风和系统声音都关着，先打开一个再录"); return; }
+  try {
+    await hide();
+    await new Promise((r) => setTimeout(r, 260));
+    const st = await invoke<{ systemAudioMessage: string; micMessage: string }>("start_recording", { systemAudio: sys, mic, fps: 12, region });
+    recording.value = true;
+    say(`录屏中：${st.systemAudioMessage}；${st.micMessage}。停止点小窗「停止」或托盘右键`);
+  } catch (e) { say("启动录屏失败：" + e); await invoke("show_tray", { expand: true }).catch(() => {}); }
+}
+async function residentRecordToggle() {
+  if (recording.value) {
+    try { await invoke("stop_recording_bar"); } catch (e) { say("停止录屏失败：" + e); }
+  } else {
+    await residentStartRecording(null);
+  }
+}
+/** 主窗不存在时处理小窗快捷动作；返回 true 表示已处理不用再发主窗 */
+async function residentQuick(action: string, extra: Record<string, string>): Promise<boolean> {
+  if (await mainExists()) return false;
+  if (action === "overlay") { await residentOverlay(); return true; }
+  if (action === "full") { await residentFullShot(); return true; }
+  if (action === "delay") { await residentDelay(); return true; }
+  if (action === "record") { await residentRecordToggle(); return true; }
+  if (action === "fixed" && extra.presetId) {
+    try { await hide(); await invoke("capture_region_preset", { id: extra.presetId }); }
+    catch (e) { say("固定区域截取失败：" + e); await invoke("show_tray", { expand: true }).catch(() => {}); }
+    return true;
+  }
+  if (action === "fixed-rec" && extra.presetId) {
+    const pr = presets.value.find((x) => x.id === extra.presetId);
+    if (!pr) { say("固定区域预设不存在，去主窗设置里重新添加"); return true; }
+    await residentStartRecording({ monitor: pr.monitor || 0, x: pr.x1 || 0, y: pr.y1 || 0, width: (pr.x2 || 0) - (pr.x1 || 0), height: (pr.y2 || 0) - (pr.y1 || 0) });
+    return true;
+  }
+  if (action === "long") { await residentLongOverlay(); return true; }
+  return false;
+}
+// ===== 小窗常驻长截图：点长截图/热键直接框选采集，不建不弹主窗 =====
+// 旧流程排队意图建主窗→主窗闪一下再最小化采集（2026-12-24 用户真机）。
+// 现在采集循环住在小窗（常驻），悬浮条控制、拼接、入批次都在这里完成；
+// 主窗里点长截图仍走主窗流程，靠 annot.longOwner 标记区分事件归属防双跑。
+type LongDir = "up" | "down" | "left" | "right";
+interface LongRegion { x: number; y: number; width: number; height: number; monitorX: number; monitorY: number; scaleFactor: number; direction?: string }
+const LONG_BASE_FRAMES = 24;
+let longBusy = false;
+let longPaused = false;
+let longStop = false;
+let longCancel = false;
+let longDir: LongDir = "down";
+let longTotal = LONG_BASE_FRAMES;
+let longCount = 0;
+let longMessage = "";
+let longHeight = 0;
+let longPendingReturn: { axis: "vertical" | "horizontal"; sign: number; label: string } | null = null;
+function longSleep(ms: number) { return new Promise((r) => setTimeout(r, ms)); }
+function claimLong(owner: "tray" | "main") {
+  try { localStorage.setItem("annot.longOwner", JSON.stringify({ owner, ts: Date.now() })); } catch { /* ignore */ }
+}
+function syncLongBarTray() {
+  invoke("update_long_bar", { count: longCount, total: longTotal, paused: longPaused, direction: longDir, message: longMessage, height: longHeight }).catch(() => {});
+}
+async function residentLongOverlay(presetDir?: LongDir) {
+  if (longBusy) { say("长截图正在采集，用悬浮条暂停/停止"); return; }
+  // 自动截预选方向：框选确认后直接按此方向小步自动滚动到边，不用再点框边箭头
+  try {
+    if (presetDir) localStorage.setItem("annot.longPresetDir", presetDir);
+    else localStorage.removeItem("annot.longPresetDir");
+  } catch { /* ignore */ }
+  claimLong("tray");
+  try { localStorage.setItem("annot.longClaim", String(Date.now())); } catch { /* ignore */ }
+  try {
+    await hide();
+    await longSleep(180);
+    await invoke("open_overlay", { mode: "long" });
+  } catch (e) { say("打开长截图选区失败：" + e); await invoke("show_tray", { expand: true }).catch(() => {}); }
+}
+function handleLongBarTray(action: string, direction?: string) {
+  if (!longBusy) return;
+  if (action === "pause") { longPaused = true; longMessage = "已暂停，可手动滚动或换方向"; }
+  else if (action === "resume") { longPaused = false; longMessage = longPendingReturn ? `继续后先${longPendingReturn.label}` : ""; }
+  else if (action === "stop") { longStop = true; longPaused = false; }
+  else if (action === "cancel") { longCancel = true; longPaused = false; }
+  else if (action === "dir" && (direction === "up" || direction === "down" || direction === "left" || direction === "right")) {
+    if (!longPaused) return;
+    const prev = longDir;
+    const prevVert = prev === "up" || prev === "down";
+    const nextVert = direction === "up" || direction === "down";
+    longDir = direction;
+    if (prevVert !== nextVert && longCount >= 2) {
+      // 换轴开新列/新行：继续后先自动回起点（顶部/最左），右侧列行对齐，
+      // 不在底部空白处向右截（2026-12-24 费用表真机）；帧数上限同步放宽一列
+      longPendingReturn = prevVert
+        ? { axis: "vertical", sign: prev === "down" ? -1 : 1, label: prev === "down" ? "回到顶部" : "回到底部" }
+        : { axis: "horizontal", sign: prev === "right" ? -1 : 1, label: prev === "right" ? "回到最左" : "回到最右" };
+      longTotal = Math.min(72, longTotal + LONG_BASE_FRAMES);
+      longMessage = `已换${direction === "right" ? "→" : direction === "left" ? "←" : direction === "down" ? "↓" : "↑"}，继续后先${longPendingReturn.label}再截新列`;
+    } else {
+      longPendingReturn = null;
+      longMessage = "已换方向，点继续采集";
+    }
+  }
+  syncLongBarTray();
+}
+async function residentLongCapture(region: LongRegion, scroll: LongDir) {
+  if (longBusy) return;
+  claimLong("tray");
+  longBusy = true; longPaused = false; longStop = false; longCancel = false;
+  longDir = scroll; longTotal = LONG_BASE_FRAMES; longCount = 0; longMessage = ""; longHeight = 0;
+  const manual = longMode() === "manual";
+  longPendingReturn = null;
+  const shots: string[] = [];
+  const dirs: LongDir[] = [];
+  const cx = Math.round(region.monitorX + (region.x + region.width / 2) * region.scaleFactor);
+  const cy = Math.round(region.monitorY + (region.y + region.height / 2) * region.scaleFactor);
+  const grab = () => invoke<{ path: string; width: number; height: number }>("capture_region", { x: region.x, y: region.y, width: region.width, height: region.height });
+  const scrollStep = (axis: "vertical" | "horizontal", sign: number) =>
+    invoke<{ sent: boolean; message: string }>("auto_scroll_step", { direction: axis, notches: 1 * sign, x: cx, y: cy });
+  try {
+    await hide();
+    await longSleep(260);
+    const first = await grab();
+    shots.push(first.path); longCount = 1;
+    let prev = first.path;
+    let sameRun = 0;
+    longHeight = first.height;
+    await invoke("show_long_bar", { count: 1, total: longTotal, paused: false, direction: longDir, message: manual ? "手动模式：自己滚动页面，Enter 结束" : "", height: longHeight }).catch(() => {});
+    while (shots.length < longTotal) {
+      if (longCancel || longStop) break;
+      if (longPaused) { await longSleep(150); continue; }
+      if (!manual) {
+        // PixWit 式：鼠标移出选区暂停，移回继续
+        const cur = await cursorPosition().catch(() => null);
+        if (cur) {
+          const rx = region.monitorX + region.x * region.scaleFactor, ry = region.monitorY + region.y * region.scaleFactor;
+          const rw = region.width * region.scaleFactor, rh = region.height * region.scaleFactor;
+          if (cur.x < rx || cur.x > rx + rw || cur.y < ry || cur.y > ry + rh) {
+            if (longMessage !== "鼠标移出选区已暂停，移回继续") { longMessage = "鼠标移出选区已暂停，移回继续"; syncLongBarTray(); }
+            await longSleep(200); continue;
+          }
+          if (longMessage === "鼠标移出选区已暂停，移回继续") { longMessage = ""; syncLongBarTray(); }
+        }
+      }
+      if (longPendingReturn) {
+        // 自动回起点：反向滚动直到画面连续不变（到顶/到最左），不抓帧
+        const ret: { axis: "vertical" | "horizontal"; sign: number; label: string } = longPendingReturn;
+        longPendingReturn = null;
+        longMessage = `正在${ret.label}…`;
+        syncLongBarTray();
+        let retPrev = prev;
+        let retSame = 0;
+        for (let k = 0; k < 160 && !longStop && !longCancel && !longPaused; k++) {
+          const st = await scrollStep(ret.axis, ret.sign);
+          if (!st.sent) break;
+          await longSleep(650);
+          const t = await grab();
+          const same = await invoke<boolean>("files_same", { a: retPrev, b: t.path }).catch(() => false);
+          retPrev = t.path;
+          if (same) { retSame += 1; if (retSame >= 2) break; } else retSame = 0;
+        }
+        if (longPaused) { longPendingReturn = ret; continue; }
+        prev = retPrev;
+        longMessage = `${ret.label}完成，截新列中`;
+        syncLongBarTray();
+        if (longStop || longCancel) break;
+      }
+      const dir = longDir;
+      const horizontal = dir === "left" || dir === "right";
+      const sign = dir === "up" || dir === "left" ? -1 : 1;
+      if (!manual) {
+        const st = await scrollStep(horizontal ? "horizontal" : "vertical", sign);
+        if (!st.sent) break; // 滚不动自动停，直接拼接（QQ 式）
+      }
+      await longSleep(500); // PixWit 式每 0.5 秒滚一次/采一帧
+      const r = await grab();
+      const same = await invoke<boolean>("files_same", { a: prev, b: r.path }).catch(() => false);
+      if (same) {
+        sameRun += 1;
+        if (!manual && sameRun >= 3) break; // 自动：画面连续不变=滚到底自动停；手动等 Enter
+      } else {
+        sameRun = 0;
+        shots.push(r.path);
+        dirs.push(dir);
+        prev = r.path;
+        longCount = shots.length;
+        // 控制条显示真高度：实测当前拼接高度（不落盘）
+        try {
+          const pv = await invoke<{ height: number; width: number }>("stitch_files", { paths: shots, direction: "vertical", adjusts: [], save: false, directions: dirs });
+          longHeight = horizontal ? pv.width : pv.height;
+        } catch { /* 高度测不到不阻断采集 */ }
+        syncLongBarTray();
+      }
+    }
+  } catch (e) {
+    say("长截图采集失败：" + e);
+  } finally {
+    await invoke("hide_long_bar").catch(() => {});
+    longBusy = false; longPaused = false;
+  }
+  if (longCancel) { say("已取消长截图，未拼接"); await invoke("show_tray", { expand: false }).catch(() => {}); return; }
+  if (shots.length < 2) { say(`只抓到 ${shots.length} 屏，目标页面可能未响应滚动`); await invoke("show_tray", { expand: true }).catch(() => {}); return; }
+  try {
+    const r = await invoke<{ dataUrl: string; savedPath: string; width: number; height: number; screens: number }>("stitch_files", {
+      paths: shots, direction: "vertical", adjusts: [], save: true, directions: dirs,
+    });
+    if (r.savedPath) {
+      // 存拼接会话（各屏原图+逐段方向）：长图放大进画布后「调整拼接」靠它微调拼缝/屏标签
+      try { localStorage.setItem("annot.longSession", JSON.stringify({ savedPath: r.savedPath, shots, dirs, ts: Date.now() })); } catch { /* ignore */ }
+      await invoke("add_batch_item", { path: r.savedPath, width: r.width, height: r.height, kind: "image", original: true }).catch(() => {}); // 长图第一次拼好未编辑，标「原」
+      // PixWit 式完成：自动贴图 + 复制 + 存历史
+      await invoke("save_asset", { path: r.savedPath, thumb: r.savedPath, width: r.width, height: r.height, source: "long", meta: JSON.stringify({ screens: r.screens, original: true }) }).catch(() => {});
+      if (r.dataUrl) {
+        await invoke("copy_image_to_clipboard", { dataUrl: r.dataUrl }).catch(() => {});
+        await invoke("pin_image", { dataUrl: r.dataUrl, width: r.width, height: r.height }).catch(() => {});
+      }
+    }
+    void emit("assets-changed").catch(() => {});
+    await refresh();
+    await invoke("show_tray", { expand: false }).catch(() => {});
+    say(`长截图拼好：${r.screens} 屏 → ${r.width}×${r.height}，已进小窗`);
+  } catch (e) {
+    say("长截图拼接失败：" + e);
+    await invoke("show_tray", { expand: true }).catch(() => {});
+  }
+}
+// 小窗常驻取字（主窗不存在时）：框选→识别→全文复制，不建主窗
+async function residentOcrOverlay() {
+  try { localStorage.setItem("annot.ocrClaim", String(Date.now())); } catch { /* ignore */ }
+  try {
+    await hide();
+    await longSleep(180);
+    await invoke("open_overlay", { mode: "ocr" });
+  } catch (e) { say("打开取字框选失败：" + e); await invoke("show_tray", { expand: true }).catch(() => {}); }
+}
+// OCR 行组装：优先用后端按行列组装好的 fullText（行内列间制表符/空格分隔），
+// 只 trim 行首尾、保留行内分隔，表格粘贴才不粘连；fullText 为空才回退逐块拼行。
+function ocrLinesFromResp(fullText?: string | null, blocks?: { text?: string }[] | null): string[] {
+  const ft = String(fullText || "");
+  if (ft.trim()) return ft.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  return (blocks || []).map((b) => String(b?.text || "").trim()).filter(Boolean);
+}
+async function residentOcrCrop(p: { dataUrl: string; width: number; height: number; ocrDataUrl?: string }) {
+  try {
+    const st = await invoke<{ ocr?: { engine?: string } }>("get_settings").catch(() => ({} as { ocr?: { engine?: string } }));
+    // 优先用框选层外扩 6px 的图识别，选区贴边不切字；旧载荷回退原图
+    const r = await invoke<{ fullText?: string; blocks?: { text?: string }[] }>("ocr_image_base64", { dataUrl: p.ocrDataUrl || p.dataUrl, engine: st.ocr?.engine || null });
+    const text = ocrLinesFromResp(r.fullText, r.blocks).join("\n");
+    await invoke("show_tray", { expand: false }).catch(() => {});
+    if (!text) { say("没识别到文字，换个区域再试"); return; }
+    try { await navigator.clipboard.writeText(text); say(`已取字 ${text.length} 字并复制到剪贴板，可直接粘贴`); }
+    catch { say("已取字但复制失败：" + text.slice(0, 60)); }
+  } catch (e) {
+    await invoke("show_tray", { expand: true }).catch(() => {});
+    say("取字失败：" + e);
+  }
+}
+async function registerResidentListeners() {
+  const guard = async () => !(await mainExists());
+  try {
+    await listen("global-hotkey-shot", async () => { if (await guard()) await residentOverlay(); });
+    await listen<{ action: string }>("global-hotkey-action", async (ev) => {
+      const a = ev.payload.action;
+      // 长截图热键小窗常驻接管（主窗在不在都不弹主窗）；取字主窗不在时小窗接管
+      if (a === "longShot") { await residentLongOverlay(); return; }
+      if (a === "directOcr" && !(await mainExists())) { await residentOcrOverlay(); return; }
+      if (!(await guard())) return;
+      if (a === "fullShot") await residentFullShot();
+      else if (a === "delayShot") await residentDelay();
+      else if (a === "recordToggle") await residentRecordToggle();
+      else if (a === "pinClipboard") {
+        say("正在贴图置顶…");
+        try { await invoke("pin_clipboard_image"); say("剪贴板图片已贴图置顶"); } catch (e) { say(String(e)); }
+      }
+    });
+    await listen("tray-start-recording", async () => { if (await guard()) await residentStartRecording(null); });
+    await listen<string>("tray-start-region-recording", async (ev) => {
+      if (!(await guard())) return;
+      await loadPresets();
+      const pr = presets.value.find((x) => x.id === ev.payload);
+      if (!pr) { say("固定区域预设不存在，去主窗设置里重新添加"); return; }
+      await residentStartRecording({ monitor: pr.monitor || 0, x: pr.x1 || 0, y: pr.y1 || 0, width: (pr.x2 || 0) - (pr.x1 || 0), height: (pr.y2 || 0) - (pr.y1 || 0) });
+    });
+    await listen<{ dataUrl: string; width: number; height: number; annotated?: boolean }>("overlay-cropped", async (ev) => {
+      if (!(await guard())) return;
+      try { await residentSaveShot(ev.payload.dataUrl, ev.payload.width, ev.payload.height, "overlay", !ev.payload.annotated); }
+      catch (e) { say("接收选区失败：" + e); }
+    });
+    await listen<{ path: string; width: number; height: number }>("overlay-saved", async (ev) => {
+      if (!(await guard())) return;
+      await refresh();
+      void emit("assets-changed").catch(() => {});
+      const cfg = await captureCfg();
+      let note = "";
+      if (cfg.autoCopy) {
+        try {
+          const dataUrl = await invoke<string>("read_image_base64", { path: ev.payload.path });
+          await invoke<string>("copy_image_to_clipboard", { dataUrl });
+          note = "，已复制到剪贴板";
+        } catch (e) { note = `，自动复制失败（${e}）`; }
+      }
+      say(`已保存并入库（${ev.payload.width}×${ev.payload.height}）${note}`);
+    });
+    await listen<{ name: string; dataUrl: string; width: number; height: number }>("region-captured", async (ev) => {
+      if (!(await guard())) return;
+      try { await residentSaveShot(ev.payload.dataUrl, ev.payload.width, ev.payload.height, "region"); }
+      catch (e) { say("接收固定区域截图失败：" + e); }
+    });
+    await listen<number>("countdown-fire", async () => {
+      if (!(await guard())) return;
+      await new Promise((r) => setTimeout(r, 140));
+      await residentFullShot();
+    });
+    await listen("countdown-cancelled", async () => { if (await guard()) say("已取消延时截图"); });
+    await listen<{ savedPath?: string; videoPath?: string; message?: string }>("recording-finished", async (ev) => {
+      if (!(await guard())) return;
+      const vp = ev.payload.savedPath || ev.payload.videoPath;
+      if (vp) {
+        try { await invoke("add_batch_item", { path: vp, width: 0, height: 0, kind: "video" }); } catch { /* ignore */ }
+      }
+      recording.value = false;
+      await refresh();
+      await invoke("show_tray", { expand: false }).catch(() => {});
+      say(ev.payload.message || "录屏已保存，进小窗视频里看");
+    });
+    await listen<string>("tray-toast", async (ev) => { if (await guard()) say(ev.payload); });
+    await listen<{ action: string }>("overlay-action", async (ev) => {
+      // 覆盖层工具条「长截图」直接进小窗常驻框选，不弹主窗；「历史库」需主窗界面
+      if (ev.payload.action === "long") { await residentLongOverlay(); return; }
+      if (!(await guard())) return;
+      // 历史库在主窗：排队+提示点主窗，不自动弹（小窗规矩）
+      await invoke("queue_main_intent", { intent: { type: "overlay-action", action: ev.payload.action } }).catch(() => {});
+      say("历史库在主窗，点小窗上方「主窗」打开");
+    });
+    await listen("overlay-long-region", async (ev) => {
+      // 小窗发起的长截图选区回传：小窗自己采集拼接；主窗发起的归主窗（owner 标记）
+      let owner = "";
+      try { owner = JSON.parse(localStorage.getItem("annot.longOwner") || "{}").owner || ""; } catch { /* ignore */ }
+      if (owner !== "tray") return;
+      const r = ev.payload as LongRegion;
+      let scroll: LongDir = r.direction === "up" || r.direction === "left" || r.direction === "right" ? r.direction : "down";
+      try {
+        const preset = localStorage.getItem("annot.longPresetDir");
+        if (preset === "up" || preset === "down" || preset === "left" || preset === "right") scroll = preset;
+        localStorage.removeItem("annot.longPresetDir");
+      } catch { /* ignore */ }
+      await residentLongCapture(r, scroll);
+    });
+    await listen<{ action: string; direction?: string }>("long-bar-control", async (ev) => {
+      let owner = "";
+      try { owner = JSON.parse(localStorage.getItem("annot.longOwner") || "{}").owner || ""; } catch { /* ignore */ }
+      if (owner === "tray") handleLongBarTray(ev.payload.action, ev.payload.direction);
+    });
+    await listen("overlay-ocr-crop", async (ev) => {
+      if (!(await guard())) return;
+      await residentOcrCrop(ev.payload as { dataUrl: string; width: number; height: number; ocrDataUrl?: string });
+    });
+  } catch { /* ignore */ }
+}
+
+// 多选拼接：自由拼接画布在主窗——排队意图+提示点「主窗」，不自动弹（小窗规矩）
 const checkedImages = computed(() => items.value.filter((i) => checked.value.includes(i.id) && !isVideo(i)));
 async function openCollage() {
   const paths = checkedImages.value.map((i) => i.path);
   if (paths.length < 2) { say("先勾选至少 2 张图片再拼接"); return; }
   try {
-    await emitTo("main", "tray-collage", { paths });
-    await invoke("show_main_window").catch(() => {});
-    await hide();
+    await invoke("queue_main_intent", { intent: { type: "tray-collage", paths } }).catch(() => {});
+    say(`已备好 ${paths.length} 张拼接，点小窗上方「主窗」打开自由拼接`);
   } catch (e) { say("打开拼接失败：" + e); }
 }
 // 底部「打包给 AI」：勾选了打勾选的，没勾打当前预览；交主窗走链接包流程，
 /// 未配置时主窗弹到前面直达设置→AI 链接包六步卡（不虚）
 const packSending = ref(false);
+// 小窗打包进度：实际上传在主窗，进度事件广播过来，按钮本身变进度条跟到完成
+interface PackProgress { stage: string; file: string; uploadedBytes: number; totalBytes: number; percent: number }
+const packProgress = ref<PackProgress | null>(null);
+let unlistenPackProgress: (() => void) | null = null;
+let packStallTimer: ReturnType<typeof setTimeout> | null = null;
+function packPct(): number {
+  const p = packProgress.value;
+  if (!p) return 5;
+  if (p.stage === "keyframes") return 8;
+  if (p.stage === "verify") return 96;
+  if (p.stage === "done") return 100;
+  return Math.max(0, Math.min(100, p.percent || 0));
+}
+function packBtnText(): string {
+  const p = packProgress.value;
+  if (!p) return "打包中…";
+  if (p.stage === "keyframes") return "抽关键帧…";
+  if (p.stage === "verify") return "验证链接…";
+  if (p.stage === "done") return "打包完成";
+  return `打包中 ${p.percent}%`;
+}
+function endPackProgress() {
+  if (packStallTimer) { clearTimeout(packStallTimer); packStallTimer = null; }
+  packSending.value = false;
+  packProgress.value = null;
+}
+async function ensurePackProgressListener() {
+  if (unlistenPackProgress) return;
+  unlistenPackProgress = await listen<PackProgress>("ai-link-progress", (e) => {
+    if (!packSending.value) return;
+    packProgress.value = e.payload;
+    if (packStallTimer) clearTimeout(packStallTimer);
+    if (["done", "error", "failed", "cancelled"].includes(e.payload.stage)) {
+      packStallTimer = setTimeout(endPackProgress, 700);
+    } else {
+      // 长时间没进度（主窗失败/未配置去设置了）：恢复按钮，不卡死
+      packStallTimer = setTimeout(endPackProgress, 90000);
+    }
+  }).catch(() => null);
+}
+type PackScope = "none" | "marks" | "full";
+interface PackTranscriptInfo { hasMarks: boolean; markCount: number; hasTranscript: boolean; marksText: string; fullText: string }
+const packMenu = ref<{ paths: string[]; info: PackTranscriptInfo; scope: PackScope } | null>(null);
+const isMediaItem = (it: BatchItem) => isVideo(it) || /\.(mp3|wav|m4a|aac|flac|ogg)$/i.test(it.path);
+async function sendPack(paths: string[], scope?: PackScope) {
+  if (packSending.value) return;
+  packSending.value = true;
+  try {
+    // 主窗不存在时先把意图排队，建好主窗后它自己取；存在时事件直达
+    const hasMain = await mainExists();
+    if (!hasMain) await invoke("queue_main_intent", { intent: { type: "tray-pack", paths, scope: scope || null } }).catch(() => {});
+    await emitTo("main", "tray-pack", { paths, scope }).catch(() => {});
+    // 主窗已存在后台打包不弹；不存在排队意图，点「主窗」后自动打包（未配置直达设置六步卡），不自动弹
+    say(hasMain ? "已交主窗后台打包，链接生成后自动复制" : "已排队打包，点小窗上方「主窗」后自动开始");
+    if (hasMain) {
+      // 按钮保持进度条跟主窗上传；8 秒没等到进度（未配置/失败）恢复
+      await ensurePackProgressListener();
+      if (packStallTimer) clearTimeout(packStallTimer);
+      packStallTimer = setTimeout(() => { if (!packProgress.value) endPackProgress(); }, 8000);
+    } else {
+      packSending.value = false;
+    }
+  } catch (e) { say("打包失败：" + e); endPackProgress(); }
+}
 async function packForAi() {
   const targets = checked.value.length
     ? items.value.filter((i) => checked.value.includes(i.id))
     : preview.value ? [preview.value] : [];
   if (!targets.length) { say("先截一张图，或勾选要打包的项"); return; }
-  if (packSending.value) return;
-  packSending.value = true;
+  const paths = targets.map((i) => i.path);
+  // 图片直接打包不弹；视频/录音先弹小菜单选转写范围（与主窗同一套）
+  if (!targets.some(isMediaItem)) { await sendPack(paths); return; }
+  // 未配置对象存储先交主窗直达设置六步卡，不弹菜单让用户白选
   try {
-    await emitTo("main", "tray-pack", { paths: targets.map((i) => i.path) });
-    await invoke("show_main_window").catch(() => {});
-    say("已交主窗打包，看主窗提示");
-  } catch (e) { say("打包失败：" + e); }
-  finally { packSending.value = false; }
+    const st = await invoke<{ configured: boolean }>("ai_link_status");
+    if (!st.configured) { await sendPack(paths, "none"); return; }
+  } catch { /* 查不到照常弹菜单，主窗还会兜底 */ }
+  let info: PackTranscriptInfo = { hasMarks: false, markCount: 0, hasTranscript: false, marksText: "", fullText: "" };
+  // path 是批次副本，找转写要用原文件 source 对回录屏会话
+  const lookup = targets.map((i) => i.source || i.path);
+  try { info = await invoke<PackTranscriptInfo>("pack_transcript_info", { paths: lookup }); } catch { /* 查不到按无转写 */ }
+  packMenu.value = { paths, info, scope: info.hasMarks && info.marksText.trim() ? "marks" : "none" };
 }
-// 更多→按标记切段：勾选的视频优先，没勾用当前预览视频；交主窗按录屏目录切
-async function cutSegments() {
-  hideRegionPreview();
-  quickMenu.value = "";
-  const checkedVideos = items.value.filter((i) => checked.value.includes(i.id) && isVideo(i));
-  const targets = checkedVideos.length ? checkedVideos : preview.value && isVideo(preview.value) ? [preview.value] : [];
-  if (!targets.length) { say("先切到视频，选一条录屏再按标记切段"); return; }
-  try {
-    await emitTo("main", "tray-cut-segments", { paths: targets.map((i) => i.path) });
-    await invoke("show_main_window").catch(() => {});
-    say("已交主窗切段，看主窗提示");
-  } catch (e) { say("切段失败：" + e); }
+async function confirmPackMenu() {
+  const m = packMenu.value;
+  if (!m) return;
+  packMenu.value = null;
+  await sendPack(m.paths, m.scope);
 }
+// 按标记切段只留主窗录音/录像页，小窗不再有入口（2026-12-24 用户定）
 let regionPreviewTimer: ReturnType<typeof setTimeout> | null = null;
+let regionHeartbeat: ReturnType<typeof setInterval> | null = null;
+function stopRegionHeartbeat() {
+  if (regionHeartbeat) { clearInterval(regionHeartbeat); regionHeartbeat = null; }
+}
+let regionHoverPreset: (typeof presets.value)[number] | null = null;
+let regionHoverMoveAt = 0;
+// mouseleave 兜底：元素被删/菜单重渲染/窗口切换时 mouseleave 可能不发，
+// 心跳却一直续期把框钉在桌面。悬停期间监听 pointermove，
+// 鼠标不在悬停条目上（或 2.5 秒没动静）就主动收框。
+function onRegionHoverMove(e: PointerEvent) {
+  if (!regionHoverPreset) return;
+  const el = (e.target as HTMLElement | null)?.closest?.("[data-region-hover]");
+  if (el && (el as HTMLElement).dataset.regionHover === regionHoverPreset.id) {
+    regionHoverMoveAt = Date.now();
+  } else {
+    hideRegionPreview();
+  }
+}
+function invokeShowRegionPreview(pr: (typeof presets.value)[number]) {
+  void invoke("show_region_preview", {
+    name: pr.name || "固定区域", monitor: pr.monitor || 0,
+    x1: Math.round(pr.x1 || 0), y1: Math.round(pr.y1 || 0), x2: Math.round(pr.x2 || 0), y2: Math.round(pr.y2 || 0),
+  }).catch((e) => { logErr("region-preview", "固定区域悬停预览显示失败：" + e); say("区域预览框显示失败"); });
+}
 function showRegionPreview(pr: (typeof presets.value)[number]) {
+  if (regionHoverPreset?.id === pr.id && regionHeartbeat) { regionHoverMoveAt = Date.now(); return; }
+  regionHoverPreset = pr;
+  regionHoverMoveAt = Date.now();
+  window.addEventListener("pointermove", onRegionHoverMove, true);
+  void invoke("write_app_log", { level: "信息", module: "固定区域预览", message: `小窗悬停触发 name=${pr.name || ""} monitor=${pr.monitor || 0} x1=${pr.x1} y1=${pr.y1} x2=${pr.x2} y2=${pr.y2}` }).catch(() => {});
   if (regionPreviewTimer) clearTimeout(regionPreviewTimer);
   regionPreviewTimer = setTimeout(() => {
-    void invoke("show_region_preview", {
-      name: pr.name || "固定区域", monitor: pr.monitor || 0,
-      x1: pr.x1 || 0, y1: pr.y1 || 0, x2: pr.x2 || 0, y2: pr.y2 || 0,
-    }).catch((e) => { say("区域预览框显示失败：" + e); });
-  }, 120);
+    if (regionHoverPreset !== pr) return;
+    invokeShowRegionPreview(pr);
+    // 悬停心跳：后端看门狗靠它判断还在悬停；心跳一停 1.2 秒内自动收框。
+    // 每 800ms 顺带重显一次自愈：hide/show 都是 async 命令后端执行可能乱序，
+    // 旧 hide 若后到把新框误杀，下一拍重显回来；移开后 regionHoverPreset 清空不再重显。
+    stopRegionHeartbeat();
+    let beats = 0;
+    regionHeartbeat = setInterval(() => {
+      void invoke("region_preview_heartbeat").catch(() => {});
+      beats += 1;
+      if (Date.now() - regionHoverMoveAt > 2500) { hideRegionPreview(); return; }
+      if (beats % 2 === 0 && regionHoverPreset === pr) invokeShowRegionPreview(pr);
+    }, 400);
+  }, 60);
 }
 function hideRegionPreview() {
+  regionHoverPreset = null;
+  window.removeEventListener("pointermove", onRegionHoverMove, true);
   if (regionPreviewTimer) { clearTimeout(regionPreviewTimer); regionPreviewTimer = null; }
+  stopRegionHeartbeat();
   void invoke("hide_region_preview").catch(() => { /* ignore */ });
+  // 不再补发延迟 hide：后端代次已防旧 show 复活，延迟 hide 反而可能
+  // async 乱序后到、误杀刚显示的新框（2026-12-24 悬停不出框嫌疑）
+}
+// 菜单收起/窗口失焦都收框，不等 mouseleave
+watch(quickMenu, (v) => { if (!v) hideRegionPreview(); });
+async function deletePresetInTray(id: string) {
+  hideRegionPreview();
+  const pr = presets.value.find((x) => x.id === id);
+  if (!pr) { say("固定区域不存在"); return; }
+  if (!(await askConfirm(`删除固定区域「${pr.name || "未命名"}」？`))) return;
+  try {
+    // 取完整设置只滤掉这一条再 patch 保存，不丢其他字段；小窗内完成不弹主窗
+    const st = await invoke<{ regionPresets?: unknown[] }>("get_settings");
+    const list = (st.regionPresets || []).filter((x) => (x as { id?: string }).id !== id);
+    await invoke("set_settings", { patch: { regionPresets: list } });
+    await loadPresets();
+    say(`已删除固定区域「${pr.name || "未命名"}」`);
+  } catch (e) { say("删除固定区域失败：" + e); }
 }
 async function quick(action: string, extra: Record<string, string> = {}) {
   hideRegionPreview();
   quickMenu.value = "";
+  // 长截图小窗常驻：主窗在不在都直接框选，不经主窗闪一下再缩小
+  if (action === "long") { await residentLongOverlay(); return; }
+  if (action === "long-auto") {
+    const d = extra.dir;
+    await residentLongOverlay(d === "up" || d === "left" || d === "right" ? d : "down");
+    return;
+  }
+  // 需主窗界面：提示点「主窗」，不自动弹（小窗规矩）；删除在小窗内确认完成
+  if (action === "fixed-manage") { say("固定区域在主窗设置里管理，点小窗上方「主窗」→ 设置 → 固定区域"); return; }
+  if (action === "fixed-adjust") { say("微调固定区域在主窗里，点小窗上方「主窗」→ 设置 → 固定区域"); return; }
+  if (action === "fixed-delete" && extra.presetId) { await deletePresetInTray(extra.presetId); return; }
+  if (await residentQuick(action, extra)) return;
   try {
     await emitTo("main", "tray-quick-action", { action, ...extra });
   } catch (e) {
     say("操作失败：" + e);
     return;
   }
-  if (action === "fixed-manage") {
-    await invoke("show_main_window").catch(() => {});
-    await hide();
-    return;
-  }
-  // 删/微调固定区域不关小窗：删除确认在主窗弹，确认后主窗恢复小窗展开
-  if (action !== "full" && action !== "fixed-delete" && action !== "fixed-adjust") await hide();
+  if (action !== "full") await hide();
 }
 
 let unlistenMoved: (() => void) | null = null;
 let unlistenScale: (() => void) | null = null;
 let unlistenSummon: (() => void) | null = null;
 onMounted(async () => {
+  // 挂载落日志：小窗关掉又自己回来时，靠这行+后端 show_tray 行查复活来源
+  void invoke("write_app_log", { level: "信息", module: "预览小窗", message: "小窗前端已挂载" }).catch(() => {});
+  void registerResidentListeners();
   window.addEventListener("keydown", onKeydown);
+  // 不监听 blur 收框：预览窗 show() 会抢焦点触发本窗 blur，一出框就被自己收掉
+  // （2026-12-24 回归）。漏隐藏由后端心跳看门狗兜底，菜单收起走 watch。
   window.addEventListener("pointermove", onCardPointerMove);
   window.addEventListener("pointermove", onHeadPointerMove);
   window.addEventListener("pointermove", onIconPointerMove);
@@ -1160,6 +1891,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  hideRegionPreview();
   window.removeEventListener("keydown", onKeydown);
   window.removeEventListener("pointermove", onCardPointerMove);
   window.removeEventListener("pointermove", onHeadPointerMove);
@@ -1190,22 +1922,12 @@ onUnmounted(() => {
   <div class="tray" :class="dockedEdge ? 'docked docked-' + dockedEdge : ''" @pointerenter="noteTrayInside">
     <div v-if="dockedEdge" class="dock-icon" title="预览小窗（点击展开 · 按住沿右侧上下拖动）" @pointerdown="onIconPointerDown">
       <svg viewBox="0 0 64 64" class="dock-svg" aria-hidden="true">
-        <defs>
-          <linearGradient id="dockIconGrad" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stop-color="#0b3d91" />
-            <stop offset="0.55" stop-color="#1266c9" />
-            <stop offset="1" stop-color="#12b5b0" />
-          </linearGradient>
-        </defs>
-        <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#dockIconGrad)" />
-        <path d="M17 34 L28 45 L49 20" fill="none" stroke="#ffffff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" />
-        <g transform="rotate(38 50 14)">
-          <rect x="46.5" y="5" width="7" height="13" rx="2" fill="#0a2a5e" />
-          <path d="M46.5 18 L50 24 L53.5 18 Z" fill="#f2cf9f" />
-          <path d="M48.8 21.6 L50 24 L51.2 21.6 Z" fill="#0a2a5e" />
-        </g>
+        <rect x="2" y="2" width="60" height="60" rx="15" fill="#2563eb" />
+        <path d="M24 13 H13 V24 M40 13 H51 V24 M24 51 H13 V40 M40 51 H51 V40" fill="none" stroke="#ffffff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+        <path d="M42.7 27.2 L30.3 39.6 L22.7 41.2 L24.3 33.6 L36.7 21.2 Z" fill="#ffffff" />
+        <path d="M30.3 39.6 L22.7 41.2 L24.3 33.6 Z" fill="#1e40af" />
+        <path d="M40.1 29.7 L34.2 23.8" stroke="#1e40af" stroke-width="1.9" />
       </svg>
-      <span v-if="items.length" class="dock-badge">{{ items.length > 99 ? '99+' : items.length }}</span>
     </div>
     <div class="head" title="按住标题区可拖动小窗到任意位置" @pointerdown="onHeadPointerDown">
       <div class="title">预览小窗 <b>{{ items.length }}</b> 项</div>
@@ -1223,16 +1945,26 @@ onUnmounted(() => {
         {{ recStopping ? '正在保存…' : recording ? `■ 停止 ${fmtRecElapsed(recElapsedSec)}` : '● 录屏' }}
       </button>
       <span class="qwrap">
-        <button title="整屏 / 长截图 / 延时 / 固定区域 / 按标记切段" @click="quickMenu = quickMenu === 'more' ? '' : 'more'; if (!quickMenu) hideRegionPreview(); loadPresets()">更多 ▾</button>
+        <button title="整屏 / 长截图 / 延时 / 固定区域" @click="quickMenu = quickMenu === 'more' ? '' : 'more'; if (!quickMenu) hideRegionPreview(); loadPresets()">更多 ▾</button>
         <span v-if="quickMenu === 'more'" class="qmenu right more" @mouseleave="hideRegionPreview">
           <button :title="keyTitle('fullShot')" @click="quick('full')">截取整屏</button>
-          <button :title="keyTitle('longShot')" @click="quick('long')">长截图</button>
+          <button :title="keyTitle('longShot') + '；左键按上次模式直接截，右键选自动/手动'" @click="quick('long')" @contextmenu.prevent="longModeMenu = !longModeMenu">长截图（{{ longMode() === 'manual' ? '手动' : '自动' }}）</button>
+          <template v-if="longModeMenu">
+            <button @click="setLongMode('auto')">自动滚动（默认）</button>
+            <button @click="setLongMode('manual')">手动滚动（自己滚）</button>
+          </template>
+          <button class="qdim" title="手动方向备用：一般不用，点长截图自动向下截" @click="longDirMenu = !longDirMenu">手动方向（备用）{{ longDirMenu ? '▴' : '▾' }}</button>
+          <template v-if="longDirMenu">
+            <button @click="quick('long-auto', { dir: 'down' })">手动 ↓ 向下截</button>
+            <button @click="quick('long-auto', { dir: 'right' })">手动 → 向右截</button>
+            <button @click="quick('long-auto', { dir: 'up' })">手动 ↑ 向上截</button>
+            <button @click="quick('long-auto', { dir: 'left' })">手动 ← 向左截</button>
+          </template>
           <button :title="keyTitle('delayShot')" @click="quick('delay')">延时截图</button>
-          <button title="选一条录屏，按标记点切段切出重点（一个点到下一个点，最后一段到录制结束）" @click="cutSegments">按标记切段</button>
           <span class="qlabel" :title="fixedTitle()">固定区域</span>
           <template v-for="pr in presets" :key="pr.id">
-            <button title="左键截取 · 右键微调/删除" @mouseenter="showRegionPreview(pr)" @mouseleave="hideRegionPreview" @click="quick('fixed', { presetId: pr.id })" @contextmenu="openPresetMenu($event, pr)">截取：{{ pr.name || '未命名区域' }}</button>
-            <button :disabled="recording" title="左键区域录屏 · 右键微调/删除" @mouseenter="showRegionPreview(pr)" @mouseleave="hideRegionPreview" @click="quick('fixed-rec', { presetId: pr.id })" @contextmenu="openPresetMenu($event, pr)">● 区域录屏：{{ pr.name || '未命名区域' }}</button>
+            <button :data-region-hover="pr.id" title="左键截取 · 右键微调/删除" @mouseenter="showRegionPreview(pr)" @pointerover="showRegionPreview(pr)" @mouseleave="hideRegionPreview" @click="quick('fixed', { presetId: pr.id })" @contextmenu="openPresetMenu($event, pr)">截取：{{ pr.name || '未命名区域' }}</button>
+            <button :data-region-hover="pr.id" :disabled="recording" title="左键区域录屏 · 右键微调/删除" @mouseenter="showRegionPreview(pr)" @pointerover="showRegionPreview(pr)" @mouseleave="hideRegionPreview" @click="quick('fixed-rec', { presetId: pr.id })" @contextmenu="openPresetMenu($event, pr)">● 区域录屏：{{ pr.name || '未命名区域' }}</button>
           </template>
           <button v-if="!presets.length" @click="quick('fixed-manage')">还没有固定区域，去添加…</button>
           <button v-else class="qdim" @click="quick('fixed-manage')">管理固定区域…</button>
@@ -1267,6 +1999,7 @@ onUnmounted(() => {
         <img v-if="previewSrc" :src="previewSrc" class="pv-img" draggable="false" alt="预览" />
         <div v-else-if="isVideo(preview)" class="video-ph">▶ 视频<br /><span>双击定位播放 · 按住拖出</span></div>
         <span v-if="preview.original && !isVideo(preview)" class="orig-badge" title="原图：第一次截屏、未编辑">原</span>
+        <span v-if="!isVideo(preview) && preview.width && preview.height && Math.max(preview.width, preview.height) / Math.min(preview.width, preview.height) > 2.2" class="orig-badge" style="left:auto;right:8px;background:#2563eb" title="长截图拼好的长图，点放大进画布编辑">长图</span>
         <span v-if="isVideo(preview)" class="vbadge">▶<template v-if="fmtDur(preview.durationSec)"> {{ fmtDur(preview.durationSec) }}</template><template v-if="itemTimeBadge(preview)"> · {{ itemTimeBadge(preview) }}</template></span>
         <span v-else-if="itemTimeBadge(preview)" class="time-badge">{{ itemTimeBadge(preview) }}</span>
         <div v-else class="pv-loading">加载中…</div>
@@ -1280,7 +2013,7 @@ onUnmounted(() => {
         <button @click="stepPreview(-1)">‹</button>
         <span>{{ previewIndex + 1 }} / {{ filtered.length }}<template v-if="isVideo(preview) && fmtDur(preview.durationSec)"> · {{ fmtDur(preview.durationSec) }}</template><template v-if="isVideo(preview) && fmtTime(preview.createdAt)"> · {{ fmtTime(preview.createdAt) }}</template><template v-else-if="preview.width"> · {{ preview.width }}×{{ preview.height }}</template></span>
         <button @click="stepPreview(1)">›</button>
-        <button class="pri" @click="openInMain(preview)">{{ isVideo(preview) ? '定位播放' : '主窗编辑' }}</button>
+        <button class="pri" @click="openInMain(preview)">{{ isVideo(preview) ? '定位播放' : '放大进画布' }}</button>
         <button v-if="!isVideo(preview)" @click="copyItem(preview)">复制</button>
         <button class="danger" @click="removeItem(preview.id)">删除</button>
       </div>
@@ -1302,6 +2035,7 @@ onUnmounted(() => {
           <div v-else-if="isVideo(it)" class="video-mini">▶</div>
           <div v-else class="mini-loading">…</div>
           <span v-if="it.original && !isVideo(it)" class="orig-badge small" title="原图：第一次截屏、未编辑">原</span>
+          <span v-if="!isVideo(it) && it.width && it.height && Math.max(it.width, it.height) / Math.min(it.width, it.height) > 2.2" class="orig-badge small" style="left:auto;right:6px;background:#2563eb" title="长截图拼好的长图">长图</span>
           <span v-if="isVideo(it)" class="vbadge small">▶<template v-if="fmtDur(it.durationSec)"> {{ fmtDur(it.durationSec) }}</template><template v-if="itemTimeBadge(it)"> · {{ itemTimeBadge(it) }}</template></span>
           <span v-else-if="itemTimeBadge(it)" class="time-badge small">{{ itemTimeBadge(it) }}</span>
           <label class="card-check" title="勾选后点下方删除直接生效；按住下拉扫过可一键多选" @pointerdown="onCheckPointerDown($event, it.id)" @click.stop.prevent @dblclick.stop>
@@ -1310,11 +2044,24 @@ onUnmounted(() => {
         </div>
       </div>
 
+      <div v-if="packMenu" class="pack-menu" role="dialog" aria-label="打包给 AI 转写范围">
+        <div class="pack-menu-title">打包给 AI · 转写稿带多少</div>
+        <div class="pack-menu-note">{{ packMenu.info.hasTranscript ? (packMenu.info.hasMarks ? `有 ${packMenu.info.markCount} 个标记，默认只带标记段` : "没有标记，默认不带转写") : "这条还没有转写稿，只能不带" }}</div>
+        <div class="pack-menu-btns">
+          <button :class="{ on: packMenu.scope === 'none' }" @click="packMenu.scope = 'none'">不带转写</button>
+          <button :class="{ on: packMenu.scope === 'marks' }" :disabled="!packMenu.info.marksText.trim()" @click="packMenu.scope = 'marks'">只带标记段</button>
+          <button :class="{ on: packMenu.scope === 'full' }" :disabled="!packMenu.info.fullText.trim()" @click="packMenu.scope = 'full'">带全部</button>
+        </div>
+        <div class="pack-menu-btns">
+          <button @click="packMenu = null">取消</button>
+          <button class="pri" :class="{ 'pack-progress-btn': packSending }" :style="packSending ? { '--pack-pct': packPct() + '%' } : undefined" :disabled="packSending" @click="confirmPackMenu"><span>{{ packSending ? packBtnText() : '开始打包' }}</span></button>
+        </div>
+      </div>
       <div class="foot">
         <span class="hint" title="勾选框按住扫选 · 按住已勾选图片拖出全部">已勾选 {{ checked.length }} 项</span>
         <span class="foot-btns">
           <button title="勾选至少 2 张图片，放上画布自由拖动拼接" @click="openCollage">拼接{{ checkedImages.length >= 2 ? `(${checkedImages.length})` : '' }}</button>
-          <button class="pri" :disabled="packSending" title="勾选了打包勾选的，没勾打包当前预览，生成链接发给 AI" @click="packForAi">{{ packSending ? '打包中…' : '打包给 AI' }}</button>
+          <button class="pri" :class="{ 'pack-progress-btn': packSending }" :style="packSending ? { '--pack-pct': packPct() + '%' } : undefined" :disabled="packSending" title="勾选了打包勾选的，没勾打包当前预览，生成链接发给 AI" @click="packForAi"><span>{{ packSending ? packBtnText() : '打包给 AI' }}</span></button>
           <button class="danger" title="删除勾选项的原文件（60 秒内可撤销）" @click="removeChecked">删除{{ checked.length ? `(${checked.length})` : '' }}</button>
           <button class="danger" :disabled="!items.length" @click="clearAll">清空</button>
         </span>
@@ -1342,71 +2089,58 @@ onUnmounted(() => {
 <style scoped>
 .tray {
   width: 100vw; height: 100vh; box-sizing: border-box;
-  background: rgba(255, 255, 255, .88);
-  -webkit-backdrop-filter: blur(30px) saturate(150%);
-  backdrop-filter: blur(30px) saturate(150%);
+  background: #ffffff;
   color: var(--ink, #18273a);
-  border-radius: 20px; padding: 12px; display: flex; flex-direction: column; gap: 8px;
+  border-radius: 16px; padding: 12px; display: flex; flex-direction: column; gap: 8px;
   font-family: var(--font, "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif); font-size: 12px;
   overflow: hidden; user-select: none;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .85), inset 0 0 0 1px rgba(28, 52, 86, .08), 0 18px 44px -16px rgba(18, 44, 84, .35);
+  border: 1px solid #d4dbe4; box-shadow: 0 8px 24px rgba(18, 44, 84, .18);
 }
 .tray.docked {
-  background: transparent; padding: 0; border-radius: 0;
+  background: transparent; padding: 0; border: none; border-radius: 0;
   -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: none;
 }
 .tray.docked > *:not(.dock-icon) { display: none !important; }
 .dock-icon {
   position: relative; width: 100vw; height: 100vh; cursor: pointer; touch-action: none;
   box-sizing: border-box; padding: 3px; /* 留边距，悬停放大不被窗口裁掉 */
-  filter: drop-shadow(0 6px 14px rgba(18, 44, 84, .38));
 }
 .dock-svg { width: 100%; height: 100%; display: block; pointer-events: none; transition: transform .15s ease; }
 .dock-icon:hover .dock-svg { transform: scale(1.06); }
 .dock-icon:active { cursor: grabbing; }
 .dock-icon:active .dock-svg { transform: scale(.98); }
-.dock-badge {
-  position: absolute; top: 1px; right: 1px; min-width: 16px; height: 16px; padding: 0 4px;
-  box-sizing: border-box; border-radius: 999px; background: #f04438; color: #fff;
-  font-size: 10px; font-weight: 700; line-height: 16px; text-align: center;
-  box-shadow: 0 0 0 2px #fff; pointer-events: none;
-}
 .head { display: flex; align-items: center; justify-content: space-between; padding: 0 4px; cursor: grab; touch-action: none; }
 .head:active { cursor: grabbing; }
 .title { font-size: 13px; font-weight: 600; color: var(--ink, #18273a); letter-spacing: .2px; }
 .title b { color: var(--blue-deep, #1f5fd0); font-size: 15px; margin: 0 2px; font-variant-numeric: tabular-nums; }
 .hbtns { display: flex; gap: 4px; }
 .hbtns button, .foot button, .pvnav button, .tabs button {
-  background: rgba(255, 255, 255, .45); color: var(--ink-2, #4d5d70);
-  box-shadow: inset 0 0 0 1px rgba(28, 52, 86, .14), inset 0 1px 0 rgba(255, 255, 255, .6);
-  border: 0; border-radius: 8px;
+  background: #ffffff; color: var(--ink-2, #4d5d70);
+  border: 1px solid #d4dbe4; border-radius: 9px;
   padding: 4px 9px; font-size: 11px; cursor: pointer; font-family: inherit;
   transition: color .15s ease, background .15s ease, box-shadow .15s ease;
 }
 .hbtns button:hover, .foot button:hover, .pvnav button:hover, .tabs button:hover {
-  color: var(--blue-deep, #1f5fd0); background: rgba(255, 255, 255, .85);
-  box-shadow: inset 0 0 0 1px rgba(46, 124, 246, .32);
+  color: var(--ink, #18273a); background: #f1f4f8;
 }
 button:disabled { opacity: .42; cursor: default; }
 .quick { display: flex; flex-wrap: nowrap; gap: 5px; padding: 0 2px; }
 .quick > button, .qwrap > button {
   flex: 1.15 1 0; min-width: 0; white-space: nowrap; overflow: hidden;
-  background: rgba(255, 255, 255, .45); color: var(--ink-2, #4d5d70);
-  box-shadow: inset 0 0 0 1px rgba(28, 52, 86, .14), inset 0 1px 0 rgba(255, 255, 255, .6);
-  border: 0; border-radius: 8px; padding: 6px 1px; font-size: 11px; cursor: pointer; font-family: inherit;
+  background: #ffffff; color: var(--ink-2, #4d5d70);
+  border: 1px solid #d4dbe4; border-radius: 9px; padding: 6px 1px; font-size: 11px; cursor: pointer; font-family: inherit;
 }
 .quick > button:hover, .qwrap > button:hover {
-  color: var(--blue-deep, #1f5fd0); background: rgba(255, 255, 255, .85);
-  box-shadow: inset 0 0 0 1px rgba(46, 124, 246, .32);
+  color: var(--ink, #18273a); background: #f1f4f8;
 }
-.quick button.rec { color: #fff; font-weight: 600; background: linear-gradient(180deg, rgba(240, 110, 110, .95), rgba(214, 64, 64, .95)); }
+.quick button.rec { color: #fff; font-weight: 600; background: #dc2626; border-color: #dc2626; }
 .qwrap { position: relative; flex: .78 1 0; min-width: 0; display: flex; }
 .qwrap > button { width: 100%; }
 .qmenu {
   position: absolute; top: calc(100% + 4px); left: 0; z-index: 20; min-width: 132px;
   display: flex; flex-direction: column; gap: 2px; padding: 4px;
-  background: rgba(255, 255, 255, .97); border-radius: 10px;
-  box-shadow: 0 12px 28px -10px rgba(18, 44, 84, .4), inset 0 0 0 1px rgba(28, 52, 86, .1);
+  background: #ffffff; border: 1px solid #dfe4ec; border-radius: 12px;
+  box-shadow: 0 8px 24px rgba(18, 44, 84, .18);
 }
 .qmenu.right { left: auto; right: 0; }
 .qmenu.more { min-width: 176px; max-width: 240px; max-height: 264px; overflow-y: auto; }
@@ -1421,8 +2155,7 @@ button:disabled { opacity: .42; cursor: default; }
 .tabs { display: flex; align-items: center; gap: 5px; padding: 0 2px; }
 .tabs button.on {
   color: #fff; font-weight: 600;
-  background: linear-gradient(180deg, rgba(86, 156, 255, .95), rgba(40, 114, 241, .95));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .4), 0 0 0 1px rgba(28, 86, 200, .28);
+  background: #2563eb; border-color: #2563eb;
 }
 .tabs-hint { margin-left: auto; font-size: 10px; color: var(--ink-3, #7f8da0); white-space: nowrap; }
 .tabs-hint.checked-hint { color: #0a8a6d; font-weight: 700; font-size: 11px; }
@@ -1432,7 +2165,7 @@ button:disabled { opacity: .42; cursor: default; }
 .pv-img { max-width: 100%; max-height: 100%; object-fit: contain; pointer-events: none; }
 .pv .dim {
   position: absolute; right: 6px; bottom: 6px; font-size: 10px;
-  background: rgba(255, 255, 255, .82); padding: 1px 5px; border-radius: 6px; color: var(--ink-3, #7f8da0);
+  background: #ffffff; padding: 1px 5px; border-radius: 6px; color: var(--ink-3, #7f8da0);
   font-variant-numeric: tabular-nums;
 }
 .video-ph { text-align: center; color: var(--blue-deep, #1f5fd0); font-size: 15px; font-weight: 600; line-height: 1.7; pointer-events: none; }
@@ -1445,8 +2178,7 @@ button:disabled { opacity: .42; cursor: default; }
 .pvnav { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 5px; font-size: 11px; color: var(--ink-2, #4d5d70); font-variant-numeric: tabular-nums; }
 .pvnav .pri, .foot .pri {
   color: #fff; font-weight: 600;
-  background: linear-gradient(180deg, rgba(86, 156, 255, .95), rgba(40, 114, 241, .95));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .4), 0 0 0 1px rgba(28, 86, 200, .28);
+  background: #2563eb; border-color: #2563eb;
 }
 .pvnav .danger { color: var(--danger-deep, #b94949); font-weight: 600; }
 .grid {
@@ -1464,12 +2196,20 @@ button:disabled { opacity: .42; cursor: default; }
 .card img { width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
 .card .dim {
   position: absolute; right: 4px; bottom: 4px; font-size: 9px;
-  background: rgba(255, 255, 255, .82); padding: 0 4px; border-radius: 5px; color: var(--ink-3, #7f8da0);
+  background: #ffffff; padding: 0 4px; border-radius: 5px; color: var(--ink-3, #7f8da0);
   font-variant-numeric: tabular-nums; pointer-events: none;
 }
 .mini-loading, .pv-loading { color: var(--ink-3, #7f8da0); font-size: 11px; }
 .empty { flex: 1; display: flex; align-items: center; justify-content: center; text-align: center; color: var(--ink-3, #7f8da0); line-height: 1.8; font-size: 11.5px; padding: 0 12px; }
 .foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 0 2px; }
+.pack-menu { border: 1px solid var(--line, #d8e2ef); border-radius: 12px; padding: 8px; display: flex; flex-direction: column; gap: 6px; background: var(--card, rgba(255,255,255,.7)); }
+.pack-menu-title { font-weight: 700; }
+.pack-menu-note { opacity: .75; }
+.pack-menu-btns { display: flex; gap: 6px; }
+.pack-menu-btns button { flex: 1; border: 1px solid var(--line, #d8e2ef); background: transparent; color: inherit; border-radius: 8px; padding: 6px 4px; cursor: pointer; font: inherit; }
+.pack-menu-btns button.on { background: #2563eb; color: #fff; border-color: #2563eb; }
+.pack-menu-btns button:disabled { opacity: .4; cursor: default; }
+.pack-menu-btns button.pri { background: #2563eb; color: #fff; border-color: #2563eb; }
 .hint {
   flex: 1 1 auto; min-width: 0; color: var(--ink-3, #7f8da0); font-size: 10.5px; line-height: 1.3;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -1481,7 +2221,7 @@ button:disabled { opacity: .42; cursor: default; }
 .card-check {
   position: absolute; top: 4px; left: 4px; width: 20px; height: 20px; z-index: 2;
   display: grid; place-items: center; border-radius: 6px;
-  background: rgba(255, 255, 255, .92); cursor: pointer; box-shadow: 0 1px 4px rgba(20, 28, 45, .25);
+  background: #ffffff; cursor: pointer; box-shadow: 0 1px 4px rgba(20, 28, 45, .25);
 }
 .card-check input { width: 14px; height: 14px; cursor: pointer; }
 .card, .pv { touch-action: none; }

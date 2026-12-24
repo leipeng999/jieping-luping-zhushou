@@ -97,15 +97,34 @@ const selectedCount = computed(() => {
   const o = ordered.value;
   return o ? o.hi.i - o.lo.i + 1 : 0;
 });
+// 选中文本组装：同行跨块按块间隙补分隔（间隙大补制表符、贴 Excel 分列；
+// 间隙小补空格），换行才补换行，不再逐块成行把表格单元格拆碎
+function assembleBlocks(items: { b: TextBlock; text: string }[]): string {
+  let out = "";
+  let prev: TextBlock | null = null;
+  for (const { b, text } of items) {
+    if (!text.trim()) continue;
+    if (prev) {
+      const overlap = Math.min(b.y + b.h, prev.y + prev.h) - Math.max(b.y, prev.y);
+      if (overlap > Math.min(b.h, prev.h) * 0.5) {
+        const gap = b.x - (prev.x + prev.w);
+        if (!/[ \t]$/.test(out) && !/^[ \t]/.test(text)) {
+          out += gap > Math.max(28, prev.h * 1.6) ? "\t" : " ";
+        }
+      } else {
+        out += "\n";
+      }
+    }
+    out += text;
+    prev = b;
+  }
+  return out.trim();
+}
 const selectedText = computed(() =>
-  sorted.value
-    .map(({ b }, i) => {
-      const r = blockRange(i);
-      return r ? b.text.slice(r.from, r.to) : "";
-    })
-    .filter((s) => s.trim())
-    .join("\n")
-    .trim(),
+  assembleBlocks(sorted.value.map(({ b }, i) => {
+    const r = blockRange(i);
+    return { b, text: r ? b.text.slice(r.from, r.to) : "" };
+  })),
 );
 
 // 字宽权重：汉字/全角 1，空格 0.32，其余 0.56（与译文估宽共用）
@@ -167,17 +186,22 @@ const translatePlacements = computed<Record<number, Record<string, string>>>(() 
   const H = Math.max(1, props.imgHeight);
   const v = view.value;
   const items: TrRect[] = [];
+  // 行高基准：块高取中位数，整段大块不把译文字号撑大（真机译文巨大占满下方）
+  const hs = props.blocks.filter((b) => b.h > 0).map((b) => b.h).sort((a, c) => a - c);
+  const medianH = hs.length ? hs[Math.floor(hs.length / 2)] : 16;
   props.blocks.forEach((b, i) => {
     const text = (props.translations[i] || "").trim();
     if (!text || b.w <= 0 || b.h <= 0) return;
-    let fs = Math.max(8, b.h * 0.82);
-    // 宽度：至少原文宽，译文长时向右扩（最多整图宽），靠右左移钳制
+    // 译文字号跟原文行高走、只小不大：行高的 0.72，显示封顶 15px 小字
+    const lineH = Math.min(b.h, medianH * 1.25);
+    let fs = Math.min(Math.max(6.5, lineH * 0.72), 15 / Math.max(0.01, v.s));
+    // 宽度：至少原文宽，译文长时有限向右扩（最多原文宽 2 倍+40），靠右左移钳制
     const est = estTextWidth(text, fs) + 10;
-    const width = Math.max(24, Math.min(W, Math.max(b.w, est)));
+    const width = Math.max(24, Math.min(W, Math.max(b.w, Math.min(est, b.w * 2 + 40))));
     const left = Math.max(0, Math.min(b.x, W - width));
     let height = trHeight(text, fs, width);
     const maxH = Math.max(b.h * 1.7, fs * 1.35);
-    const minFs = Math.max(6.5, b.h * 0.4);
+    const minFs = Math.min(fs, Math.max(6, lineH * 0.42));
     while (height > maxH && fs > minFs) { fs *= 0.88; height = trHeight(text, fs, width); }
     const gap = Math.max(2, Math.min(8, b.h * 0.14));
     // 上下相邻原文行（横向重叠）的间隙：译文优先塞进下方间隙，塞不下且上方间隙更大则翻上方
@@ -233,7 +257,7 @@ const translatePlacements = computed<Record<number, Record<string, string>>>(() 
       top: v.top + it.top * v.s + "px",
       width: it.width * v.s + "px",
       minHeight: it.height * v.s + "px",
-      fontSize: Math.max(7, it.fs * v.s) + "px",
+      fontSize: Math.min(15, Math.max(7, it.fs * v.s)) + "px",
     };
   }
   return out;
@@ -326,7 +350,7 @@ function selectAll() {
   emit("selection", selectedText.value);
 }
 async function copySelected() {
-  const t = selectedText.value || sorted.value.map(({ b }) => b.text.trim()).filter(Boolean).join("\n");
+  const t = selectedText.value || assembleBlocks(sorted.value.map(({ b }) => ({ b, text: b.text.trim() })));
   if (!t) return;
   let ok = false;
   try {
@@ -447,7 +471,7 @@ defineExpose({ selectAll, copySelected, selectedText, focusLayer });
   padding: 1px 4px;
   box-sizing: border-box;
   /* 译文在原文正下方：近实白底保清晰，左蓝边与原文区分，便于上下对照 */
-  background: rgba(255, 255, 255, .94);
+  background: #ffffff;
   border-left: 2px solid #2f7cf6;
   color: #0d2c5c;
   z-index: 3;
@@ -465,7 +489,7 @@ defineExpose({ selectAll, copySelected, selectedText, focusLayer });
   max-width: calc(100% - 12px);
   padding: 3px 10px;
   border-radius: 999px;
-  background: rgba(13, 21, 34, .82);
+  background: #0d1522;
   color: #e8eef8;
   font-size: 11px;
   line-height: 1.4;

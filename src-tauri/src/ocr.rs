@@ -61,20 +61,28 @@ fn normalize_ocr_line(s: &str) -> String {
     out
 }
 
-/// 块按阅读顺序排：先行分组（纵向重叠过半同行），行内按 x；
-/// 丢掉无坐标/空文本块（云端偶发 0 坐标块会贴到图左上角误导滑选）
-fn sort_blocks(blocks: &mut Vec<OcrBlock>) {
-    blocks.retain(|b| !b.text.trim().is_empty() && b.w > 0.0 && b.h > 0.0);
+/// 按纵向重叠把块分组为行：分组基准用行内已有块的纵向并集与中位行高，
+/// 避免只拿首块比对时基准漂移（首块偏高/偏低会把下一行吞进来或把本行拆出去）
+fn group_rows(blocks: Vec<OcrBlock>) -> Vec<Vec<OcrBlock>> {
+    let mut blocks: Vec<OcrBlock> = blocks
+        .into_iter()
+        .filter(|b| !b.text.trim().is_empty() && b.w > 0.0 && b.h > 0.0)
+        .collect();
     blocks.sort_by(|a, b| {
         a.y.partial_cmp(&b.y)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
     });
     let mut rows: Vec<Vec<OcrBlock>> = Vec::new();
-    for b in blocks.drain(..) {
-        let same_row = rows.last().and_then(|r: &Vec<OcrBlock>| r.first()).map(|f| {
-            let overlap = (b.y + b.h).min(f.y + f.h) - b.y.max(f.y);
-            overlap > b.h.min(f.h) * 0.5
+    for b in blocks {
+        let same_row = rows.last().map(|r: &Vec<OcrBlock>| {
+            let top = r.iter().map(|x| x.y).fold(f64::MAX, f64::min);
+            let bottom = r.iter().map(|x| x.y + x.h).fold(f64::MIN, f64::max);
+            let mut hs: Vec<f64> = r.iter().map(|x| x.h).collect();
+            hs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let median_h = hs[hs.len() / 2];
+            let overlap = (b.y + b.h).min(bottom) - b.y.max(top);
+            overlap > b.h.min(median_h) * 0.5
         }).unwrap_or(false);
         if same_row {
             rows.last_mut().unwrap().push(b);
@@ -82,24 +90,130 @@ fn sort_blocks(blocks: &mut Vec<OcrBlock>) {
             rows.push(vec![b]);
         }
     }
-    for mut row in rows {
+    for row in &mut rows {
         row.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    rows
+}
+
+/// 块按阅读顺序排：先行分组（纵向重叠过半同行），行内按 x；
+/// 丢掉无坐标/空文本块（云端偶发 0 坐标块会贴到图左上角误导滑选）
+fn sort_blocks(blocks: &mut Vec<OcrBlock>) {
+    let rows = group_rows(std::mem::take(blocks));
+    for row in rows {
         blocks.extend(row);
     }
+}
+
+/// 相邻两块之间该补什么分隔：间隙相对行高判断。
+/// 大间隙多半是表格列间空白，用制表符分列（粘到 Excel 能自动分列）；
+/// 中等间隙补空格；贴紧不加（汉字逐字成词时字间小间隙不能插空格）。
+/// 中英/英中相邻且间隙明显时补空格，避免「BX-202612-001销售部」粘连。
+fn block_separator(prev: &OcrBlock, cur: &OcrBlock, row_h: f64) -> &'static str {
+    let gap = cur.x - (prev.x + prev.w);
+    if gap > row_h * 1.2 {
+        return "\t";
+    }
+    if gap <= 0.0 {
+        return "";
+    }
+    let prev_last = prev.text.trim_end().chars().last();
+    let cur_first = cur.text.trim_start().chars().next();
+    if let (Some(p), Some(c)) = (prev_last, cur_first) {
+        let mixed = (is_cjk(p) && c.is_ascii_alphanumeric())
+            || (p.is_ascii_alphanumeric() && is_cjk(c));
+        if mixed && gap > row_h * 0.08 {
+            return " ";
+        }
+        if is_cjk(p) && is_cjk(c) {
+            // 汉字词之间：小间隙是字距不加，中等以上才算词/列间隔
+            return if gap > row_h * 0.45 { " " } else { "" };
+        }
+    }
+    if gap > row_h * 0.18 {
+        " "
+    } else {
+        ""
+    }
+}
+
+/// 把块组装成全文：同行按列间隙用制表符/空格分隔，行间换行。
+/// 云端逐单元格返回、本地逐词返回时都靠它还原行列，替代简单 join 拆碎表格。
+fn assemble_full_text(blocks: &[OcrBlock]) -> String {
+    let rows = group_rows(blocks.to_vec());
+    let mut lines: Vec<String> = Vec::new();
+    for row in &rows {
+        let mut hs: Vec<f64> = row.iter().map(|x| x.h).collect();
+        hs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let row_h = hs[hs.len() / 2].max(1.0);
+        let mut line = String::new();
+        for (i, b) in row.iter().enumerate() {
+            if i > 0 {
+                line.push_str(block_separator(&row[i - 1], b, row_h));
+            }
+            line.push_str(b.text.trim());
+        }
+        if !line.trim().is_empty() {
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
 }
 
 
 /// 常用汉字（评分用）：认对的中文常用字占比高，乱码多是生僻字/错字
 const COMMON_CJK: &str = "的一是了我不人在他有这个上们来到时大地为子中你说生国年着就那和要她出也得里后自以会家可下而过天去能对小多然于心学么之都好看起发当没成只如事把还用第样道想作种开美总从无情己面最女但现前些所同日手又行意动方期它头经长儿回位分爱老因很给名法间斯知世什两次使身者被高已亲其进此话常与活正感见明问力理尔点文定本条只没结解水名真论处走义各入几口认条平系气题活尔更别打女变四神总何电数安少报才结反受目太量再感建务做接必场件计管期市直德资命山金指克许统区保至队形社便空决治展马科司五基眼书非则听白却界达光放强即像难且权思王象完设式色路记南品住告类求据程何任该各确据新像内";
 
+/// 数字/字母混淆个数：Trave1（词尾 1）、0peration/0ffice（词首 0）、字母-数字-字母。
+/// 合法编号不罚：BX-202612-001 有连字符隔开、2026年是数字接汉字、A1/H264 这类短编号不算。
+fn confusion_count(text: &str) -> usize {
+    let mut n = 0usize;
+    for token in text.split(|c: char| c.is_whitespace()) {
+        let chars: Vec<char> = token.chars().collect();
+        let letters = chars.iter().filter(|c| c.is_ascii_alphabetic()).count();
+        for w in chars.windows(3) {
+            if w[0].is_ascii_alphabetic() && w[1].is_ascii_digit() && w[2].is_ascii_alphabetic() {
+                n += 1;
+            }
+        }
+        if chars.len() >= 3 && chars[0] == '0' && chars[1].is_ascii_alphabetic() {
+            n += 1;
+        }
+        let last = chars.len().saturating_sub(1);
+        if letters >= 3
+            && chars.len() >= 3
+            && (chars[last] == '1' || chars[last] == '0')
+            && chars[last - 1].is_ascii_alphabetic()
+        {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// 常见英文词小奖分：Approved 这类认全的词胜过 pproved 这类缺字母的碎片
+const COMMON_EN: &[&str] = &[
+    "the", "and", "for", "with", "this", "that", "from", "office", "travel", "operation",
+    "approved", "status", "date", "amount", "total", "department", "description", "expense",
+    "report", "name", "type", "number", "item", "price", "quantity", "payment", "invoice",
+];
+
 /// OCR 结果质量评分：多版本预处理各识别一遍，选分数最高的。
-/// 中文常用字加分、乱码符号重罚、孤行单字罚分，避免把乱码当结果。
+/// 中文常用字加分、乱码符号重罚、孤行单字与数字字母混淆罚分，避免把乱码当结果；
+/// 混淆重罚是为了不让二值化版本靠多认几个字、却把 Travel 认成 Trave1 而胜出。
 fn ocr_quality_score(text: &str) -> f64 {
     let mut score = 0.0f64;
+    score -= confusion_count(text) as f64 * 6.0;
+    for token in text.split(|c: char| c.is_whitespace()) {
+        let w = token.trim_matches(|c: char| !c.is_ascii_alphabetic()).to_lowercase();
+        if COMMON_EN.contains(&w.as_str()) {
+            score += 1.5;
+        }
+    }
     for line in text.lines() {
         let t = line.trim();
         if t.chars().count() == 1 {
-            score -= 2.0;
+            score -= 6.0;
         }
         for c in t.chars() {
             if is_cjk(c) {
@@ -121,7 +235,8 @@ fn ocr_quality_score(text: &str) -> f64 {
     score
 }
 
-/// 结果是否差到要提醒用户换引擎：乱码符号多、或要中文却几乎没认出中文
+/// 结果是否差到要提醒用户换引擎（或自动切云）：乱码符号多、数字字母混淆、
+/// 孤立单字碎片行多。正常中英混排（英文列多、汉字少但英文干净）不误判。
 fn ocr_poor_quality(text: &str, want_zh: bool) -> bool {
     let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
     if chars.len() < 4 {
@@ -138,15 +253,28 @@ fn ocr_poor_quality(text: &str, want_zh: bool) -> bool {
     if weird as f64 / chars.len() as f64 > 0.12 {
         return true;
     }
-    if want_zh {
+    // Trave1 / 0peration 这类混淆出现即判差：本机结果有这种错字，值得切云重试
+    if confusion_count(text) >= 1 {
+        return true;
+    }
+    // 孤立单字/双字碎片行占比高：表头被拆碎、逐字成行时触发
+    let lines: Vec<&str> = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    if lines.len() >= 4 {
+        let frag = lines.iter().filter(|l| l.chars().count() <= 2).count();
+        if frag as f64 / lines.len() as f64 > 0.35 {
+            return true;
+        }
+    }
+    if want_zh && chars.len() > 8 {
         let cjk = chars.iter().filter(|c| is_cjk(**c)).count();
-        if chars.len() > 8 && (cjk as f64 / chars.len() as f64) < 0.3 {
+        // 汉字占比低本身不判差（费用表英文列多很正常）；
+        // 同时伴随乱码符号才说明是拿英文引擎硬认中文
+        if (cjk as f64 / chars.len() as f64) < 0.3 && weird > 0 {
             return true;
         }
     }
     false
 }
-
 fn luma(px: &[u8; 4]) -> u8 {
     ((px[0] as u32 * 299 + px[1] as u32 * 587 + px[2] as u32 * 114) / 1000) as u8
 }
@@ -300,20 +428,13 @@ fn parse_cloud_ocr_response(resp: &serde_json::Value) -> Result<(Vec<OcrBlock>, 
         }
     }
     sort_blocks(&mut blocks);
-    let full_text = blocks
-        .iter()
-        .map(|b| b.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    // 云端常逐单元格返回：按行列组装，同一行单元格用制表符分列，不再逐块换行拆碎表格
+    let full_text = assemble_full_text(&blocks);
     Ok((blocks, full_text))
 }
 
-/// 腾讯云通用印刷体识别（GeneralBasicOCR），复用 config.json 里的腾讯云密钥
-fn cloud_ocr_rgba(img: &image::RgbaImage) -> Result<OcrResult, String> {
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
-        return Err("图片尺寸为 0".into());
-    }
+/// 读 config.json 里的腾讯云密钥（只判断非空，不打印、不写日志）；未填返回 None
+fn tencent_cloud_config() -> Option<(String, String, String)> {
     let root = std::fs::read_to_string(crate::app_info::config_path())
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
@@ -331,7 +452,7 @@ fn cloud_ocr_rgba(img: &image::RgbaImage) -> Result<OcrResult, String> {
         .trim()
         .to_string();
     if sid.is_empty() || skey.is_empty() {
-        return Err("未配置腾讯云密钥".into());
+        return None;
     }
     let region = root
         .get("tencentRegion")
@@ -339,11 +460,27 @@ fn cloud_ocr_rgba(img: &image::RgbaImage) -> Result<OcrResult, String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "ap-guangzhou".into());
+    Some((sid, skey, region))
+}
+
+/// 腾讯云密钥是否已填（本机识别差时自动切云的前提）
+fn has_cloud_key() -> bool {
+    tencent_cloud_config().is_some()
+}
+
+/// 腾讯云通用印刷体识别（GeneralBasicOCR），复用 config.json 里的腾讯云密钥
+fn cloud_ocr_rgba(img: &image::RgbaImage) -> Result<OcrResult, String> {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Err("图片尺寸为 0".into());
+    }
+    let (sid, skey, region) = tencent_cloud_config().ok_or("未配置腾讯云密钥")?;
     let mut png = std::io::Cursor::new(Vec::new());
     img.write_to(&mut png, image::ImageFormat::Png)
         .map_err(|e| format!("编码 PNG 失败: {e}"))?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
-    let payload = serde_json::json!({ "ImageBase64": b64 });
+    // zh_rare：官方支持英文、数字、繁体字与生僻字，费用表这类繁简混排更稳（同接口参数，不换高精度版）
+    let payload = serde_json::json!({ "ImageBase64": b64, "LanguageType": "zh_rare" });
     let resp = crate::tc3::post_action(
         "ocr.tencentcloudapi.com",
         "ocr",
@@ -436,7 +573,33 @@ pub fn ocr_image_base64(data_url: String, engine: Option<String>) -> Result<OcrR
             }
         }
     }
-    ocr_rgba(&img, &settings.ocr.lang)
+    // 本机引擎：先本机认；结果判差且腾讯云密钥已填时自动试云端，云端评分更高才采用。
+    // 只在判差时联网，正常本机结果不发云。
+    // 显式指定不切云：arg 与设置值不同（如状态栏测试传 "win"、设置是 cloud）视为显式指定；
+    // arg 为空（覆盖层不传）或与设置值相同（Workbench/小窗传设置值）才允许差时切云。
+    // 设置本身是 win 时测试传 win 无法区分，但测试图识别正常不会判差、不会联网。
+    let local = ocr_rgba(&img, &settings.ocr.lang)?;
+    let arg_norm = engine.as_deref().map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    let setting_norm = settings.ocr.engine.trim().to_lowercase();
+    let from_setting = arg_norm.is_empty() || arg_norm == setting_norm;
+    if !from_setting {
+        return Ok(local);
+    }
+    let lang = settings.ocr.lang.trim();
+    let want_zh = lang.is_empty() || lang.to_lowercase().starts_with("zh");
+    if !ocr_poor_quality(&local.full_text, want_zh) || !has_cloud_key() {
+        return Ok(local);
+    }
+    match cloud_ocr_rgba(&img) {
+        Ok(mut cloud)
+            if ocr_quality_score(&cloud.full_text) > ocr_quality_score(&local.full_text) =>
+        {
+            cloud.note = "本机识别效果差，已自动改用腾讯云识别".into();
+            Ok(cloud)
+        }
+        // 云端失败或不比本机好：保留本机结果与原 note
+        _ => Ok(local),
+    }
 }
 
 #[cfg(windows)]
@@ -514,14 +677,17 @@ fn ocr_rgba(img: &image::RgbaImage, lang: &str) -> Result<OcrResult, String> {
         .map(|t| t.to_string_lossy())
         .unwrap_or_default();
 
-    // 放大到长边约 1800（最多 3 倍）再认：以前 915 宽的图只放大 1.2 倍，字太小认错一片。
+    // 放大到长边约 2600（最多 3 倍）再认：宽表小字也要放大，以前 1800 时宽表不放大、字太小认错一片。
     // 四周加白边，贴边文字不被引擎裁掉；坐标换算时减掉白边。
+    // 放大目标含白边不超过引擎 MaxImageDimension，避免超限识别失败。
+    const PAD: u32 = 24;
     let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).max(64);
+    let fit_dim = max_dim.saturating_sub(PAD * 2).max(64);
     let longest = orig_w.max(orig_h);
-    let scale = if longest > max_dim {
-        max_dim as f64 / longest as f64
+    let scale = if longest > fit_dim {
+        fit_dim as f64 / longest as f64
     } else {
-        (1800.0 / longest as f64).clamp(1.0, 3.0)
+        ((2600.0f64.min(fit_dim as f64)) / longest as f64).clamp(1.0, 3.0)
     };
     let nw = ((orig_w as f64 * scale).round() as u32).max(1);
     let nh = ((orig_h as f64 * scale).round() as u32).max(1);
@@ -530,7 +696,6 @@ fn ocr_rgba(img: &image::RgbaImage, lang: &str) -> Result<OcrResult, String> {
     } else {
         img.clone()
     };
-    const PAD: u32 = 24;
     let pad_white = |src: &image::RgbaImage| -> image::RgbaImage {
         let mut out = image::RgbaImage::from_pixel(
             src.width() + PAD * 2,
@@ -572,14 +737,9 @@ fn ocr_rgba(img: &image::RgbaImage, lang: &str) -> Result<OcrResult, String> {
         let n = lines.Size().unwrap_or(0);
         for i in 0..n {
             let line = lines.GetAt(i).map_err(|e| format!("读取 OCR 文本行失败: {e}"))?;
-            let text = normalize_ocr_line(
-                &line.Text().map(|s| s.to_string_lossy()).unwrap_or_default().trim().to_string(),
-            )
-            .trim()
-            .to_string();
-            if text.is_empty() {
-                continue;
-            }
+            // 逐词生成块（词文本+词框）：保留列间隙信息，组装全文时才能分列，
+            // 图上滑选也更细。以前只取整行文本，列与列粘连成一片。
+            let mut line_blocks: Vec<OcrBlock> = Vec::new();
             let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
             if let Ok(words) = line.Words() {
                 let wn = words.Size().unwrap_or(0);
@@ -590,9 +750,36 @@ fn ocr_rgba(img: &image::RgbaImage, lang: &str) -> Result<OcrResult, String> {
                             y0 = y0.min(r.Y);
                             x1 = x1.max(r.X + r.Width);
                             y1 = y1.max(r.Y + r.Height);
+                            let wtext = normalize_ocr_line(
+                                &word.Text().map(|s| s.to_string_lossy()).unwrap_or_default(),
+                            )
+                            .trim()
+                            .to_string();
+                            if !wtext.is_empty() && r.Width > 0.0 && r.Height > 0.0 {
+                                line_blocks.push(OcrBlock {
+                                    text: wtext,
+                                    x: (((r.X - pad) * inv).max(0.0)) as f64,
+                                    y: (((r.Y - pad) * inv).max(0.0)) as f64,
+                                    w: (r.Width * inv) as f64,
+                                    h: (r.Height * inv) as f64,
+                                });
+                            }
                         }
                     }
                 }
+            }
+            if !line_blocks.is_empty() {
+                blocks.extend(line_blocks);
+                continue;
+            }
+            // 无词信息时回退整行块
+            let text = normalize_ocr_line(
+                &line.Text().map(|s| s.to_string_lossy()).unwrap_or_default().trim().to_string(),
+            )
+            .trim()
+            .to_string();
+            if text.is_empty() {
+                continue;
             }
             let (bx, by, bw, bh) = if x0 <= x1 && y0 <= y1 {
                 (
@@ -615,7 +802,7 @@ fn ocr_rgba(img: &image::RgbaImage, lang: &str) -> Result<OcrResult, String> {
     for variant in &variants {
         match recognize(variant) {
             Ok(blocks) => {
-                let text = blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join("\n");
+                let text = assemble_full_text(&blocks);
                 let score = ocr_quality_score(&text);
                 if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
                     best = Some((score, blocks));
@@ -628,7 +815,7 @@ fn ocr_rgba(img: &image::RgbaImage, lang: &str) -> Result<OcrResult, String> {
         Some((_, b)) => b,
         None => return Err(if last_err.is_empty() { "系统 OCR 识别失败".into() } else { last_err }),
     };
-    let full_text = blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join("\n");
+    let full_text = assemble_full_text(&blocks);
 
     let mut note = String::new();
     if want_zh && !recognizer_tag.is_empty() && !recognizer_tag.to_lowercase().starts_with("zh") {
@@ -736,6 +923,64 @@ mod tests {
         let err = serde_json::json!({"Response":{"Error":{"Code":"FailedOperation.UnOpenError","Message":"not opened"}}});
         let e = parse_cloud_ocr_response(&err).unwrap_err();
         assert!(e.contains("FailedOperation.UnOpenError"));
+    }
+
+    fn blk(text: &str, x: f64, y: f64, w: f64, h: f64) -> OcrBlock {
+        OcrBlock { text: text.into(), x, y, w, h }
+    }
+
+    #[test]
+    fn assemble_separates_table_columns_with_tabs() {
+        // 费用表式逐单元格块：同行大间隙分列，不粘连、不逐块换行
+        let blocks = vec![
+            blk("BX-202612-001", 0.0, 0.0, 110.0, 20.0),
+            blk("销售部", 160.0, 0.0, 60.0, 20.0),
+            blk("辦公費", 280.0, 0.0, 60.0, 20.0),
+            blk("Office", 400.0, 0.0, 55.0, 20.0),
+            blk("Approved", 520.0, 0.0, 80.0, 20.0),
+            blk("BX-202612-002", 0.0, 30.0, 110.0, 20.0),
+            blk("销售部", 160.0, 30.0, 60.0, 20.0),
+        ];
+        let text = assemble_full_text(&blocks);
+        assert_eq!(
+            text,
+            "BX-202612-001\t销售部\t辦公費\tOffice\tApproved\nBX-202612-002\t销售部"
+        );
+    }
+
+    #[test]
+    fn assemble_keeps_cjk_words_tight_and_spaces_english() {
+        // 汉字逐字成词：字间小间隙不插空格；英文词间补空格；中英相邻补空格
+        let blocks = vec![
+            blk("销", 0.0, 0.0, 20.0, 20.0),
+            blk("售", 22.0, 0.0, 20.0, 20.0),
+            blk("部", 44.0, 0.0, 20.0, 20.0),
+            blk("Hello", 0.0, 30.0, 50.0, 20.0),
+            blk("OCR", 58.0, 30.0, 35.0, 20.0),
+            blk("2026", 0.0, 60.0, 45.0, 20.0),
+            blk("年", 49.0, 60.0, 20.0, 20.0),
+        ];
+        assert_eq!(assemble_full_text(&blocks), "销售部\nHello OCR\n2026 年");
+    }
+
+    #[test]
+    fn score_penalizes_digit_letter_confusion() {
+        assert!(ocr_quality_score("Travel Office Operation Approved")
+            > ocr_quality_score("Trave1 0ffice 0peration pproved"));
+        assert_eq!(confusion_count("Trave1 0ffice 0peration"), 3);
+        // 合法编号不罚
+        assert_eq!(confusion_count("BX-202612-001 2026年 A1 H264 v0.6.1"), 0);
+    }
+
+    #[test]
+    fn poor_quality_flags_confusion_and_fragments_not_mixed_table() {
+        assert!(ocr_poor_quality("BX-202612-001\t销售部\tTrave1\t0ffice", true));
+        assert!(ocr_poor_quality("费\n用\n类\n别\n日\n期", true));
+        // 正常中英混排费用表：英文列多但干净，不判差
+        assert!(!ocr_poor_quality(
+            "BX-202612-001\t销售部\t辦公費\tOffice\tApproved\nBX-202612-002\t市场部\t差旅費\tTravel\tApproved",
+            true
+        ));
     }
 
     /// 联网实测：腾讯云 OCR（默认忽略）：cargo test live_cloud_ocr -- --ignored --nocapture

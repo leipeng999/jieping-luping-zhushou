@@ -290,6 +290,30 @@ pub fn read_image_base64(path: String) -> Result<String, String> {
     Ok(format!("data:{};base64,{}", mime, b64))
 }
 
+/// 读取图片并在后端缩成小图（JPEG）返回 data URL，专供各处缩略图。
+/// 原先缩略图直接读原图 base64：右侧预览启动加载前 60 张原图常驻渲染进程，
+/// 是内存大头。max_dim 为最长边像素（默认 360，上限 1024）。
+#[tauri::command(async)]
+pub fn read_thumb_base64(path: String, max_dim: Option<u32>) -> Result<String, String> {
+    let max_dim = max_dim.unwrap_or(360).clamp(64, 1024);
+    let img = image::open(&path).map_err(|e| format!("读取图片失败: {}", e))?;
+    let thumb = if img.width() > max_dim || img.height() > max_dim {
+        img.thumbnail(max_dim, max_dim)
+    } else {
+        img
+    };
+    // JPEG 不支持透明：先铺白底再叠图，避免透明区变黑
+    let rgba = thumb.to_rgba8();
+    let mut bg = image::RgbaImage::from_pixel(rgba.width(), rgba.height(), image::Rgba([255, 255, 255, 255]));
+    image::imageops::overlay(&mut bg, &rgba, 0, 0);
+    let rgb = image::DynamicImage::ImageRgba8(bg).to_rgb8();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 80);
+    enc.encode_image(&rgb).map_err(|e| format!("缩略图编码失败: {}", e))?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
+    Ok(format!("data:image/jpeg;base64,{}", b64))
+}
+
 /// 把画布 PNG（data URL）真写进系统剪贴板：临时落盘 → PowerShell STA 调 Clipboard.SetImage → 删临时文件
 #[tauri::command]
 pub fn copy_image_to_clipboard(data_url: String) -> Result<String, String> {

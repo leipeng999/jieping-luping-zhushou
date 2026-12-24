@@ -631,7 +631,7 @@ pub fn set_content_protection(app: tauri::AppHandle, enabled: bool) -> Result<bo
     Ok(enabled)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_settings() -> Result<AppSettings, String> {
     Ok(get_settings_in(&config_path()))
 }

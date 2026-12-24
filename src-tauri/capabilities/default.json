@@ -12,7 +12,9 @@
     "recordbar",
     "longbar",
     "pin*",
-    "regionpreview"
+    "regionpreview",
+    "pinlock*",
+    "regionframe"
   ],
   "permissions": [
     "core:default",
@@ -36,6 +38,8 @@
     "core:window:allow-current-monitor",
     "core:window:allow-cursor-position",
     "core:window:allow-outer-size",
-    "core:window:allow-is-visible"
+    "core:window:allow-is-visible",
+    "core:window:allow-destroy",
+    "core:window:allow-set-theme"
   ]
 }

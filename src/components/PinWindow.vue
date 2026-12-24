@@ -24,6 +24,11 @@ const barMsgKind = ref<FeedbackKind>("info");
 const imgEl = ref<HTMLImageElement | null>(null);
 let imgW = 0;
 let imgH = 0;
+// 长图模式（高/宽>2.2）：按窗口宽度可读显示、纵向滚动看局部，
+// 不再整张塞进窗口高度（字全糊根源）。zoom=1 为贴合窗宽，
+// Ctrl+滚轮在 0.4..3 间缩放图片宽度，普通滚轮滚动。
+const longMode = ref(false);
+const longZoom = ref(1);
 let msgTimer: ReturnType<typeof setTimeout> | null = null;
 // 窗口位置/缩放缓存（逻辑像素）：拖西/北边和滚轮锚点要用，避免每次 IPC 查询拖慢跟手
 let posX = 0;
@@ -152,6 +157,13 @@ let wheelW = 0;
 let wheelTimer: ReturnType<typeof setTimeout> | null = null;
 function onWheel(e: WheelEvent) {
   if (locked.value) return;
+  if (longMode.value) {
+    if (!e.ctrlKey) return; // 普通滚轮：原生纵向滚动看长图局部
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+    longZoom.value = Math.min(3, Math.max(0.4, longZoom.value * factor));
+    return;
+  }
   e.preventDefault();
   if (!imgW || !imgH) return;
   const curW = wheelW || window.innerWidth;
@@ -203,6 +215,24 @@ function onHandleMove(e: PointerEvent) {
   if (!drag) return;
   const dx = e.screenX - drag.startScreenX;
   const dy = e.screenY - drag.startScreenY;
+  if (longMode.value) {
+    // 长图拖边：宽高独立改（宽决定字大小、高决定看多少），图片按
+    // 新窗宽重排、始终从原图重采样，拉大不糊、拉小可滚动
+    const maxW = bounds ? bounds.w : 1600;
+    const maxH = bounds ? bounds.h : 1200;
+    let w = drag.startW;
+    let h = drag.startH;
+    if (drag.dir.includes("e")) w = drag.startW + dx;
+    if (drag.dir.includes("w")) w = drag.startW - dx;
+    if (drag.dir.includes("s")) h = drag.startH + dy;
+    if (drag.dir.includes("n")) h = drag.startH - dy;
+    w = Math.min(maxW, Math.max(240, w));
+    h = Math.min(maxH, Math.max(200, h));
+    const x = drag.dir.includes("w") ? drag.startPosX + (drag.startW - w) : null;
+    const y = drag.dir.includes("n") ? drag.startPosY + (drag.startH - h) : null;
+    applyWindow(w, h, x ?? (y !== null ? drag.startPosX : null), y ?? (x !== null ? drag.startPosY : null));
+    return;
+  }
   const hasX = drag.dir.includes("e") || drag.dir.includes("w");
   const hasY = drag.dir.includes("n") || drag.dir.includes("s");
   // 先算候选宽：横向拖动按 dx，纯纵向按 dy 换算，拖角取变化大的一边
@@ -275,6 +305,8 @@ function applyMove(x: number, y: number) {
 function onDown(e: PointerEvent) {
   if (locked.value) return;
   if ((e.target as HTMLElement).closest(".pin-bar, .pin-handle")) return;
+  // 长图滚动条区域不抢拖动，让原生滚动条能拖
+  if (longMode.value && e.clientX > window.innerWidth - 16) return;
   if (e.button !== 0) return;
   e.preventDefault();
   (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -321,6 +353,8 @@ function onImgLoad(e: Event) {
   const img = e.target as HTMLImageElement;
   imgW = img.naturalWidth || 0;
   imgH = img.naturalHeight || 0;
+  longMode.value = imgW > 0 && imgH / imgW > 2.2;
+  if (longMode.value) say("长图贴图：滚轮滚动看，Ctrl+滚轮缩放，拖边改大小");
 }
 onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
@@ -356,6 +390,7 @@ onUnmounted(() => {
 <template>
   <div
     class="pin"
+    :class="{ long: longMode }"
     @pointerdown="onDown"
     @pointermove="onMove"
     @pointerup="onUp"
@@ -364,14 +399,14 @@ onUnmounted(() => {
     @mouseenter="showBar = !locked"
     @mouseleave="showBar = false"
     @dblclick="onDblClick"
-    :title="locked ? '已锁定：鼠标穿透，点正中间小锁解锁' : '拖动移动 · 拖边/滚轮缩放（保持比例） · 双击或 Esc 关闭'"
+    :title="locked ? '已锁定：鼠标穿透，点正中间小锁解锁' : longMode ? '长图：滚轮滚动 · Ctrl+滚轮缩放 · 拖动移动 · 拖边改大小 · 双击或 Esc 关闭' : '拖动移动 · 拖边/滚轮缩放（保持比例） · 双击或 Esc 关闭'"
   >
     <img
       v-if="src"
       ref="imgEl"
       :src="src"
       class="pin-img"
-      :style="{ opacity }"
+      :style="longMode ? { opacity, width: `${longZoom * 100}%` } : { opacity }"
       draggable="false"
       alt="贴图"
       @load="onImgLoad"
@@ -430,6 +465,19 @@ onUnmounted(() => {
   user-select: none;
   font-family: var(--font, "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif);
 }
+/* 长图：容器纵向滚动，图片按窗宽（或 Ctrl+滚轮缩放宽）显示、高度自适应，
+   文字保持可读尺寸，不整张压进窗口高度 */
+.pin.long {
+  overflow-y: auto;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.pin.long .pin-img {
+  position: relative;
+  width: 100%;
+  height: auto;
+  object-fit: unset;
+}
 .pin-img {
   position: absolute;
   top: 0;
@@ -441,6 +489,10 @@ onUnmounted(() => {
   object-fit: contain;
   pointer-events: none;
 }
+/* 长图滚动时工具条/拖边柄固定在窗口上，不随内容滚走 */
+.pin.long .pin-bar,
+.pin.long .pin-feedback,
+.pin.long .pin-handle { position: fixed; }
 /* 自绘拖边柄：边 8px、角 16px，悬停时角上露淡淡标记提示可拉 */
 .pin-handle {
   position: absolute;
@@ -475,7 +527,7 @@ onUnmounted(() => {
   box-sizing: border-box;
   text-align: center;
   color: #e8eef8;
-  background: rgba(13, 21, 34, .88);
+  background: #0d1522;
   font-size: 13px;
 }
 .pin-bar {
@@ -489,7 +541,7 @@ onUnmounted(() => {
   max-width: calc(100% - 12px);
   padding: 4px 8px;
   border-radius: 999px;
-  background: rgba(13, 21, 34, .88);
+  background: #0d1522;
   color: #e8eef8;
   font-size: 11px;
   cursor: default;
@@ -505,7 +557,7 @@ onUnmounted(() => {
   padding: 4px 8px;
   white-space: nowrap;
 }
-.pin-bar button:hover { background: rgba(46, 124, 246, .85); }
+.pin-bar button:hover { background: #2e7cf6; }
 .pin-bar input[type="range"] { width: 64px; accent-color: #2e7cf6; }
 .pin-lock { display: inline-flex; align-items: center; gap: 3px; }
 .pin-feedback { bottom: 6px; max-width: calc(100% - 12px); }
@@ -516,5 +568,5 @@ onUnmounted(() => {
   padding: 0 !important;
   border-radius: 50% !important;
 }
-.pin-close:hover { background: rgba(212, 92, 92, .85) !important; }
+.pin-close:hover { background: #d45c5c !important; }
 </style>

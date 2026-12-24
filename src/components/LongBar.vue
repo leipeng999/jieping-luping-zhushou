@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, emitTo } from "@tauri-apps/api/event";
+import { listen, emit } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 // 长截图控制悬浮条：独立小窗 longbar，置顶/半透明/可拖动，
 // 后端已开内容保护（WDA_EXCLUDEFROMCAPTURE），不进抓帧画面。
 // 状态以 long_bar_status 轮询为准（窗口刚建可能错过事件），
-// long-bar-state 事件做即时更新；按钮动作 emit 给主窗处理采集循环。
-// 方向按钮只在暂停时可用：暂停后换方向再继续，即中途换向（如向下接完再向左）。
+// long-bar-state 事件做即时更新；按钮动作广播 long-bar-control，小窗常驻采集接（主窗兜底）。
+// 桌面只出两钮：暂停（继续）/ 完成（QQ 式自动截）；换方向撤下明面，手动方向在更多菜单备用；取消按 Esc。
 
 type ScrollDir = "up" | "down" | "left" | "right";
 interface BarStatus {
@@ -17,9 +17,10 @@ interface BarStatus {
   paused: boolean;
   direction: ScrollDir;
   message: string;
+  height?: number;
 }
 
-const status = ref<BarStatus>({ count: 0, total: 12, paused: false, direction: "down", message: "" });
+const status = ref<BarStatus>({ count: 0, total: 12, paused: false, direction: "down", message: "", height: 0 });
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let unlistenState: (() => void) | null = null;
 
@@ -30,6 +31,15 @@ const DIRS: { id: ScrollDir; arrow: string; label: string }[] = [
   { id: "right", arrow: "→", label: "向右" },
 ];
 const dirArrow = computed(() => DIRS.find((d) => d.id === status.value.direction)?.arrow || "↓");
+// 人话提示常驻显示（2026-12-24 真机：控制条没提示怎么终止）
+const hint = computed(() => {
+  const m = status.value.message || "";
+  if (m.includes("手动")) return "手动模式：自己滚动页面 · Enter 结束 · Esc 取消";
+  if (m.includes("移出选区")) return "已暂停（鼠标移出选区），移回继续 · Enter 结束 · Esc 取消";
+  if (status.value.paused) return "已暂停 · Enter 结束出图 · Esc 取消";
+  return "鼠标移出选区暂停，移回继续 · Enter 结束 · Esc 取消";
+});
+const dirMenu = ref(false);
 
 async function refresh() {
   try {
@@ -42,18 +52,31 @@ function send(action: string, direction?: ScrollDir) {
   if (action === "pause") status.value = { ...status.value, paused: true, message: "已暂停，可手动滚动或换方向" };
   else if (action === "resume") status.value = { ...status.value, paused: false, message: "" };
   else if (action === "dir" && direction) status.value = { ...status.value, direction };
-  emitTo("main", "long-bar-control", { action, direction }).catch(() => { /* ignore */ });
+  emit("long-bar-control", { action, direction }).catch(() => { /* ignore */ });
 }
 
 function onBtn(e: MouseEvent, action: string, direction?: ScrollDir) {
   (e.currentTarget as HTMLElement | null)?.blur();
   send(action, direction);
 }
+function onDirMenu(e: MouseEvent) {
+  (e.currentTarget as HTMLElement | null)?.blur();
+  if (!status.value.paused) send("pause");
+  dirMenu.value = !dirMenu.value;
+}
+function onPickDir(e: MouseEvent, d: ScrollDir) {
+  (e.currentTarget as HTMLElement | null)?.blur();
+  dirMenu.value = false;
+  send("dir", d);
+}
 
 function onKeydown(e: KeyboardEvent) {
   if (e.key === " " || e.code === "Space") {
     e.preventDefault();
     send(status.value.paused ? "resume" : "pause");
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    send("stop"); // Enter 结束滚动，进微调
   } else if (e.key === "Escape") {
     e.preventDefault();
     send("cancel");
@@ -86,45 +109,21 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div
-    class="lb"
-    :class="{ paused: status.paused }"
-    role="toolbar"
-    aria-label="长截图控制"
-    @mousedown="onDragStart"
-  >
+  <div class="lb" :class="{ paused: status.paused }" role="toolbar" aria-label="长截图控制" @mousedown="onDragStart">
     <span class="lb-dot" aria-hidden="true"></span>
-    <span class="lb-count" :title="status.message || (status.paused ? '已暂停' : '采集中')">
-      已抓 {{ status.count }}/{{ status.total }} 屏 {{ dirArrow }}
-    </span>
-    <span v-if="status.message" class="lb-msg">{{ status.message }}</span>
-    <span class="lb-dirs" role="group" aria-label="滚动方向（暂停后可换）">
-      <button
-        v-for="d in DIRS"
-        :key="d.id"
-        class="lb-dir"
-        :class="{ on: status.direction === d.id }"
-        :disabled="!status.paused"
-        :title="status.paused ? `换成${d.label}滚动，点继续后生效` : '先暂停，才能换方向'"
-        @click="onBtn($event, 'dir', d.id)"
-      >{{ d.arrow }}</button>
-    </span>
-    <button
-      class="lb-btn"
-      :title="status.paused ? '继续自动滚动采集（空格）' : '暂停：停止滚动和抓帧，可手动滚动页面（空格）'"
-      @click="onBtn($event, status.paused ? 'resume' : 'pause')"
-    >
-      <svg v-if="!status.paused" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M7 5h4v14H7zM13 5h4v14h-4z" fill="currentColor" /></svg>
-      <svg v-else viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor" /></svg>
-      <span>{{ status.paused ? "继续" : "暂停" }}</span>
-    </button>
-    <button class="lb-btn lb-stop" title="停止采集，已抓的屏直接拼接" @click="onBtn($event, 'stop')">
-      <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" /></svg>
-      <span>停止拼接</span>
-    </button>
-    <button class="lb-btn lb-cancel" title="取消长截图，不拼接（Esc）" @click="onBtn($event, 'cancel')">
-      <span>取消</span>
-    </button>
+    <span class="lb-count" :title="status.message || (status.paused ? '已暂停' : '采集中')">已抓 {{ status.count }} 屏 {{ dirArrow }}<template v-if="status.height"> · 高 {{ status.height }}px</template></span>
+    <span class="lb-msg" :title="hint">{{ hint }}</span>
+    <template>
+      <button class="lb-btn" :title="status.paused ? '继续自动滚动采集（空格）' : '暂停：停止滚动和抓帧，可手动滚动页面（空格）'" @click="onBtn($event, status.paused ? 'resume' : 'pause')">
+        <svg v-if="!status.paused" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M7 5h4v14H7zM13 5h4v14h-4z" fill="currentColor" /></svg>
+        <svg v-else viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor" /></svg>
+        <span>{{ status.paused ? "继续" : "暂停" }}</span>
+      </button>
+      <button class="lb-btn lb-stop" title="完成：结束滚动进微调（Enter）；取消按 Esc" @click="onBtn($event, 'stop')">
+        <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
+        <span>完成</span>
+      </button>
+    </template>
   </div>
 </template>
 
@@ -138,7 +137,7 @@ onUnmounted(() => {
   padding: 0 12px;
   box-sizing: border-box;
   border-radius: 999px;
-  background: linear-gradient(180deg, #232f47, #141c2c);
+  background: #182338;
   border: 1px solid rgba(255, 255, 255, 0.18);
   /* 实色胶囊不用毛玻璃：透明加毛玻璃加内容保护抓帧变黑框 */
   color: #eef3fb;
@@ -179,7 +178,7 @@ onUnmounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   font-size: 12px;
-  color: #ffd479;
+  color: #c9d6ee;
 }
 .lb-dirs {
   flex: 0 0 auto;
@@ -225,10 +224,10 @@ onUnmounted(() => {
 }
 .lb-btn:hover { background: rgba(255, 255, 255, 0.20); }
 .lb-stop {
-  background: rgba(47, 123, 255, 0.88);
+  background: #2f7bff;
   border-color: rgba(255, 255, 255, 0.22);
   font-weight: 600;
 }
-.lb-stop:hover { background: rgba(47, 123, 255, 1); }
-.lb-cancel { padding: 0 10px; color: #ffb3b5; }
+.lb-stop:hover { background: #1f6ae0; }
+.lb-btn.on { background: #2f7bff; font-weight: 700; }
 </style>

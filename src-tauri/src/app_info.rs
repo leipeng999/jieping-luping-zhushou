@@ -203,6 +203,11 @@ fn sanitize_log(s: &str) -> String {
 }
 
 pub fn write_log(level: &str, module: &str, message: &str) {
+    // 多线程同时写日志（小窗轮询失败、后端命令失败、窗口建毁）必须串行：
+    // 无锁时滚动截断与追加会互相踩，错误行可能被截掉或交错，正是
+    // 2026-12-24 真机失败在 app.log 里查不到的原因之一。锁中毒也恢复继续写。
+    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = log_path();
     // 滚动：超上限保留后半段
     if let Ok(meta) = fs::metadata(&path) {
@@ -221,7 +226,28 @@ pub fn write_log(level: &str, module: &str, message: &str) {
     }
 }
 
-#[tauri::command]
+/// 限频日志：同一 key 在 interval_sec 内只写一次，防轮询失败刷屏把
+/// 真正的第一条错误滚出日志。key 用固定字符串（如 "list_batch"）。
+pub fn write_log_rate_limited(key: &str, interval_sec: u64, level: &str, module: &str, message: &str) {
+    static LAST: std::sync::Mutex<Option<std::collections::HashMap<String, std::time::Instant>>> =
+        std::sync::Mutex::new(None);
+    let now = std::time::Instant::now();
+    {
+        let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let map = g.get_or_insert_with(Default::default);
+        if let Some(t) = map.get(key) {
+            if now.duration_since(*t).as_secs() < interval_sec {
+                return;
+            }
+        }
+        map.insert(key.to_string(), now);
+    }
+    write_log(level, module, message);
+}
+
+// async：前端报错落日志不能再走主线程同步命令——主线程/窗口正出问题时
+// 同步命令自己先失败，错误永远记不下来（2026-12-24 真机无记录）。
+#[tauri::command(async)]
 pub fn write_app_log(level: String, module: String, message: String) {
     write_log(&level, &module, &message);
 }

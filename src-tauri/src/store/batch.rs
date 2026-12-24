@@ -44,16 +44,86 @@ fn items_dir(dir: &Path) -> PathBuf {
     d
 }
 
+// 批次索引全局锁：list_batch(同步命令,主线程) 与删除/撤销等异步命令会并发
+// 读写 batch.json。旧版无锁+直接覆盖写，读者可能读到写一半的文件，
+// 解析失败被当成空批次返回，小窗图片整表闪没、下一轮又恢复。
+static BATCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn batch_lock() -> std::sync::MutexGuard<'static, ()> {
+    BATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 读索引：文件不存在=真空；文件在但为空/解析失败=报错，绝不冒充空批次
+/// （前端收到错误会保留现有列表，收到空数组却会把小窗清空）。
+/// Windows 上原子改名替换的瞬间、杀毒/同步软件短暂占用时，读会报
+/// sharing violation（os error 32）或读到空文件：这类瞬时错误先在后端
+/// 隔 60/180ms 重读两次再报错，不把一次占用放大成前端红条。
+fn load_in_checked(dir: &Path) -> Result<Vec<BatchItem>, String> {
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(if attempt == 1 { 60 } else { 180 }));
+        }
+        match fs::read_to_string(dir.join(BATCH_FILE)) {
+            Ok(s) => {
+                if s.trim().is_empty() {
+                    last_err = "批次索引文件为空（可能正被写入）".into();
+                    continue;
+                }
+                match serde_json::from_str(&s) {
+                    Ok(items) => return Ok(items),
+                    Err(e) => last_err = format!("批次索引解析失败: {}", e),
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => last_err = format!("读取批次索引失败: {}", e),
+        }
+    }
+    Err(last_err)
+}
+
 fn load_in(dir: &Path) -> Vec<BatchItem> {
-    fs::read_to_string(dir.join(BATCH_FILE))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    load_in_checked(dir).unwrap_or_default()
 }
 
 fn save_in(dir: &Path, items: &[BatchItem]) -> Result<(), String> {
     let s = serde_json::to_string_pretty(items).map_err(|e| e.to_string())?;
-    fs::write(dir.join(BATCH_FILE), s).map_err(|e| format!("写入批次索引失败: {}", e))
+    // 原子写：先写临时文件再改名替换，读者永远只看到完整旧版或完整新版，
+    // 不会读到截断一半的 batch.json。
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".batch.json.tmp-{}-{}", std::process::id(), seq));
+    fs::write(&tmp, &s).map_err(|e| format!("写入批次索引失败: {}", e))?;
+    // Windows 改名替换：目标正被读者/杀毒占用时 rename 直接失败
+    // （os error 5/32）。先隔 60/180ms 重试改名；仍失败再兜底直接写
+    // 目标文件——宁可短暂非原子，也不能让索引永远写不进去、每次自愈
+    // 都重复判定 changed。直接写失败才真报错，并把英文原文记日志。
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(if attempt == 1 { 60 } else { 180 }));
+        }
+        match fs::rename(&tmp, dir.join(BATCH_FILE)) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    match fs::write(dir.join(BATCH_FILE), &s) {
+        Ok(()) => {
+            crate::app_info::write_log_rate_limited(
+                "batch-save-rename", 60, "警告", "批次",
+                &format!("batch.json 原子改名失败已直接写入兜底: {}", last_err),
+            );
+            Ok(())
+        }
+        Err(e) => {
+            crate::app_info::write_log_rate_limited(
+                "batch-save", 60, "错误", "批次",
+                &format!("batch.json 写入失败 rename={} direct={}", last_err, e),
+            );
+            Err(format!("写入批次索引失败: {}", e))
+        }
+    }
 }
 
 
@@ -127,18 +197,28 @@ fn add_in(
     kind: &str,
     original: bool,
 ) -> Result<BatchItem, String> {
+    // 复制文件/抽帧/做缩略图都不占批次锁：旧版全程持锁，视频抽帧
+    // ffmpeg 一慢，小窗 3 秒轮询的 list_batch 就排队等锁，表现为
+    // 列表读不到。锁只护最后读-改-写索引这一小段。
     let src_path = Path::new(src);
     if !src_path.exists() {
         return Err(format!("源文件不存在: {}", src));
     }
-    let mut items = load_in(dir);
-    let ts = chrono::Local::now().timestamp_millis();
-    let mut id = format!("b_{}", ts);
-    let mut seq = 0;
-    while items.iter().any(|x| x.id == id) {
-        seq += 1;
-        id = format!("b_{}_{}", ts, seq);
+    // 同一源文件只入批次一次：录屏停止后端先入批，前端事件再入时
+    // 直接返回已有项，不复制第二份、不在小窗出现两条。
+    {
+        let _guard = batch_lock();
+        if let Some(existing) = load_in(dir)
+            .into_iter()
+            .find(|i| i.source == src && Path::new(&i.path).exists())
+        {
+            return Ok(existing);
+        }
     }
+    static ADD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ts = chrono::Local::now().timestamp_millis();
+    let seq = ADD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = format!("b_{}_{}_{}", ts, std::process::id(), seq);
     // 保留源文件扩展名：图片 png、录屏 mp4 等，拖出落地才是正确类型
     let ext = src_path
         .extension()
@@ -168,6 +248,17 @@ fn add_in(
         duration_sec,
         original,
     };
+    let _guard = batch_lock();
+    let mut items = load_in_checked(dir)?;
+    if let Some(existing) = items
+        .iter()
+        .find(|i| i.source == src && Path::new(&i.path).exists())
+    {
+        let existing = existing.clone();
+        drop(_guard);
+        let _ = fs::remove_file(&dst);
+        return Ok(existing);
+    }
     items.push(item.clone());
     save_in(dir, &items)?;
     Ok(item)
@@ -212,7 +303,8 @@ fn remove_in(dir: &Path, id: &str) -> Result<StoreResult, String> {
 
 /// 批量删除：删原文件+批次副本+历史记录，返回实际删除项数
 fn remove_many_in(dir: &Path, ids: &[String]) -> Result<StoreResult, String> {
-    let mut items = load_in(dir);
+    let _guard = batch_lock();
+    let mut items = load_in_checked(dir)?;
     let mut removed = 0usize;
     for id in ids {
         if let Some(pos) = items.iter().position(|x| &x.id == id) {
@@ -236,8 +328,16 @@ pub(crate) fn remove_by_source_paths(paths: &[String]) {
     if paths.is_empty() {
         return;
     }
+    let _guard = batch_lock();
     let dir = batch_dir();
-    let mut items = load_in(&dir);
+    // 读失败绝不拿空表继续写回（会把整个批次索引冲掉）
+    let mut items = match load_in_checked(&dir) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::app_info::write_log_rate_limited("batch-load", 60, "错误", "批次", &e);
+            return;
+        }
+    };
     let before = items.len();
     let batch_roots = vec![dir.join("items"), dir.join("thumbs")];
     items.retain(|it| {
@@ -257,7 +357,8 @@ pub(crate) fn remove_by_source_paths(paths: &[String]) {
 }
 
 fn clear_in(dir: &Path) -> Result<StoreResult, String> {
-    let items = load_in(dir);
+    let _guard = batch_lock();
+    let items = load_in_checked(dir)?;
     let n = items.len();
     // 清空只清批次副本，不删原文件（与单删/批量删区分，防误清）
     let batch_roots = vec![dir.join("items"), dir.join("thumbs")];
@@ -273,6 +374,7 @@ fn clear_in(dir: &Path) -> Result<StoreResult, String> {
 
 /// 按 id 取完整批次项（删除进暂存前留底）
 pub(crate) fn items_by_ids(ids: &[String]) -> Vec<BatchItem> {
+    let _guard = batch_lock();
     load_in(&batch_dir())
         .into_iter()
         .filter(|i| ids.iter().any(|x| x == &i.id))
@@ -282,6 +384,7 @@ pub(crate) fn items_by_ids(ids: &[String]) -> Vec<BatchItem> {
 /// 按原文件路径取批次项（历史删原文件时连带清引用）
 pub(crate) fn items_by_sources(paths: &[String]) -> Vec<BatchItem> {
     if paths.is_empty() { return Vec::new(); }
+    let _guard = batch_lock();
     load_in(&batch_dir())
         .into_iter()
         .filter(|i| !i.source.is_empty() && paths.iter().any(|p| p == &i.source))
@@ -291,8 +394,15 @@ pub(crate) fn items_by_sources(paths: &[String]) -> Vec<BatchItem> {
 /// 只从索引移除不动文件（文件已进暂存区）
 /// 改名后同步批次索引：source（及 path 若恰为原文件）指向新路径，小窗不指向旧名
 pub(crate) fn rename_source(old_path: &str, new_path: &str) {
+    let _guard = batch_lock();
     let dir = batch_dir();
-    let mut items = load_in(&dir);
+    let mut items = match load_in_checked(&dir) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::app_info::write_log_rate_limited("batch-load", 60, "错误", "批次", &e);
+            return;
+        }
+    };
     let mut changed = false;
     for it in items.iter_mut() {
         if it.source == old_path {
@@ -311,17 +421,34 @@ pub(crate) fn rename_source(old_path: &str, new_path: &str) {
 
 pub(crate) fn remove_items_from_index(ids: &[String]) {
     if ids.is_empty() { return; }
+    let _guard = batch_lock();
     let dir = batch_dir();
-    let mut items = load_in(&dir);
+    let mut items = match load_in_checked(&dir) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::app_info::write_log_rate_limited("batch-load", 60, "错误", "批次", &e);
+            return;
+        }
+    };
+    let before = items.len();
     items.retain(|i| !ids.iter().any(|x| x == &i.id));
-    let _ = save_in(&dir, &items);
+    if items.len() != before {
+        let _ = save_in(&dir, &items);
+    }
 }
 
 /// 撤销删除：恢复批次项（已存在则忽略）
 pub(crate) fn restore_items(records: &[BatchItem]) {
     if records.is_empty() { return; }
+    let _guard = batch_lock();
     let dir = batch_dir();
-    let mut items = load_in(&dir);
+    let mut items = match load_in_checked(&dir) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::app_info::write_log_rate_limited("batch-load", 60, "错误", "批次", &e);
+            return;
+        }
+    };
     for r in records {
         if !items.iter().any(|i| i.id == r.id) {
             items.push(r.clone());
@@ -332,11 +459,34 @@ pub(crate) fn restore_items(records: &[BatchItem]) {
 
 /// 自愈批次索引：批次副本被移走/删掉时，源文件还在就恢复副本（旧版拖出 MOVE 移走的
 /// 正是这种情况）；源文件也不在的失效项直接清理，不再让前端报 os error 原文。
-fn heal_in(dir: &Path) -> Vec<BatchItem> {
+/// 最近一次成功读到的批次（进程内缓存）：索引被短暂占用读失败时
+/// 直接回这份，不把瞬时占用变成前端红条；真读不到且无缓存才报错。
+static LAST_GOOD: std::sync::Mutex<Option<Vec<BatchItem>>> = std::sync::Mutex::new(None);
+
+fn heal_in(dir: &Path) -> Result<Vec<BatchItem>, String> {
+    let _guard = batch_lock();
     // 旧视频补抽帧每项每进程只试一次，避免 3 秒轮询反复拉 ffmpeg
     static TRIED: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
         std::sync::Mutex::new(None);
-    let items = load_in(dir);
+    let items = match load_in_checked(dir) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::app_info::write_log_rate_limited(
+                "list-batch", 60, "错误", "批次",
+                &format!("list_batch 读取失败: {}", e),
+            );
+            let cached = LAST_GOOD
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone();
+            if let Some(cached) = cached {
+                if !cached.is_empty() {
+                    return Ok(cached);
+                }
+            }
+            return Err(e);
+        }
+    };
     // 旧批次项没有 original 字段（功能上线前入批的图）：按源文件路径匹配历史库补标。
     // 历史 meta.original=true，或来源是整屏/延时/固定区域（必然未编辑）才补；
     // 画布保存(shot)/框选标注(overlay)/长图/拼接/GIF 等不推断，编辑图不误标。
@@ -384,11 +534,12 @@ fn heal_in(dir: &Path) -> Vec<BatchItem> {
                 };
                 if first_try {
                     let (thumb, dur, vw, vh) = video_thumb_meta(dir, &it.id, Path::new(&it.path));
-                    if !thumb.is_empty() { it.thumb = thumb; }
-                    if dur > 0.0 { it.duration_sec = dur; }
-                    if it.width == 0 { it.width = vw; }
-                    if it.height == 0 { it.height = vh; }
-                    changed = true;
+                    // 只有真补到了东西才算 changed：抽帧失败还标 changed
+                    // 会让每次轮询都重写 batch.json（写失败时无限重复）
+                    if !thumb.is_empty() && thumb != it.thumb { it.thumb = thumb; changed = true; }
+                    if dur > 0.0 && (dur - it.duration_sec).abs() > 0.01 { it.duration_sec = dur; changed = true; }
+                    if it.width == 0 && vw > 0 { it.width = vw; changed = true; }
+                    if it.height == 0 && vh > 0 { it.height = vh; changed = true; }
                 }
             }
             kept.push(it);
@@ -407,19 +558,31 @@ fn heal_in(dir: &Path) -> Vec<BatchItem> {
         }
     }
     if changed {
-        let _ = save_in(dir, &kept);
+        // 自愈写回失败只记日志、照常返回列表：读成功不能被写失败拖成
+        // 整个 list_batch 失败（前端红条的来源之一）
+        if let Err(e) = save_in(dir, &kept) {
+            crate::app_info::write_log_rate_limited(
+                "batch-heal-save", 60, "错误", "批次",
+                &format!("批次自愈写回失败（列表照常返回）: {}", e),
+            );
+        }
     }
-    kept
+    *LAST_GOOD.lock().unwrap_or_else(|e| e.into_inner()) = Some(kept.clone());
+    Ok(kept)
 }
 
-#[tauri::command]
+// async 命令在线程池跑，不占主线程：同步命令在主线程执行时若正逢窗口
+// 建/毁（低内存流程主窗销毁、小窗重建、截屏藏窗），Tauri 拿不到调用窗的
+// webview reference 直接报错（2026-12-24 真机「failed to acquire webview
+// reference」+小窗 0 项）。本命令不依赖任何窗口，纯读文件，放线程池最稳。
+#[tauri::command(async)]
 pub fn list_batch() -> Result<Vec<BatchItem>, String> {
-    Ok(heal_in(&batch_dir()))
+    heal_in(&batch_dir())
 }
 
 /// 供整批拖出使用：按批次顺序返回文件路径；`ids` 有值时只取这些项（顺序按批次）
 pub fn ordered_paths(ids: Option<Vec<String>>) -> Vec<String> {
-    let items = heal_in(&batch_dir());
+    let items = heal_in(&batch_dir()).unwrap_or_default();
     match ids {
         None => items.into_iter().map(|x| x.path).collect(),
         Some(want) => {
@@ -434,7 +597,13 @@ pub fn ordered_paths(ids: Option<Vec<String>>) -> Vec<String> {
     }
 }
 
-#[tauri::command]
+/// 后端直接入批次（录屏停止用）：不依赖主窗/小窗前端事件监听，
+/// 窗口关着或不存在时成品也进小窗。去重在 add_in 内。
+pub(crate) fn add_batch_item_backend(path: &str, kind: &str) -> Result<BatchItem, String> {
+    add_in(&batch_dir(), path, 0, 0, kind, false)
+}
+
+#[tauri::command(async)]
 pub fn add_batch_item(
     app: tauri::AppHandle,
     path: String,
@@ -450,7 +619,7 @@ pub fn add_batch_item(
 }
 
 /// 单项删除：先进暂存区，60 秒内可撤销
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_batch_item(
     app: tauri::AppHandle,
     id: String,
@@ -462,7 +631,7 @@ pub fn remove_batch_item(
 }
 
 /// 批量删除勾选项：先进暂存区删原文件，60 秒内可撤销
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_batch_items(
     app: tauri::AppHandle,
     ids: Vec<String>,
@@ -482,7 +651,7 @@ pub fn remove_batch_items(
     Ok(r)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn clear_batch(app: tauri::AppHandle) -> Result<StoreResult, String> {
     let r = clear_in(&batch_dir())?;
     use tauri::Emitter;
