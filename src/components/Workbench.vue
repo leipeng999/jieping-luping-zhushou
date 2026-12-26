@@ -9,6 +9,7 @@ import AppConfirm from "./AppConfirm.vue";
 import HistoryPane from "./HistoryPane.vue";
 import StickerPanel from "./StickerPanel.vue";
 import ImageTextOverlay, { type TextBlock } from "./ImageTextOverlay.vue";
+import { groupBlocksForTranslate } from "../translateGroups";
 import { EditorObj, ObjKind, TextStyle, StickerChoice, DEFAULT_TEXT_STYLE, newObjId, bboxOf } from "../editor/types";
 import { drawObject, drawSelectionUi, hitHandle, Handle, topObjectAt, moveObject, resizeObject, measureText, ensureImage, fontOf } from "../editor/render";
 import { feedbackKind, feedbackIcon, feedbackDuration, type FeedbackKind } from "../feedback";
@@ -680,7 +681,7 @@ function loadImage(src: string): Promise<HTMLImageElement> {
 }
 async function putImageToCanvas(img: HTMLImageElement, savedPath: string) {
   closeCanvasText(); // 翻译/识别贴图层只属于上一张图，换图/新截屏载入必须清掉，防旧译文贴到新图
-  trResultBlocks.value = [];
+  trResultBlocks.value = []; trDisplayBlocks.value = [];
   ocrResultBlocks.value = [];
   hasShot.value = true;
   await nextTick();
@@ -924,9 +925,9 @@ async function takeShot() {
     await putImageToCanvas(img, "");
     // 截后不弹主窗打断当前工作：画布后台载入，只进小窗+右侧预览同步
     // 整屏截完立即落盘入批次（小窗实时同步，连截后回窗口统一编辑）
-    await completeShotFlow(img, "full");
+    const flowOk = await completeShotFlow(img, "full");
     if (appSettings.value?.capture.flash) invoke("trigger_flash").catch(() => { /* ignore */ });
-    toast(`已截取当前画面 ${img.naturalWidth}×${img.naturalHeight} 并加入小窗${lastShotCopyNote}`);
+    if (flowOk) toast(`已截取当前画面 ${img.naturalWidth}×${img.naturalHeight} 并加入小窗${lastShotCopyNote}`);
   } catch (e) { toast("截屏失败：" + e); }
   finally { takeShotBusy = false; }
 }
@@ -1524,6 +1525,7 @@ async function saveShot(showToast = true, register = true, toBatch = true, sourc
     dirty.value = false;
     canvasBaseOriginal.value = keepOriginal;
     let batchCount = 0;
+    const failures: string[] = [];
     const saveHistoryOn = appSettings.value ? appSettings.value.capture.saveHistory : true;
     if (register && saveHistoryOn) {
       try {
@@ -1532,9 +1534,7 @@ async function saveShot(showToast = true, register = true, toBatch = true, sourc
         metaObj.original = keepOriginal; // 改过保存不标「原」，没改过保存保留原图标记
         await invoke("save_asset", { path, thumb: path, width: flat.width, height: flat.height, source, meta: JSON.stringify(metaObj) });
         await loadHistory();
-      } catch (e) { toast("写入历史库失败：" + e); }
-    } else if (register && !saveHistoryOn) {
-      if (showToast) toast("已保存 PNG（设置中「保存历史」已关闭，未写入历史库）");
+      } catch (e) { failures.push("写入历史库失败：" + e); }
     }
     // 入批次与「保存历史」开关解耦：保存即进小窗
     if (register && toBatch) {
@@ -1543,11 +1543,17 @@ async function saveShot(showToast = true, register = true, toBatch = true, sourc
         const list = await invoke<unknown[]>("list_batch");
         batchCount = list.length;
         await invoke("show_tray", { expand: false }).catch(() => { /* 托盘显示失败不阻断保存 */ });
-      } catch (e) { toast("加入小窗失败：" + e); }
+      } catch (e) { failures.push("加入小窗失败：" + e); }
       await refreshSideAssets();
       broadcastAssetsChanged();
     }
-    if (showToast) toast(batchCount ? `已保存并入库，已加入批次托盘（本批 ${batchCount} 项）` : "已保存并入库：" + path);
+    // 任一子步骤失败只报失败，不再紧跟一句成功把失败盖掉
+    if (showToast) {
+      if (failures.length) toast(`PNG 已保存到 ${path}，但${failures.join("；")}`);
+      else if (!register) toast("已保存 PNG：" + path);
+      else if (!saveHistoryOn) toast(batchCount ? `已保存 PNG 并加入批次托盘（本批 ${batchCount} 项）；设置中「保存历史」已关闭，未写入历史库` : `已保存 PNG：${path}（设置中「保存历史」已关闭，未写入历史库）`);
+      else toast(batchCount ? `已保存并入库，已加入批次托盘（本批 ${batchCount} 项）` : "已保存并入库：" + path);
+    }
     return path;
   } catch (e) { toast("保存失败：" + e); return null; }
 }
@@ -1659,8 +1665,7 @@ async function confirmRegion() {
     const out = await loadImage(tmp.toDataURL("image/png"));
     modal.value = null; regionSrc.value = ""; regionRect.value = null;
     await putImageToCanvas(out, "");
-    await completeShotFlow(out, "overlay");
-    toast(`已框选 ${sw}×${sh} 并送入画布、加入小窗${lastShotCopyNote}`);
+    if (await completeShotFlow(out, "overlay")) toast(`已框选 ${sw}×${sh} 并送入画布、加入小窗${lastShotCopyNote}`);
   } catch (e) { toast("框选失败：" + e); }
 }
 async function confirmFullShot() {
@@ -1669,8 +1674,7 @@ async function confirmFullShot() {
     const img = await loadImage(regionSrc.value);
     modal.value = null; regionSrc.value = ""; regionRect.value = null;
     await putImageToCanvas(img, "");
-    await completeShotFlow(img, "full");
-    toast(`已截取整屏 ${img.naturalWidth}×${img.naturalHeight} 并加入小窗${lastShotCopyNote}`);
+    if (await completeShotFlow(img, "full")) toast(`已截取整屏 ${img.naturalWidth}×${img.naturalHeight} 并加入小窗${lastShotCopyNote}`);
   } catch (e) { toast("截取整屏失败：" + e); }
 }
 function cancelRegion() {
@@ -1958,7 +1962,7 @@ async function uploadAiLink(params: Record<string, unknown>): Promise<boolean> {
   const res = await invoke<AiLinkResult>("upload_ai_link_pack", { params });
   lastPackDir.value = res.dir;
   setProbe(probeAi, "ok");
-  await copyText(res.promptText, `AI 链接包已生成并通过匿名验证（AI 可直接打开），提示文本已复制（${res.expireAt} 过期）`);
+  await copyText(res.promptText, `AI 链接包已生成并通过匿名验证（AI 可直接打开），提示文本已复制（设定过期 ${res.expireAt}，到期删除需存储桶生命周期规则）`);
   toast("链接包完成：" + res.noteUrl);
   void loadPackHistory();
   if (res.warning) toast(res.warning);
@@ -3817,7 +3821,7 @@ async function loadAsrConfig() {
     asrEngineType.value = c.engineType || "16k_zh";
   } catch { /* 读取失败按默认本地引擎 */ }
 }
-async function saveAsrConfig() {
+async function saveAsrConfig(): Promise<boolean> {
   try {
     const c = await invoke<AsrConfig>("set_asr_config", {
       engine: asrEngine.value,
@@ -3833,7 +3837,8 @@ async function saveAsrConfig() {
     asrHasOpenaiKey.value = !!c.hasOpenaiApiKey;
     asrSecretKey.value = "";
     asrOpenaiApiKey.value = "";
-  } catch (e) { toast("保存文字转写设置失败：" + e); }
+    return true;
+  } catch (e) { toast("保存文字转写设置失败：" + e); return false; }
 }
 function useLastRecordingPath() {
   const p = recVideoResult.value?.savedPath || recVideoResult.value?.videoPath || (sessionDir.value ? sessionDir.value + "\\video.mp4" : "");
@@ -4986,7 +4991,8 @@ async function pickDelay(s: number) {
   await runDelayShot(sec);
 }
 /** 截屏后落盘 + 入库 + 加入批次（source/meta 记录来源，供历史库标签显示） */
-async function completeShotFlow(img: HTMLImageElement, source: string, meta: Record<string, unknown> = {}, original = true): Promise<string> {
+// 返回 true 才允许调用方报成功；任一子步骤失败在本函数内只报失败并返回 false
+async function completeShotFlow(img: HTMLImageElement, source: string, meta: Record<string, unknown> = {}, original = true): Promise<boolean> {
   try {
     const dataUrl = canvasDataUrl();
     const path = await invoke<string>("save_canvas_png", { dataUrl });
@@ -4995,9 +5001,10 @@ async function completeShotFlow(img: HTMLImageElement, source: string, meta: Rec
     canvasBaseOriginal.value = original;
     // 先入批次（小窗实时同步）：不依赖「保存历史」开关，历史入库失败也不能挡住入批次；
     // 入批次失败必须报出来，不再静默吞掉（曾因此小窗一直空着还查不到原因）
+    const failures: string[] = [];
     try {
       await invoke("add_batch_item", { path, width: img.naturalWidth, height: img.naturalHeight, kind: "image", original });
-    } catch (e) { toast("加入小窗失败：" + e); }
+    } catch (e) { failures.push("加入小窗失败：" + e); }
     // 截屏后不弹预览：只静默唤起右侧悬浮标并更新徽标，点击悬浮标才展开
     await invoke("show_tray", { expand: false }).catch(() => { /* ignore */ });
     const saveHistoryOn = appSettings.value ? appSettings.value.capture.saveHistory : true;
@@ -5008,7 +5015,7 @@ async function completeShotFlow(img: HTMLImageElement, source: string, meta: Rec
           source, meta: JSON.stringify({ ...meta, original }),
         });
         await loadHistory();
-      } catch (e) { toast("写入历史库失败：" + e); }
+      } catch (e) { failures.push("写入历史库失败：" + e); }
     } else {
       // 「保存历史」关着也要刷右侧预览/历史库计数，三处保持一致
       await refreshSideAssets();
@@ -5016,11 +5023,15 @@ async function completeShotFlow(img: HTMLImageElement, source: string, meta: Rec
     broadcastAssetsChanged();
     // 截完自动复制：入库/入小窗照常，最后把图放进系统剪贴板，用户直接去别处粘贴
     lastShotCopyNote = await autoCopyAfterShot(dataUrl);
-    return path;
+    if (failures.length) {
+      toast(`截图文件已保存，但${failures.join("；")}${lastShotCopyNote}`);
+      return false;
+    }
+    return true;
   } catch (e) {
     lastShotCopyNote = "";
     toast("保存并入库失败：" + e);
-    return "";
+    return false;
   }
 }
 async function onCountdownFire(secs: number) {
@@ -5032,9 +5043,9 @@ async function onCountdownFire(secs: number) {
     // 延时截完不弹主窗，只进小窗+右侧预览
     mode.value = "shot";
     await putImageToCanvas(img, "");
-    await completeShotFlow(img, "delay", { delaySec: secs });
+    const flowOk = await completeShotFlow(img, "delay", { delaySec: secs });
     if (appSettings.value?.capture.flash) invoke("trigger_flash").catch(() => { /* ignore */ });
-    toast(`延时 ${secs}s 截图已进画布并入库（${img.naturalWidth}×${img.naturalHeight}）${lastShotCopyNote}`);
+    if (flowOk) toast(`延时 ${secs}s 截图已进画布并入库（${img.naturalWidth}×${img.naturalHeight}）${lastShotCopyNote}`);
   } catch (e) {
     toast("延时截图失败：" + e);
     await showMainWindow();
@@ -5136,10 +5147,10 @@ async function onRegionCaptured(r: RegionCaptured) {
     // 固定区域截完不弹主窗，只进小窗+右侧预览
     mode.value = "shot";
     await putImageToCanvas(img, "");
-    await completeShotFlow(img, "region", { preset: r.name });
+    const flowOk = await completeShotFlow(img, "region", { preset: r.name });
     if (appSettings.value?.capture.flash) invoke("trigger_flash").catch(() => { /* ignore */ });
     delayBusy.value = false;
-    toast(`固定区域「${r.name}」已截取 ${r.width}×${r.height} 并入库${lastShotCopyNote}`);
+    if (flowOk) toast(`固定区域「${r.name}」已截取 ${r.width}×${r.height} 并入库${lastShotCopyNote}`);
   } catch (e) {
     delayBusy.value = false;
     toast("接收固定区域截图失败：" + e);
@@ -5191,6 +5202,8 @@ const canvasTextMode = ref<"select" | "translate" | null>(null);
 const canvasTextLayerRef = ref<InstanceType<typeof ImageTextOverlay> | null>(null);
 function closeCanvasText() { canvasTextMode.value = null; ocrSelectedText.value = ""; }
 const trResultBlocks = ref<string[]>([]);
+// 翻译显示块：词级块合并成整句后的包围盒，译文整条贴其下方；滑选仍用原 ocrResultBlocks
+const trDisplayBlocks = ref<TextBlock[]>([]);
 const barcodeHits = ref<{ text: string; format: string; isUrl: boolean }[]>([]);
 const barcodeError = ref("");
 function ocrResultText(): string {
@@ -5406,8 +5419,11 @@ async function runTranslateText() {
   trResultNote.value = "";
   try {
     if (ocrResultBlocks.value.length) {
+      // 整句翻译：同行词块先合并成整句一次翻译，译文整条贴整句下方，不逐词拆框
+      const blocks = groupBlocksForTranslate(ocrResultBlocks.value);
+      trDisplayBlocks.value = blocks;
+      void invoke("write_app_log", { level: "信息", module: "翻译贴图", message: `画布整句合并 blocks=${ocrResultBlocks.value.length} groups=${blocks.length} merged=${ocrResultBlocks.value.length - blocks.length}` }).catch(() => {});
       // 去重后一次合并调用：后端把多块并成一次请求并串行重试，防免费接口限流
-      const blocks = ocrResultBlocks.value;
       const uniq = [...new Set(blocks.map((b) => b.text.trim()).filter(Boolean))];
       const map = new Map<string, TrBatchItem>();
       try {
@@ -5470,9 +5486,9 @@ async function translateCanvas() {
   trResultText.value = "";
   trResultEngine.value = "";
   trResultNote.value = "";
-  trResultBlocks.value = [];
+  trResultBlocks.value = []; trDisplayBlocks.value = [];
   try {
-    // 先对当前画布图做 OCR，再逐块翻译，译文贴在原文正下方对照（不盖原文），不弹窗
+    // 先对当前画布图做 OCR，再整句翻译，译文整条贴在原文正下方对照（不盖原文），不弹窗
     const flatCv = flattenCanvas(); ocrResultSource.value = { dataUrl: flatCv.toDataURL("image/png"), width: flatCv.width, height: flatCv.height };
     ocrResultLines.value = [];
     ocrResultEngine.value = "";
@@ -5994,8 +6010,10 @@ function openSettings(tab: SetTab = "general") {
   checkWhisper(true);
 }
 async function saveSettings() {
-  saveWhisperPaths();
-  void saveAsrConfig();
+  try { saveWhisperPaths(); } catch (e) { toast("保存本地转写路径失败：" + e); return; }
+  // 等文字转写设置真保存完再报成功/关窗，失败只留失败提示
+  const asrOk = await saveAsrConfig();
+  if (!asrOk) return;
   const ok = await saveAppSettings(true);
   if (ok) { toast("设置已保存并生效"); closeModal(); }
 }
@@ -6237,8 +6255,7 @@ onMounted(async () => {
         // 框选截完不弹主窗：后台进画布+小窗，用户点小窗「主窗编辑」才回来
         mode.value = "shot";
         await putImageToCanvas(img, "");
-        await completeShotFlow(img, "overlay", {}, !ev.payload.annotated);
-        toast(`已截取选区 ${ev.payload.width}×${ev.payload.height} 并加入小窗${lastShotCopyNote}`);
+        if (await completeShotFlow(img, "overlay", {}, !ev.payload.annotated)) toast(`已截取选区 ${ev.payload.width}×${ev.payload.height} 并加入小窗${lastShotCopyNote}`);
       } catch (e) { toast("接收选区失败：" + e); }
     });
   } catch { /* ignore */ }
@@ -6989,7 +7006,7 @@ function copyAllTranscripts() {
                         ref="canvasTextLayerRef"
                         :img-width="ocrResultSource.selW || ocrResultSource.width"
                         :img-height="ocrResultSource.selH || ocrResultSource.height"
-                        :blocks="ocrResultBlocks"
+                        :blocks="canvasTextMode === 'translate' && trDisplayBlocks.length ? trDisplayBlocks : ocrResultBlocks"
                         :mode="canvasTextMode"
                         :translations="trResultBlocks"
                         :show-image="false"

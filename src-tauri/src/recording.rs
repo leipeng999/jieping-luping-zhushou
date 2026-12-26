@@ -372,20 +372,71 @@ pub fn resolve_ffmpeg(hint: Option<&str>) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// 真探系统声音：枚举默认播放设备并按回环方式初始化采集客户端（不启动采集）。
+/// 探不到/超时一律报不可用并说明原因，不再凭 ffmpeg 存在就假绿。
+#[cfg(windows)]
+fn probe_system_audio() -> (bool, String) {
+    let (tx, rx) = mpsc::channel::<Result<(), String>>();
+    let spawned = std::thread::Builder::new()
+        .name("wasapi-probe".into())
+        .spawn(move || {
+            let r = (|| -> Result<(), String> {
+                let _ = wasapi::initialize_mta();
+                let enumerator = wasapi::DeviceEnumerator::new()
+                    .map_err(|e| format!("设备枚举失败: {}", e))?;
+                let device = enumerator
+                    .get_default_device(&wasapi::Direction::Render)
+                    .map_err(|e| format!("没有默认播放设备: {}", e))?;
+                let mut client = device
+                    .get_iaudioclient()
+                    .map_err(|e| format!("打开播放设备失败: {}", e))?;
+                let format = wasapi::WaveFormat::new(32, 32, &wasapi::SampleType::Float, 44100, 2, None);
+                let (_def, min_time) = client.get_device_period().map_err(|e| e.to_string())?;
+                let mode = wasapi::StreamMode::EventsShared {
+                    autoconvert: true,
+                    buffer_duration_hns: min_time,
+                };
+                // 与正式回环采集同一组合（播放设备 + Capture 流）初始化，探的才是真能力
+                client
+                    .initialize_client(&format, &wasapi::Direction::Capture, &mode)
+                    .map_err(|e| format!("初始化系统声音回环失败: {}", e))?;
+                Ok(())
+            })();
+            let _ = tx.send(r);
+        });
+    if spawned.is_err() {
+        return (false, "系统声音状态未知（探测线程启动失败）".into());
+    }
+    match rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(Ok(())) => (true, "系统声音（WASAPI 回环）已实测可初始化".into()),
+        Ok(Err(e)) => (false, format!("系统声音不可用：{}", e)),
+        Err(_) => (false, "系统声音状态未知（探测超时）".into()),
+    }
+}
+
+#[cfg(not(windows))]
+fn probe_system_audio() -> (bool, String) {
+    (false, "系统声音状态未知（非 Windows 未探测）".into())
+}
+
 #[tauri::command]
 pub fn check_recording_env(ffmpeg_path: Option<String>) -> RecordingEnv {
+    let (system_audio_available, audio_msg) = probe_system_audio();
     match resolve_ffmpeg(ffmpeg_path.as_deref()) {
         Some(p) => RecordingEnv {
             ffmpeg_ok: true,
             ffmpeg_path: p.to_string_lossy().to_string(),
-            system_audio_available: true,
-            message: "ffmpeg 可用；系统声音（WASAPI 回环）与麦克风（WASAPI 采集）均由本机采集".into(),
+            system_audio_available,
+            message: format!("ffmpeg 可用；{}", audio_msg),
         },
         None => RecordingEnv {
             ffmpeg_ok: false,
             ffmpeg_path: String::new(),
-            system_audio_available: false,
-            message: "未找到 ffmpeg.exe：请把 ffmpeg.exe 放到程序同目录，或打包时随包附带".into(),
+            system_audio_available,
+            message: format!(
+                "未找到 ffmpeg.exe：请把 ffmpeg.exe 放到程序同目录，或打包时随包附带；{}",
+                audio_msg
+            ),
         },
     }
 }

@@ -15,6 +15,7 @@ const PinLockBadge = defineAsyncComponent(() => import("./components/PinLockBadg
 const RegionPreview = defineAsyncComponent(() => import("./components/RegionPreview.vue"));
 const RegionFrame = defineAsyncComponent(() => import("./components/RegionFrame.vue"));
 import ImageTextOverlay, { type TextBlock } from "./components/ImageTextOverlay.vue";
+import { groupBlocksForTranslate } from "./translateGroups";
 import { feedbackKind, feedbackIcon, feedbackDuration, type FeedbackKind } from "./feedback";
 
 // 当前窗口 label：主窗口显示完整工作台，overlay 显示冻结画面选区层（框选 + 选区下方快捷工具条）
@@ -190,6 +191,8 @@ const ocrBlocks = ref<TextBlock[]>([]);
 const ocrCropSize = ref({ w: 0, h: 0 });
 const ocrSelectedText = ref("");
 const trBlocks = ref<string[]>([]);
+// 翻译显示块：词级块合并成整句后的包围盒，译文整条贴其下方；滑选仍用原 ocrBlocks
+const trDisplayBlocks = ref<TextBlock[]>([]);
 const ocrLayerRef = ref<InstanceType<typeof ImageTextOverlay> | null>(null);
 let ocrCacheKey = "";
 function ocrKeyNow() {
@@ -239,7 +242,7 @@ function redoSomething() {
 function resetPanels() {
   ocrOpen.value = false; trOpen.value = false; ovColorPop.value = false;
   ocrError.value = ""; ocrEngine.value = ""; ocrLines.value = [];
-  ocrBlocks.value = []; ocrSelectedText.value = ""; trBlocks.value = [];
+  ocrBlocks.value = []; ocrSelectedText.value = ""; trBlocks.value = []; trDisplayBlocks.value = [];
   barcodeOpen.value = false; barcodeError.value = ""; barcodeHits.value = [];
   trError.value = ""; trResult.value = ""; trEngine.value = ""; trNote.value = "";
   ocrCacheKey = "";
@@ -668,13 +671,17 @@ async function doTranslateInner(): Promise<string> {
   const text = ocrLines.value.map((s) => s.trim()).filter(Boolean).join("\n");
   if (!text) { trError.value = "没有可翻译的文字"; return ""; }
   if (ocrBlocks.value.length) {
-    const r = await translateBlocks(ocrBlocks.value, trTo.value);
+    // 整句翻译：同行词块先合并成整句一次翻译，译文整条贴整句下方，不逐词拆框
+    const grouped = groupBlocksForTranslate(ocrBlocks.value);
+    trDisplayBlocks.value = grouped;
+    void invoke("write_app_log", { level: "信息", module: "翻译贴图", message: `覆盖层整句合并 blocks=${ocrBlocks.value.length} groups=${grouped.length} merged=${ocrBlocks.value.length - grouped.length}` }).catch(() => {});
+    const r = await translateBlocks(grouped, trTo.value);
     trBlocks.value = r.out;
     trResult.value = r.out.filter(Boolean).join("\n");
     if (!r.ok) {
       trError.value = r.firstError
         ? "翻译失败：" + r.firstError
-        : sameTranslationNote(ocrBlocks.value.map((b) => b.text).join(" "), trTo.value);
+        : sameTranslationNote(grouped.map((b) => b.text).join(" "), trTo.value);
     } else if (r.failed > 0) {
       trError.value = `有 ${r.failed} 块没译出来（${r.firstError || "接口无返回"}），其余已贴图上`;
     }
@@ -703,7 +710,7 @@ async function openTranslate() {
   if (trOpen.value) { trOpen.value = false; return; }
   ocrOpen.value = false; barcodeOpen.value = false; trOpen.value = true;
   trError.value = ""; trResult.value = ""; trEngine.value = ""; trNote.value = "";
-  trBlocks.value = [];
+  trBlocks.value = []; trDisplayBlocks.value = [];
   trBusy.value = true;
   try {
     const ok = await ensureOcr();
@@ -1495,7 +1502,7 @@ onUnmounted(() => {
           ref="ocrLayerRef"
           :img-width="ocrCropSize.w"
           :img-height="ocrCropSize.h"
-          :blocks="ocrBlocks"
+          :blocks="trOpen && trDisplayBlocks.length ? trDisplayBlocks : ocrBlocks"
           :mode="trOpen ? 'translate' : 'select'"
           :translations="trBlocks"
           :show-image="false"

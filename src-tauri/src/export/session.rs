@@ -25,6 +25,9 @@ pub struct ExportParams {
     pub include_images: bool,
     #[serde(default)]
     pub include_video: bool,
+    /// include_video=true 时必填：要复制进导出目录的录屏文件路径
+    #[serde(default)]
+    pub video_path: String,
     /// 为空时自动导出到 <图片>/截屏标注工具/exports/export_时间戳/
     #[serde(default)]
     pub output_dir: String,
@@ -93,6 +96,17 @@ pub fn export_session(params: ExportParams) -> Result<ExportResult, String> {
         md.push_str(&format!("## {} 标记（{}）\n\n{}\n\n", note.index, note.time, note.text));
     }
     if params.include_video {
+        // 真复制视频：没给路径/文件不存在/复制失败一律报错，不写假说明
+        let vp = params.video_path.trim();
+        if vp.is_empty() {
+            return Err("已勾选附带视频，但没有提供视频文件路径，未导出".into());
+        }
+        let src = Path::new(vp);
+        if !src.is_file() {
+            return Err(format!("已勾选附带视频，但视频文件不存在：{}", vp));
+        }
+        fs::copy(src, out_dir.join("video.mp4"))
+            .map_err(|e| format!("复制视频 {} 失败: {}", vp, e))?;
         md.push_str("> 录屏文件：见同目录 video.mp4\n\n");
     }
     md.push_str(&format!(
@@ -254,6 +268,7 @@ mod tests {
             }],
             include_images: true,
             include_video: false,
+            video_path: String::new(),
             output_dir: out.to_string_lossy().to_string(),
         };
         let r = export_session(params).unwrap();
@@ -280,11 +295,50 @@ mod tests {
             }],
             include_images: true,
             include_video: false,
+            video_path: String::new(),
             output_dir: out.to_string_lossy().to_string(),
         };
         let r = export_session(params).unwrap();
         assert_eq!(r.image_count, 0);
         assert!(r.markdown.contains("未找到截图文件"), "缺图必须明示: {}", r.markdown);
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn test_export_include_video_copies_file() {
+        let tmp = std::env::temp_dir().join(format!("annotator_export_video_{}", chrono::Local::now().timestamp_millis()));
+        fs::create_dir_all(&tmp).unwrap();
+        let vid = tmp.join("rec.mp4");
+        fs::write(&vid, b"fake-mp4-bytes").unwrap();
+        let out = tmp.join("out");
+        let params = ExportParams {
+            session_id: "s3".into(),
+            title: None,
+            notes: vec![],
+            include_images: false,
+            include_video: true,
+            video_path: vid.to_string_lossy().to_string(),
+            output_dir: out.to_string_lossy().to_string(),
+        };
+        let r = export_session(params).unwrap();
+        assert!(r.markdown.contains("video.mp4"));
+        assert_eq!(fs::read(out.join("video.mp4")).unwrap(), b"fake-mp4-bytes");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_export_include_video_missing_path_errors() {
+        let out = std::env::temp_dir().join(format!("annotator_export_novideo_{}", chrono::Local::now().timestamp_millis()));
+        let params = ExportParams {
+            session_id: "s4".into(),
+            title: None,
+            notes: vec![],
+            include_images: false,
+            include_video: true,
+            video_path: String::new(),
+            output_dir: out.to_string_lossy().to_string(),
+        };
+        assert!(export_session(params).is_err(), "勾了附视频却没给路径必须报错，不能假成功");
         let _ = fs::remove_dir_all(&out);
     }
 }

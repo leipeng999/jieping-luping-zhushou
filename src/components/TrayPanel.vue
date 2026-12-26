@@ -1222,12 +1222,13 @@ async function captureCfg(): Promise<CaptureCfg> {
 async function residentSaveShot(dataUrl: string, width: number, height: number, source: string, original = true) {
   const cfg = await captureCfg();
   const path = await invoke<string>("save_canvas_png", { dataUrl });
+  const failures: string[] = [];
   try { await invoke("add_batch_item", { path, width, height, kind: "image", original }); }
-  catch (e) { say("加入小窗失败：" + e); }
+  catch (e) { failures.push("加入小窗失败：" + e); }
   await invoke("show_tray", { expand: false }).catch(() => {});
   if (cfg.saveHistory) {
     try { await invoke("save_asset", { path, thumb: path, width, height, source, meta: JSON.stringify({ original }) }); }
-    catch (e) { say("写入历史库失败：" + e); }
+    catch (e) { failures.push("写入历史库失败：" + e); }
   }
   void emit("assets-changed").catch(() => {});
   await refresh();
@@ -1237,7 +1238,9 @@ async function residentSaveShot(dataUrl: string, width: number, height: number, 
     catch (e) { note = `，自动复制失败（${e}），截图已保存`; }
   }
   if (cfg.flash) invoke("trigger_flash").catch(() => {});
-  say(`已截取 ${width}×${height} 并加入小窗${note}`);
+  // 任一子步骤失败只报失败，不再紧跟一句成功把失败盖掉
+  if (failures.length) say(`截图文件已保存，但${failures.join("；")}${note}`);
+  else say(`已截取 ${width}×${height} 并加入小窗${note}`);
 }
 async function residentFullShot() {
   try {
@@ -1471,21 +1474,30 @@ async function residentLongCapture(region: LongRegion, scroll: LongDir) {
     const r = await invoke<{ dataUrl: string; savedPath: string; width: number; height: number; screens: number }>("stitch_files", {
       paths: shots, direction: "vertical", adjusts: [], save: true, directions: dirs,
     });
+    const failures: string[] = [];
     if (r.savedPath) {
       // 存拼接会话（各屏原图+逐段方向）：长图放大进画布后「调整拼接」靠它微调拼缝/屏标签
       try { localStorage.setItem("annot.longSession", JSON.stringify({ savedPath: r.savedPath, shots, dirs, ts: Date.now() })); } catch { /* ignore */ }
-      await invoke("add_batch_item", { path: r.savedPath, width: r.width, height: r.height, kind: "image", original: true }).catch(() => {}); // 长图第一次拼好未编辑，标「原」
+      try { await invoke("add_batch_item", { path: r.savedPath, width: r.width, height: r.height, kind: "image", original: true }); } // 长图第一次拼好未编辑，标「原」
+      catch (e) { failures.push("加入小窗失败：" + e); }
       // PixWit 式完成：自动贴图 + 复制 + 存历史
-      await invoke("save_asset", { path: r.savedPath, thumb: r.savedPath, width: r.width, height: r.height, source: "long", meta: JSON.stringify({ screens: r.screens, original: true }) }).catch(() => {});
+      try { await invoke("save_asset", { path: r.savedPath, thumb: r.savedPath, width: r.width, height: r.height, source: "long", meta: JSON.stringify({ screens: r.screens, original: true }) }); }
+      catch (e) { failures.push("写入历史库失败：" + e); }
       if (r.dataUrl) {
-        await invoke("copy_image_to_clipboard", { dataUrl: r.dataUrl }).catch(() => {});
-        await invoke("pin_image", { dataUrl: r.dataUrl, width: r.width, height: r.height }).catch(() => {});
+        try { await invoke("copy_image_to_clipboard", { dataUrl: r.dataUrl }); }
+        catch (e) { failures.push("复制到剪贴板失败：" + e); }
+        try { await invoke("pin_image", { dataUrl: r.dataUrl, width: r.width, height: r.height }); }
+        catch (e) { failures.push("贴图失败：" + e); }
       }
+    } else {
+      failures.push("拼接没返回保存路径，未进小窗");
     }
     void emit("assets-changed").catch(() => {});
     await refresh();
     await invoke("show_tray", { expand: false }).catch(() => {});
-    say(`长截图拼好：${r.screens} 屏 → ${r.width}×${r.height}，已进小窗`);
+    // 任一子步骤失败只报失败，不再报「已进小窗」把失败盖掉
+    if (failures.length) say(r.savedPath ? `长截图已拼好并保存到 ${r.savedPath}，但${failures.join("；")}` : `长截图拼接失败：${failures.join("；")}`);
+    else say(`长截图拼好：${r.screens} 屏 → ${r.width}×${r.height}，已进小窗`);
   } catch (e) {
     say("长截图拼接失败：" + e);
     await invoke("show_tray", { expand: true }).catch(() => {});

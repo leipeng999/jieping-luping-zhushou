@@ -1123,7 +1123,7 @@ pub fn upload_ai_link_pack(app: tauri::AppHandle, params: AiLinkParams) -> Resul
     let mut md = String::new();
     md.push_str(&format!("# AI 链接包 · {}\n\n", title));
     md.push_str(&format!("- 打包时间：{}\n", now.format("%Y-%m-%d %H:%M:%S")));
-    md.push_str(&format!("- 链接过期：{}（{} 天后，过期自动删除）\n", expire_text, cfg.expire_days));
+    md.push_str(&format!("- 设定过期时间：{}（{} 天后；程序不自动删除云端文件，需存储桶已设 ai-pack/ 前缀生命周期规则才会到期删除，未设则链接一直有效）\n", expire_text, cfg.expire_days));
     md.push_str(&format!("- 转写范围：{}\n", transcript_scope_label(&params.transcript_scope, !params.transcript.trim().is_empty())));
     if params.width > 0 && params.height > 0 {
         md.push_str(&format!("- 图片尺寸：{}×{} px\n", params.width, params.height));
@@ -1239,7 +1239,7 @@ pub fn upload_ai_link_pack(app: tauri::AppHandle, params: AiLinkParams) -> Resul
 
     // 可粘贴给 AI 的提示文本
     let mut prompt = String::new();
-    prompt.push_str(&format!("请帮我分析这个 AI 链接包「{}」（文件直链，可直接下载/读取；链接 {} 过期）：\n", title, expire_text));
+    prompt.push_str(&format!("请帮我分析这个 AI 链接包「{}」（文件直链，可直接下载/读取；设定过期时间 {}，到期是否删除取决于存储桶生命周期规则）：\n", title, expire_text));
     prompt.push_str(&format!("1. 先读说明：{}\n", note_url));
     if !keyframes_name.is_empty() {
         prompt.push_str(&format!("2. 视频关键帧拼图：{}\n", url_of(&keyframes_name)));

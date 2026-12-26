@@ -174,9 +174,18 @@ pub fn set_autostart(enabled: bool) -> Result<String, String> {
             .map_err(|e| format!("调用注册表失败: {}", e))?;
         if out.status.success() {
             Ok("已关闭开机自启".into())
-        } else {
-            // 本来就不存在也算成功
+        } else if !get_autostart() {
+            // 注册表里确实没有这一项，才是原本就关闭
             Ok("开机自启原本就是关闭状态".into())
+        } else {
+            // 值还在却删不掉（权限等）是真失败，不冒充原本关闭
+            let detail = String::from_utf8_lossy(&out.stderr);
+            let detail = detail.trim();
+            Err(if detail.is_empty() {
+                format!("关闭开机自启失败（reg delete 退出码 {:?}）", out.status.code())
+            } else {
+                format!("关闭开机自启失败: {}", detail)
+            })
         }
     }
 }
